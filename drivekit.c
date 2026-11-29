@@ -4132,6 +4132,14 @@ fw106_logselect:
                            rb2_buf[0], rb2_buf[1], rb2_buf[2], rb2_buf[3],
                            stage2_ok ? "AA 0B E0 FF ✓" : "FAIL (stage-2 not active)");
                     Sleep(50);
+
+                    if (stage2_ok) {
+                        /* MakeMKV protocol ends here: RB 0x77 == AA 0B E0 FF means
+                           the H8S microcode is loaded and sector decryption is active.
+                           No further trigger needed for fw 1.06 / kernel ID05. */
+                        printf("[LD] LibreDrive ACTIVE (Renesas two-stage, fw 1.06 / ID05)\n\n");
+                        return 0;
+                    }
                 } /* end if stage1_ok */
             } /* end RB verify block */
         } else {

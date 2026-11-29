@@ -2619,9 +2619,9 @@ static uint8_t *udf_read_file_from_dir(uint32_t dir_lba, const char *name,
 
     /* Read the directory File Entry */
     if (read10(dir_lba, 1, sec, NULL)) return NULL;
-    /* Tag type 260=FileEntry or 261=ExtendedFileEntry */
+    /* Tag type 260=FileEntry or 266=ExtendedFileEntry (UDF 2.5+) */
     uint16_t tag_id = le16(sec);
-    if (tag_id != 260 && tag_id != 261) return NULL;
+    if (tag_id != 260 && tag_id != 266) return NULL;
 
     /* Offset to ext_data_len depends on tag type */
     uint32_t ext_attr_len, ext_data_len, ad_offset;
@@ -2630,7 +2630,7 @@ static uint8_t *udf_read_file_from_dir(uint32_t dir_lba, const char *name,
         ext_data_len = le32(sec + 172);
         ad_offset    = 176 + ext_attr_len;
     } else {
-        /* Extended File Entry: extra 8 bytes of object size before ext_attr_len */
+        /* Extended File Entry (266): 8-byte ObjectSize field at [168], then EAL@176, ADL@180 */
         ext_attr_len = le32(sec + 176);
         ext_data_len = le32(sec + 180);
         ad_offset    = 184 + ext_attr_len;
@@ -2688,7 +2688,7 @@ static uint8_t *udf_read_file_from_dir(uint32_t dir_lba, const char *name,
                         uint8_t fe[2048];
                         if (read10(icb_abs, 1, fe, NULL)) return NULL;
                         uint16_t fe_tag = le16(fe);
-                        if (fe_tag != 260 && fe_tag != 261) return NULL;
+                        if (fe_tag != 260 && fe_tag != 266) return NULL;
                         uint32_t fe_ext_attr_len, fe_ext_data_len, fe_ad_off;
                         if (fe_tag == 260) {
                             fe_ext_attr_len = le32(fe + 168);
@@ -2878,9 +2878,18 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                         printf("    [UDF]   Type2 partIdent: '%s'\n", pid);
                         if (memcmp(pid, "*UDF Metadata Partition", 23) == 0 ||
                             strstr(pid, "Metadata") != NULL) {
-                            /* Metadata File Location is at map+36 relative to main partition */
-                            uint32_t mfl = le32(vd + map_off + 36);
-                            uint32_t mml = le32(vd + map_off + 40);
+                            /* UDF 2.50 §2.2.10 Type 2 Partition Map layout:
+                               [0]    type=2
+                               [1]    length=64
+                               [2-3]  volume sequence number
+                               [4-5]  partition number
+                               [6-7]  reserved
+                               [8-39] partition type identifier (Entity Identifier, 32 bytes)
+                               [40]   Metadata File Location (4 bytes LE) ← partition-relative LBA
+                               [44]   Metadata Mirror File Location (4 bytes LE)
+                               [48]   Metadata Bitmap File Location (4 bytes LE) */
+                            uint32_t mfl = le32(vd + map_off + 40);
+                            uint32_t mml = le32(vd + map_off + 44);
                             meta_file_lba   = part_start + mfl;
                             meta_mirror_lba = part_start + mml;
                             printf("    [UDF]   Metadata File LBA: %u (rel %u)\n", meta_file_lba, mfl);
@@ -2957,11 +2966,15 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                     if (read10(meta_file_lba, 1, mfe, NULL) == 0) {
                         uint16_t mfe_tag = le16(mfe);
                         printf("    [UDF]   Metadata FE tag=%u\n", mfe_tag); fflush(stdout);
-                        if (mfe_tag == 260 || mfe_tag == 261) {
+                        if (mfe_tag == 260 || mfe_tag == 266) {
                             uint32_t mfe_eal, mfe_ad_off;
                             uint8_t  mfe_ad_type = (mfe[18] >> 3) & 7;
+                            /* File Entry (260): EAL@168, ADs start at 176+EAL
+                               Extended File Entry (266): ObjectSize@168(8B), EAL@176, ADs start at 184+EAL */
                             if (mfe_tag == 260) { mfe_eal = le32(mfe+168); mfe_ad_off = 176+mfe_eal; }
                             else                { mfe_eal = le32(mfe+176); mfe_ad_off = 184+mfe_eal; }
+                            printf("    [UDF]   Metadata FE: ad_type=%u EAL=%u ad_off=%u\n",
+                                   mfe_ad_type, mfe_eal, mfe_ad_off); fflush(stdout);
                             /* Walk Short ADs: each covers alloc_unit_size virtual blocks */
                             uint32_t alloc_unit = 32; /* typical BD-ROM metadata alloc unit */
                             uint32_t vblock = 0;
@@ -2994,7 +3007,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                         uint8_t mmfe[2048];
                         if (read10(meta_mirror_lba, 1, mmfe, NULL) == 0) {
                             uint16_t mmfe_tag = le16(mmfe);
-                            if (mmfe_tag == 260 || mmfe_tag == 261) {
+                            if (mmfe_tag == 260 || mmfe_tag == 266) {
                                 /* Same logic — simplified: just try part_start + root_lb as fallback */
                                 candidate = part_start + root_lb;
                                 printf("    [UDF]   Mirror tag=%u, fallback candidate=%u\n", mmfe_tag, candidate); fflush(stdout);
@@ -3008,7 +3021,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                     uint16_t tt = 0;
                     if (read10(candidate, 1, tmp, NULL) == 0) tt = le16(tmp);
                     printf("    [UDF]   candidate LBA %u: tag=%u\n", candidate, tt); fflush(stdout);
-                    if (tt == 260 || tt == 261) {
+                    if (tt == 260 || tt == 266) {
                         root_icb_lba = candidate;
                         printf("    [UDF]   Root FE found at LBA %u (tag %u)\n", candidate, tt); fflush(stdout);
                     }
@@ -3045,7 +3058,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                 vtt = le16(vtmp);
                                 if (vtt != 0) printf("    [UDF]   VAT scan LBA %u: tag=%u\n", sk, vtt);
                                 fflush(stdout);
-                                if (vtt == 260 || vtt == 261) {
+                                if (vtt == 260 || vtt == 266) {
                                     vat_fe_lba = sk;
                                     printf("    [UDF]   VAT FE found at LBA %u\n", sk);
                                     fflush(stdout);
@@ -3093,7 +3106,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                             if (read10(sj, 1, tmp, NULL)) continue;
                             tt = le16(tmp);
                             if (tt != 0) printf("    [UDF]     LBA %u: tag=%u\n", sj, tt); fflush(stdout);
-                            if (tt == 260 || tt == 261) {
+                            if (tt == 260 || tt == 266) {
                                 root_icb_lba = sj;
                                 printf("    [UDF]   Root FE found at LBA %u (tag %u)\n", sj, tt); fflush(stdout);
                                 break;
@@ -3108,7 +3121,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                 uint8_t itmp[2048]; uint16_t itt = 0;
                                 if (read10(ind_abs, 1, itmp, NULL) == 0) itt = le16(itmp);
                                 printf("    [UDF]     IE target LBA %u: tag=%u\n", ind_abs, itt); fflush(stdout);
-                                if (itt == 260 || itt == 261) {
+                                if (itt == 260 || itt == 266) {
                                     root_icb_lba = ind_abs;
                                     printf("    [UDF]   Root FE via IE at LBA %u\n", ind_abs); fflush(stdout);
                                     break;
@@ -3128,8 +3141,8 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
     uint8_t rfe[2048];
     if (read10(root_icb_lba, 1, rfe, NULL)) { printf("    [UDF] Root FE read failed @ LBA %u\n", root_icb_lba); fflush(stdout); return 1; }
     uint16_t rfe_tag = le16(rfe);
-    printf("    [UDF] Root FE tag=%u (want 260=FE or 261=EFE)\n", rfe_tag); fflush(stdout);
-    if (rfe_tag != 260 && rfe_tag != 261) return 1;
+    printf("    [UDF] Root FE tag=%u (want 260=FE or 266=EFE)\n", rfe_tag); fflush(stdout);
+    if (rfe_tag != 260 && rfe_tag != 266) return 1;
 
     uint32_t rfe_ext_attr_len, rfe_ext_data_len, rfe_ad_off;
     if (rfe_tag == 260) {

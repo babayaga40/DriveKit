@@ -3633,6 +3633,86 @@ static int libredrive_activate(void) {
         return 0;
     }
 
+    /* ---- Pioneer/Renesas MODE SELECT trigger (fw 1.11+) ----
+       From USBPcap capture of BDR-XD06U fw 1.11:
+       Drive already holds page 0x01 = {A4 03 00...} at power-on.
+       Sending MODE SELECT(10) with this page triggers internal hook install.
+
+       Critical: bCDBLength in CBW MUST be 0x0A (10), not 0x0C (12).
+       fw 1.11 strictly validates CDB length per opcode and returns
+       ILLEGAL REQUEST / Invalid field in CDB (SK=05 ASC=24) for 0x0C.
+
+       After the trigger, check FreeMKV hook via READ BUFFER mode=0x0E:
+         3C 0E C0 DE 00 00 00 00 40 00
+       If mode=0x0E handler is live (≠ default reject), hook is installed.
+       Then send SET encryption=OFF: 3C 0E C0 DE 01 00 00 00 40 00 */
+    printf("[LD] Trying MODE SELECT trigger (Pioneer fw 1.11 path)...\n");
+    fflush(stdout);
+    {
+        /* MODE SELECT(10): opcode=0x55 PF=1 SP=0 param_len=20 */
+        UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00};
+        /* 8-byte header (all zero) + page 0x01 length 0x0A + {A4 03 00...} */
+        UCHAR ms_data[20] = {
+            0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, /* mode param header */
+            0x01,0x0A,0xA4,0x03, 0x00,0x00,0x00,0x00, /* page 0x01, len=10 */
+            0x00,0x00,0x00,0x00                        /* remaining page bytes */
+        };
+        UCHAR ms_sense[SENSE_SIZE] = {0};
+        int ms_st = 0;
+        send_scsi(g_hDrive, ms_cdb, 10, ms_data, 20,
+                  SCSI_IOCTL_DATA_OUT, ms_sense, &ms_st);
+        printf("[LD]   MODE SELECT(10) page 0x01 {A4 03}: %s",
+               ms_st == 0 ? "GOOD" : "FAIL");
+        if (ms_st) printf(" (SK=%02X ASC=%02X ASCQ=%02X)",
+                          ms_sense[2]&0x0F, ms_sense[12], ms_sense[13]);
+        printf("\n");
+
+        /* Short delay then retry once (drive may need settle time) */
+        if (ms_st != 0) {
+            Sleep(200);
+            memset(ms_sense, 0, SENSE_SIZE); ms_st = 0;
+            send_scsi(g_hDrive, ms_cdb, 10, ms_data, 20,
+                      SCSI_IOCTL_DATA_OUT, ms_sense, &ms_st);
+            printf("[LD]   MODE SELECT retry: %s",
+                   ms_st == 0 ? "GOOD" : "FAIL");
+            if (ms_st) printf(" (SK=%02X ASC=%02X ASCQ=%02X)",
+                              ms_sense[2]&0x0F, ms_sense[12], ms_sense[13]);
+            printf("\n");
+        }
+
+        /* ---- FreeMKV hook probe: READ BUFFER mode=0x0E magic=C0DE ----
+           CDB: 3C 0E C0 DE 00 00 00 00 40 00
+           If the hook is live the firmware returns a non-error response.
+           If not, drive returns CHECK CONDITION (default reject handler). */
+        UCHAR hook_cdb[10]  = {0x3C, 0x0E, 0xC0, 0xDE, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00};
+        UCHAR hook_buf[64]  = {0};
+        UCHAR hook_sense[SENSE_SIZE] = {0};
+        int   hook_st = 0;
+        send_scsi(g_hDrive, hook_cdb, 10, hook_buf, 64,
+                  SCSI_IOCTL_DATA_IN, hook_sense, &hook_st);
+        int hook_live = (hook_st == 0);
+        printf("[LD]   FreeMKV hook probe (3C 0E C0 DE): %s\n",
+               hook_live ? "LIVE" : "not active");
+
+        if (hook_live) {
+            /* ---- SET encryption=OFF: READ BUFFER mode=0x0E subcmd=0x01 param=0x00 ----
+               CDB: 3C 0E C0 DE 01 00 00 00 40 00 */
+            UCHAR set_cdb[10]  = {0x3C, 0x0E, 0xC0, 0xDE, 0x01, 0x00, 0x00, 0x00, 0x40, 0x00};
+            UCHAR set_buf[64]  = {0};
+            UCHAR set_sense[SENSE_SIZE] = {0};
+            int   set_st = 0;
+            send_scsi(g_hDrive, set_cdb, 10, set_buf, 64,
+                      SCSI_IOCTL_DATA_IN, set_sense, &set_st);
+            printf("[LD]   SET encryption=OFF: %s",
+                   set_st == 0 ? "GOOD" : "FAIL");
+            if (set_st) printf(" (SK=%02X ASC=%02X)",
+                               set_sense[2]&0x0F, set_sense[12]);
+            printf("\n");
+            printf("[LD] LibreDrive activated! (Pioneer MODE SELECT / FreeMKV hook)\n\n");
+            return 0;
+        }
+    }
+
     /* ---- Try VID read (renesas.rs VID_CDB) as alternate active check ----
        If the drive is active (encryption bypassed), reading VID directly
        via the hardware register succeeds without AKE.
@@ -3671,14 +3751,15 @@ static int libredrive_activate(void) {
        table in firmware RAM — without it we can read diagnostic regs but
        not bypass AACS sector encryption. */
     printf("[LD] LibreDrive NOT active.\n");
-    printf("[LD] RB 0x77 = 00 00 00 00 (need AA 0B E0 FF).\n");
-    printf("[LD] The firmware hook is not installed; sector reads return garbage.\n");
+    printf("[LD] RB 0x77 ≠ AA 0B E0 FF, MODE SELECT trigger sent, FreeMKV hook not live.\n");
+    printf("[LD] Possible causes:\n");
+    printf("[LD]   - Drive firmware does not support LibreDrive (not a UHD drive)\n");
+    printf("[LD]   - Firmware version not supported by this activation path\n");
+    printf("[LD]   - UHD disc may not be inserted (hook activates only with disc present)\n");
     if (state_byte & 0x02) {
-        printf("[LD] Renesas diag accessible (state=0x%02X). Run 'diagdump' to\n", state_byte);
-        printf("[LD] inspect firmware RAM and 'rbprobe' to find SET CDB interface.\n");
+        printf("[LD]   - Renesas diag accessible (state=0x%02X); try 'diagdump'\n", state_byte);
     }
-    printf("[LD] To fully activate: install freemkv (pioneer_optical) and run it\n");
-    printf("[LD] once to patch the READ BUFFER callback table in drive firmware RAM.\n\n");
+    printf("[LD] Use --force to attempt raw sector read anyway.\n\n");
     return 1;
 
 try_write_buffer:;

@@ -3649,6 +3649,21 @@ static int libredrive_activate(void) {
     printf("[LD] Trying MODE SELECT trigger (Pioneer fw 1.11 path)...\n");
     fflush(stdout);
     {
+        /* ---- Knock: WRITE BUFFER mode=0x02 bufid=0x41 magic=[A5 AA AA] ----
+           From pioneer-optical cdb::knock(): arms the drive to accept
+           the hook installation sequence. Must precede MODE SELECT.
+           CDB: 3B 02 41 A5 AA AA 00 00 00 00 (no data phase, len=0) */
+        UCHAR knock_cdb[10] = {0x3B, 0x02, 0x41, 0xA5, 0xAA, 0xAA, 0x00, 0x00, 0x00, 0x00};
+        UCHAR knock_sense[SENSE_SIZE] = {0};
+        int   knock_st = 0;
+        send_scsi(g_hDrive, knock_cdb, 10, NULL, 0,
+                  SCSI_IOCTL_DATA_OUT, knock_sense, &knock_st);
+        printf("[LD]   Knock (3B 02 41 A5 AA AA): %s",
+               knock_st == 0 ? "GOOD" : "FAIL");
+        if (knock_st) printf(" (SK=%02X ASC=%02X)", knock_sense[2]&0x0F, knock_sense[12]);
+        printf("\n");
+        Sleep(50);
+
         /* MODE SELECT(10): opcode=0x55 PF=1 SP=0 param_len=20 */
         UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00};
         /* 8-byte header (all zero) + page 0x01 length 0x0A + {A4 03 00...} */

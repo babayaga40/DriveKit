@@ -3811,7 +3811,12 @@ fw106_logselect:
             int   f1b_st = 0;
             send_scsi(g_hDrive, f1b_cdb, 12, f1b_buf, 0x30,
                       SCSI_IOCTL_DATA_IN, f1b_sense, &f1b_st);
-            Sleep(20);
+            /* MakeMKV waits ~8 seconds between this 0xF1 read and LOG SELECT #1.
+               This delay appears deliberate — likely waiting for the drive's
+               Renesas state machine to settle after the knock. */
+            printf("[LD]   Waiting 8s for drive to settle after knock...\n");
+            fflush(stdout);
+            Sleep(8000);
         }
             /* Full LOG SELECT data for BDR-XD07U fw 1.06, kernel ID05.
                0x500 bytes exactly as captured from MakeMKV USB traffic. */

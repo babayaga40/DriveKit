@@ -2623,29 +2623,37 @@ static uint8_t *udf_read_file_from_dir(uint32_t dir_lba, const char *name,
     uint16_t tag_id = le16(sec);
     if (tag_id != 260 && tag_id != 266) return NULL;
 
-    /* Offset to ext_data_len depends on tag type */
+    /* Offset to ext_data_len depends on tag type.
+       ICB Tag Flags (AD type) are at byte 32 for BOTH FE and EFE (bits[2:0]).
+       FE (260):  EAL@168, ADL@172, ADs@176+EAL
+       EFE (266): EAL@204, ADL@208, ADs@212+EAL
+         Extra EFE fields: Create Date (12B)@96, Reserved (8B)@124,
+         objectSize long_ad (16B)@148 — these push EAL from 168 to 204. */
     uint32_t ext_attr_len, ext_data_len, ad_offset;
     if (tag_id == 260) {
         ext_attr_len = le32(sec + 168);
         ext_data_len = le32(sec + 172);
         ad_offset    = 176 + ext_attr_len;
     } else {
-        /* Extended File Entry (266): 8-byte ObjectSize field at [168], then EAL@176, ADL@180 */
-        ext_attr_len = le32(sec + 176);
-        ext_data_len = le32(sec + 180);
-        ad_offset    = 184 + ext_attr_len;
+        /* Extended File Entry (266): Linux kernel fs/udf/ecma_167.h */
+        ext_attr_len = le32(sec + 204);
+        ext_data_len = le32(sec + 208);
+        ad_offset    = 212 + ext_attr_len;
     }
     if (ad_offset + 8 > 2048) return NULL;
 
-    /* ICB tag: byte[20] = file type, byte[18:19] = AD type in flags */
-    uint8_t  ad_type = (sec[18] >> 3) & 0x07; /* allocation descriptor type */
-    if (ad_type != 1) return NULL; /* we only handle Short ADs for now */
+    /* ICB Tag Flags at byte 32 — bits[2:0] = allocation descriptor type:
+       0=Short AD (8B), 1=Long AD (16B), 2=Extended AD, 3=Inline/ICB */
+    uint8_t  ad_type = sec[32] & 0x07;
+    if (ad_type != 0 && ad_type != 1) return NULL; /* handle Short and Long ADs */
 
-    /* Walk Short ADs in the directory data to find file name */
-    /* Directory data: each extent is an array of File Identifier Descriptors */
-    for (i = ad_offset; i + 8 <= (uint32_t)(ad_offset + ext_data_len) && i + 8 <= 2048; i += 8) {
+    /* Walk ADs in the directory data to find file name.
+       Short AD (type 0): [len/type 4B][loc 4B] = 8B total
+       Long AD  (type 1): [len/type 4B][loc lb_num 4B][loc part_ref 2B][impl_use 6B] = 16B total */
+    uint32_t ad_step = (ad_type == 0) ? 8 : 16;
+    for (i = ad_offset; i + ad_step <= (uint32_t)(ad_offset + ext_data_len) && i + ad_step <= 2048; i += ad_step) {
         uint32_t ext_len  = le32(sec + i) & 0x3FFFFFFF;
-        uint32_t ext_loc  = le32(sec + i + 4);
+        uint32_t ext_loc  = le32(sec + i + 4); /* partition-relative block for Short AD; lb_num for Long AD */
         uint32_t abs_loc  = part_start + ext_loc;
         uint32_t remaining = ext_len;
         uint8_t dsec[2048];
@@ -2695,18 +2703,20 @@ static uint8_t *udf_read_file_from_dir(uint32_t dir_lba, const char *name,
                             fe_ext_data_len = le32(fe + 172);
                             fe_ad_off       = 176 + fe_ext_attr_len;
                         } else {
-                            fe_ext_attr_len = le32(fe + 176);
-                            fe_ext_data_len = le32(fe + 180);
-                            fe_ad_off       = 184 + fe_ext_attr_len;
+                            /* EFE (266): EAL@204, ADL@208, ADs@212+EAL */
+                            fe_ext_attr_len = le32(fe + 204);
+                            fe_ext_data_len = le32(fe + 208);
+                            fe_ad_off       = 212 + fe_ext_attr_len;
                         }
-                        /* Total file size from info_len at offset 56 */
+                        /* Total file size from info_len at offset 56 (8 bytes, take low 4) */
                         uint64_t info_len_lo = le32(fe + 56);
                         uint32_t total = (uint32_t)info_len_lo;
                         if (total == 0 || total > 4*1024*1024) return NULL; /* sanity */
                         uint8_t *out = (uint8_t*)malloc(total);
                         if (!out) return NULL;
                         uint32_t written2 = 0;
-                        uint8_t fe_ad_type = (fe[18] >> 3) & 0x07;
+                        /* ICB Tag Flags at byte 32, bits[2:0] = AD type */
+                        uint8_t fe_ad_type = fe[32] & 0x07;
                         if (fe_ad_type == 3) {
                             /* Inline data (ICB data) */
                             uint32_t inline_len = (fe_ext_data_len < total) ? fe_ext_data_len : total;
@@ -2715,10 +2725,13 @@ static uint8_t *udf_read_file_from_dir(uint32_t dir_lba, const char *name,
                                 *size_out = inline_len;
                                 return out;
                             }
-                        } else if (fe_ad_type == 1) {
-                            /* Short ADs */
+                        } else if (fe_ad_type == 0 || fe_ad_type == 1) {
+                            /* Short ADs (type 0, 8B each) or Long ADs (type 1, 16B each) */
+                            uint32_t fe_ad_sz = (fe_ad_type == 0) ? 8 : 16;
                             uint32_t ad_i;
-                            for (ad_i = fe_ad_off; ad_i + 8 <= (uint32_t)(fe_ad_off + fe_ext_data_len) && ad_i + 8 <= 2048 && written2 < total; ad_i += 8) {
+                            uint32_t fe_ad_end = fe_ad_off + fe_ext_data_len;
+                            if (fe_ad_end > 2048) fe_ad_end = 2048;
+                            for (ad_i = fe_ad_off; ad_i + fe_ad_sz <= fe_ad_end && written2 < total; ad_i += fe_ad_sz) {
                                 uint32_t e_len = le32(fe + ad_i) & 0x3FFFFFFF;
                                 uint32_t e_loc = le32(fe + ad_i + 4);
                                 uint32_t e_abs = part_start + e_loc;
@@ -2967,29 +2980,31 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                         uint16_t mfe_tag = le16(mfe);
                         printf("    [UDF]   Metadata FE tag=%u\n", mfe_tag); fflush(stdout);
                         if (mfe_tag == 260 || mfe_tag == 266) {
-                            uint32_t mfe_eal, mfe_ad_off;
-                            uint8_t  mfe_ad_type = (mfe[18] >> 3) & 7;
-                            /* File Entry (260): EAL@168, ADs start at 176+EAL
-                               Extended File Entry (266): ObjectSize@168(8B), EAL@176, ADs start at 184+EAL */
-                            if (mfe_tag == 260) { mfe_eal = le32(mfe+168); mfe_ad_off = 176+mfe_eal; }
-                            else                { mfe_eal = le32(mfe+176); mfe_ad_off = 184+mfe_eal; }
-                            printf("    [UDF]   Metadata FE: ad_type=%u EAL=%u ad_off=%u\n",
-                                   mfe_ad_type, mfe_eal, mfe_ad_off); fflush(stdout);
-                            /* Walk Short ADs: each covers alloc_unit_size virtual blocks */
-                            uint32_t alloc_unit = 32; /* typical BD-ROM metadata alloc unit */
+                            uint32_t mfe_eal, mfe_adl, mfe_ad_off;
+                            /* ICB Tag Flags at byte 32, bits[2:0] = AD type */
+                            uint8_t  mfe_ad_type = mfe[32] & 0x07;
+                            /* FE (260): EAL@168, ADL@172, ADs@176+EAL
+                               EFE (266): EAL@204, ADL@208, ADs@212+EAL */
+                            if (mfe_tag == 260) { mfe_eal = le32(mfe+168); mfe_adl = le32(mfe+172); mfe_ad_off = 176+mfe_eal; }
+                            else                { mfe_eal = le32(mfe+204); mfe_adl = le32(mfe+208); mfe_ad_off = 212+mfe_eal; }
+                            printf("    [UDF]   Metadata FE: ad_type=%u EAL=%u ADL=%u ad_off=%u\n",
+                                   mfe_ad_type, mfe_eal, mfe_adl, mfe_ad_off); fflush(stdout);
+                            /* Walk ADs: each AD entry maps a contiguous run of virtual blocks
+                               to physical LBAs in the main (physical) partition.
+                               Short AD (type 0): 8B — [len/ext_type 4B][phys_loc 4B]
+                               Long AD  (type 1): 16B — [len/ext_type 4B][lb_num 4B][part_ref 2B][impl_use 6B] */
+                            uint32_t ad_sz = (mfe_ad_type == 0) ? 8 : 16;
                             uint32_t vblock = 0;
                             uint32_t ad_i2;
-                            for (ad_i2 = mfe_ad_off; ad_i2 + 8 <= 2048; ad_i2 += (mfe_ad_type==1?8:16)) {
-                                uint32_t ad_len, ad_loc;
-                                if (mfe_ad_type == 1) { /* Short AD */
-                                    ad_len = le32(mfe + ad_i2) & 0x3FFFFFFF;
-                                    ad_loc = le32(mfe + ad_i2 + 4);
-                                } else if (mfe_ad_type == 3) { /* Long AD */
-                                    ad_len = le32(mfe + ad_i2) & 0x3FFFFFFF;
-                                    ad_loc = le32(mfe + ad_i2 + 4);
-                                } else break;
+                            uint32_t ad_end = mfe_ad_off + mfe_adl;
+                            if (ad_end > 2048) ad_end = 2048;
+                            for (ad_i2 = mfe_ad_off; ad_i2 + ad_sz <= ad_end; ad_i2 += ad_sz) {
+                                uint32_t ad_len = le32(mfe + ad_i2) & 0x3FFFFFFF;
+                                uint32_t ad_loc = le32(mfe + ad_i2 + 4); /* phys partition-relative LBA */
                                 if (ad_len == 0) break;
                                 uint32_t blocks_in_extent = (ad_len + 2047) / 2048;
+                                printf("    [UDF]   MetaFE AD[%u]: len=%u loc=%u vblock=%u..%u\n",
+                                       (ad_i2-mfe_ad_off)/ad_sz, ad_len, ad_loc, vblock, vblock+blocks_in_extent-1); fflush(stdout);
                                 if (root_lb >= vblock && root_lb < vblock + blocks_in_extent) {
                                     candidate = part_start + ad_loc + (root_lb - vblock);
                                     printf("    [UDF]   root_lb=%u → vblock_base=%u ad_loc=%u → phys LBA %u\n",
@@ -2997,7 +3012,6 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                     break;
                                 }
                                 vblock += blocks_in_extent;
-                                if (ad_i2 + (mfe_ad_type==1?8:16) > 2048) break;
                             }
                         }
                     }
@@ -3149,20 +3163,27 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
         rfe_ext_attr_len = le32(rfe + 168); rfe_ext_data_len = le32(rfe + 172);
         rfe_ad_off = 176 + rfe_ext_attr_len;
     } else {
-        rfe_ext_attr_len = le32(rfe + 176); rfe_ext_data_len = le32(rfe + 180);
-        rfe_ad_off = 184 + rfe_ext_attr_len;
+        /* EFE (266): EAL@204, ADL@208, ADs@212+EAL */
+        rfe_ext_attr_len = le32(rfe + 204); rfe_ext_data_len = le32(rfe + 208);
+        rfe_ad_off = 212 + rfe_ext_attr_len;
     }
-    uint8_t rfe_ad_type = (rfe[18] >> 3) & 0x07;
-    printf("    [UDF] Root FE: ext_attr_len=%u ext_data_len=%u ad_off=%u ad_type=%u\n",
+    /* ICB Tag Flags at byte 32, bits[2:0] = AD type (0=Short, 1=Long) */
+    uint8_t rfe_ad_type = rfe[32] & 0x07;
+    printf("    [UDF] Root FE: EAL=%u ADL=%u ad_off=%u ad_type=%u\n",
         rfe_ext_attr_len, rfe_ext_data_len, rfe_ad_off, rfe_ad_type); fflush(stdout);
-    if (rfe_ad_type != 1) {
-        printf("    [UDF] AD type %u != 1 (Short AD), cannot walk directory\n", rfe_ad_type); fflush(stdout);
+    if (rfe_ad_type != 0 && rfe_ad_type != 1) {
+        printf("    [UDF] AD type %u not Short(0) or Long(1), cannot walk directory\n", rfe_ad_type); fflush(stdout);
         return 1;
     }
 
-    /* Scan root directory Short ADs for a folder named "AACS" */
+    /* Scan root directory ADs for a folder named "AACS"
+       Short AD (type 0): 8B — [len/type 4B][loc 4B]
+       Long AD  (type 1): 16B — [len/type 4B][lb_num 4B][part_ref 2B][impl_use 6B] */
+    uint32_t rfe_ad_step = (rfe_ad_type == 0) ? 8 : 16;
     uint32_t ad_i;
-    for (ad_i = rfe_ad_off; ad_i + 8 <= (uint32_t)(rfe_ad_off + rfe_ext_data_len) && ad_i + 8 <= 2048; ad_i += 8) {
+    uint32_t rfe_ad_end = rfe_ad_off + rfe_ext_data_len;
+    if (rfe_ad_end > 2048) rfe_ad_end = 2048;
+    for (ad_i = rfe_ad_off; ad_i + rfe_ad_step <= rfe_ad_end; ad_i += rfe_ad_step) {
         uint32_t e_len = le32(rfe + ad_i) & 0x3FFFFFFF;
         uint32_t e_loc = le32(rfe + ad_i + 4);
         uint32_t e_abs = part_start + e_loc;

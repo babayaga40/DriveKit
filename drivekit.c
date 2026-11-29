@@ -2635,10 +2635,12 @@ static uint8_t *udf_read_file_from_dir(uint32_t dir_lba, const char *name,
         ext_data_len = le32(sec + 172);
         ad_offset    = 176 + ext_attr_len;
     } else {
-        /* Extended File Entry (266): Linux kernel fs/udf/ecma_167.h */
-        ext_attr_len = le32(sec + 204);
-        ext_data_len = le32(sec + 208);
-        ad_offset    = 212 + ext_attr_len;
+        /* Extended File Entry (266): EAL@208, ADL@212, ADs@216+EAL
+           BD-ROM mastering tools use 12B reserved (not 8B per ECMA-167),
+           pushing impIdent to 168 (not 164), EAL to 208 (not 204). */
+        ext_attr_len = le32(sec + 208);
+        ext_data_len = le32(sec + 212);
+        ad_offset    = 216 + ext_attr_len;
     }
     if (ad_offset + 8 > 2048) return NULL;
 
@@ -2984,9 +2986,12 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                             /* ICB Tag Flags at byte 32, bits[2:0] = AD type */
                             uint8_t  mfe_ad_type = mfe[32] & 0x07;
                             /* FE (260): EAL@168, ADL@172, ADs@176+EAL
-                               EFE (266): EAL@204, ADL@208, ADs@212+EAL */
+                               EFE (266): EAL@208, ADL@212, ADs@216+EAL
+                               Note: standard ECMA-167 says EAL@204/ADL@208, but many BD-ROM
+                               mastering tools use 12B reserved (not 8B) pushing fields 4B later.
+                               impIdent starts at 168 (not 164) on this disc, confirming +4B shift. */
                             if (mfe_tag == 260) { mfe_eal = le32(mfe+168); mfe_adl = le32(mfe+172); mfe_ad_off = 176+mfe_eal; }
-                            else                { mfe_eal = le32(mfe+204); mfe_adl = le32(mfe+208); mfe_ad_off = 212+mfe_eal; }
+                            else                { mfe_eal = le32(mfe+208); mfe_adl = le32(mfe+212); mfe_ad_off = 216+mfe_eal; }
                             /* Dump raw bytes around ICB tag and EAL/ADL for diagnosis */
                             printf("    [UDF]   MetaFE raw[16..35] ICBtag: "
                                    "%02X%02X %02X%02X %02X%02X %02X%02X %02X%02X "
@@ -2994,14 +2999,16 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                    mfe[16],mfe[17],mfe[18],mfe[19],mfe[20],mfe[21],mfe[22],mfe[23],
                                    mfe[24],mfe[25],mfe[26],mfe[27],mfe[28],mfe[29],mfe[30],mfe[31],
                                    mfe[32],mfe[33],mfe[34],mfe[35]); fflush(stdout);
-                            printf("    [UDF]   MetaFE raw[160..215]: "
+                            printf("    [UDF]   MetaFE raw[160..231]: "
                                    "%02X%02X%02X%02X %02X%02X%02X%02X "
                                    "%02X%02X%02X%02X %02X%02X%02X%02X "
                                    "%02X%02X%02X%02X %02X%02X%02X%02X "
                                    "%02X%02X%02X%02X %02X%02X%02X%02X "
                                    "%02X%02X%02X%02X %02X%02X%02X%02X "
                                    "%02X%02X%02X%02X %02X%02X%02X%02X "
-                                   "%02X%02X%02X%02X %02X%02X\n",
+                                   "%02X%02X%02X%02X %02X%02X%02X%02X "
+                                   "%02X%02X%02X%02X %02X%02X%02X%02X "
+                                   "%02X%02X%02X%02X %02X%02X%02X%02X\n",
                                    mfe[160],mfe[161],mfe[162],mfe[163],
                                    mfe[164],mfe[165],mfe[166],mfe[167],
                                    mfe[168],mfe[169],mfe[170],mfe[171],
@@ -3015,7 +3022,11 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                    mfe[200],mfe[201],mfe[202],mfe[203],
                                    mfe[204],mfe[205],mfe[206],mfe[207],
                                    mfe[208],mfe[209],mfe[210],mfe[211],
-                                   mfe[212],mfe[213]); fflush(stdout);
+                                   mfe[212],mfe[213],mfe[214],mfe[215],
+                                   mfe[216],mfe[217],mfe[218],mfe[219],
+                                   mfe[220],mfe[221],mfe[222],mfe[223],
+                                   mfe[224],mfe[225],mfe[226],mfe[227],
+                                   mfe[228],mfe[229],mfe[230],mfe[231]); fflush(stdout);
                             printf("    [UDF]   Metadata FE: ad_type=%u EAL=%u ADL=%u ad_off=%u\n",
                                    mfe_ad_type, mfe_eal, mfe_adl, mfe_ad_off); fflush(stdout);
                             /* Walk ADs: each AD entry maps a contiguous run of virtual blocks
@@ -3026,6 +3037,8 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                             uint32_t vblock = 0;
                             uint32_t ad_i2;
                             uint32_t ad_end = mfe_ad_off + mfe_adl;
+                            /* If ADL=0 (broken mastering tool), scan ADs until zero-length sentinel */
+                            if (mfe_adl == 0) ad_end = 2048;
                             if (ad_end > 2048) ad_end = 2048;
                             for (ad_i2 = mfe_ad_off; ad_i2 + ad_sz <= ad_end; ad_i2 += ad_sz) {
                                 uint32_t ad_len = le32(mfe + ad_i2) & 0x3FFFFFFF;
@@ -3194,14 +3207,16 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
            rfe[16],rfe[17],rfe[18],rfe[19],rfe[20],rfe[21],rfe[22],rfe[23],
            rfe[24],rfe[25],rfe[26],rfe[27],rfe[28],rfe[29],rfe[30],rfe[31],
            rfe[32],rfe[33],rfe[34],rfe[35]); fflush(stdout);
-    printf("    [UDF] Root FE raw[160..215]: "
+    printf("    [UDF] Root FE raw[160..231]: "
            "%02X%02X%02X%02X %02X%02X%02X%02X "
            "%02X%02X%02X%02X %02X%02X%02X%02X "
            "%02X%02X%02X%02X %02X%02X%02X%02X "
            "%02X%02X%02X%02X %02X%02X%02X%02X "
            "%02X%02X%02X%02X %02X%02X%02X%02X "
            "%02X%02X%02X%02X %02X%02X%02X%02X "
-           "%02X%02X%02X%02X %02X%02X\n",
+           "%02X%02X%02X%02X %02X%02X%02X%02X "
+           "%02X%02X%02X%02X %02X%02X%02X%02X "
+           "%02X%02X%02X%02X %02X%02X%02X%02X\n",
            rfe[160],rfe[161],rfe[162],rfe[163],
            rfe[164],rfe[165],rfe[166],rfe[167],
            rfe[168],rfe[169],rfe[170],rfe[171],
@@ -3215,16 +3230,21 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
            rfe[200],rfe[201],rfe[202],rfe[203],
            rfe[204],rfe[205],rfe[206],rfe[207],
            rfe[208],rfe[209],rfe[210],rfe[211],
-           rfe[212],rfe[213]); fflush(stdout);
+           rfe[212],rfe[213],rfe[214],rfe[215],
+           rfe[216],rfe[217],rfe[218],rfe[219],
+           rfe[220],rfe[221],rfe[222],rfe[223],
+           rfe[224],rfe[225],rfe[226],rfe[227],
+           rfe[228],rfe[229],rfe[230],rfe[231]); fflush(stdout);
 
     uint32_t rfe_ext_attr_len, rfe_ext_data_len, rfe_ad_off;
     if (rfe_tag == 260) {
         rfe_ext_attr_len = le32(rfe + 168); rfe_ext_data_len = le32(rfe + 172);
         rfe_ad_off = 176 + rfe_ext_attr_len;
     } else {
-        /* EFE (266): EAL@204, ADL@208, ADs@212+EAL */
-        rfe_ext_attr_len = le32(rfe + 204); rfe_ext_data_len = le32(rfe + 208);
-        rfe_ad_off = 212 + rfe_ext_attr_len;
+        /* EFE (266): EAL@208, ADL@212, ADs@216+EAL
+           Note: 12B reserved field (not 8B) pushes fields 4B later than ECMA-167 standard */
+        rfe_ext_attr_len = le32(rfe + 208); rfe_ext_data_len = le32(rfe + 212);
+        rfe_ad_off = 216 + rfe_ext_attr_len;
     }
     /* ICB Tag Flags at byte 32, bits[2:0] = AD type (0=Short, 1=Long) */
     uint8_t rfe_ad_type = rfe[32] & 0x07;
@@ -3241,6 +3261,8 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
     uint32_t rfe_ad_step = (rfe_ad_type == 0) ? 8 : 16;
     uint32_t ad_i;
     uint32_t rfe_ad_end = rfe_ad_off + rfe_ext_data_len;
+    /* If ADL=0 (broken mastering tool), scan ADs until zero-length sentinel */
+    if (rfe_ext_data_len == 0) rfe_ad_end = 2048;
     if (rfe_ad_end > 2048) rfe_ad_end = 2048;
     for (ad_i = rfe_ad_off; ad_i + rfe_ad_step <= rfe_ad_end; ad_i += rfe_ad_step) {
         uint32_t e_len = le32(rfe + ad_i) & 0x3FFFFFFF;

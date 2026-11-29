@@ -9997,22 +9997,34 @@ int main(int argc, char *argv[])
         UCHAR sense[SENSE_SIZE]; int st=0, nc=0, i;
         /* sendcdb 3B 05 FE 00 00 00 00 01 00 00
            Sends raw CDB to drive, direction OUT with zero payload
-           Usage: drivekit sendcdb G 3B 05 FE 00 00 00 00 01 00 00 */
-        /* Parse hex bytes from remaining args */
-        for(i=3; i<argc && nc<16; i++)
+           Usage: drivekit sendcdb G 3B 05 FE 00 00 00 00 01 00 00
+           Usage: drivekit sendcdb G 3B 02 92 00 0D 3C 00 00 04 00 --data 00 00 00 00 */
+        /* Parse hex bytes from remaining args; stop at --data */
+        int data_arg = -1;
+        for(i=3; i<argc && nc<16; i++) {
+            if (strcmp(argv[i], "--data") == 0) { data_arg = i+1; break; }
             cdb[nc++]=(UCHAR)strtol(argv[i],NULL,16);
-        if(nc<6){printf("Usage: drivekit sendcdb G 3B 05 FE 00 00 00 00 01 00 00\n");}
+        }
+        if(nc<6){printf("Usage: drivekit sendcdb G 3B 02 92 00 0D 3C 00 00 04 00 [--data HH HH ...]\n");}
         else {
             int direction = SCSI_IOCTL_DATA_OUT;
             /* Auto-detect direction: 0x3C = READ BUFFER → DATA_IN */
             if (cdb[0] == 0x3C || cdb[0] == 0x12 || cdb[0] == 0x03 ||
                 cdb[0] == 0x4A || cdb[0] == 0x46 || cdb[0] == 0x51)
                 direction = SCSI_IOCTL_DATA_IN;
-            /* For IN commands use empty buffer, for OUT use unlock payload */
-            if (direction == SCSI_IOCTL_DATA_IN)
+            /* For IN commands use empty buffer; for OUT use --data if given,
+               else build unlock payload */
+            if (direction == SCSI_IOCTL_DATA_IN) {
                 memset(payload, 0, PAYLOAD_SIZE);
-            else
+            } else if (data_arg >= 0) {
+                /* --data HH HH ... : explicit output payload bytes */
+                memset(payload, 0, PAYLOAD_SIZE);
+                int di = 0;
+                for (i = data_arg; i < argc && di < (int)PAYLOAD_SIZE; i++, di++)
+                    payload[di] = (UCHAR)strtol(argv[i], NULL, 16);
+            } else {
                 build_pioneer_payload_auto(payload);
+            }
             {
                 DWORD xfer = 0;
                 if (nc == 6)  xfer = cdb[4];

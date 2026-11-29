@@ -3655,12 +3655,16 @@ static int libredrive_activate(void) {
          3C 0E C0 DE 00 00 00 00 40 00
        If mode=0x0E handler is live (≠ default reject), hook is installed.
        Then send SET encryption=OFF: 3C 0E C0 DE 01 00 00 00 40 00 */
-    /* For fw 1.06 (kernel ID05), MakeMKV sends the WRITE BUFFER directly
-       without knock/MODE SELECT. For fw 1.11 (XD06U), knock+MODE SELECT
-       is required. We attempt knock+MODE SELECT for all drives (they just
-       return CHECK CONDITION on fw 1.06 which is harmless), then proceed
-       to WRITE BUFFER which is the actual activation step. */
-    printf("[LD] Trying MODE SELECT trigger (Pioneer fw 1.11 path, may be skipped on fw 1.06)...\n");
+    /* ---- fw 1.06 path: LOG SELECT + 4-byte WRITE BUFFER trigger ----
+       MakeMKV's sequence for BDR-XD07U fw 1.06 (kernel ID05) has NO knock
+       and NO MODE SELECT — just READ BUFFER 0xF1 (probe, done above) then
+       directly LOG SELECT then WRITE BUFFER trigger.
+       The knock+MODE SELECT path below is for fw 1.11 only. */
+    if (strncmp(g_kernelID, "ID05", 4) == 0) {
+        goto fw106_logselect;
+    }
+
+    printf("[LD] Trying MODE SELECT trigger (Pioneer fw 1.11 path)...\n");
     fflush(stdout);
     {
         /* ---- Knock: WRITE BUFFER mode=0x02 bufid=0x41 magic=[A5 AA AA] ----
@@ -3709,15 +3713,15 @@ static int libredrive_activate(void) {
             printf("\n");
         }
 
-        /* ---- LOG SELECT: inject LibreDrive RAM patch (fw 1.06 / kernel ID05) ----
-           From Wireshark capture of MakeMKV activating BDR-XD07U fw 1.06:
-           CDB: 4C 00 00 00 00 00 00 05 00 00 00 00  (12-byte, param len = 0x0500)
-           Data: 0x500 bytes = 24-byte header + 0x420-byte LibreDrive payload
-                 + 0xBC bytes trailing copyright padding.
-           The LOG SELECT carries the full patch in one shot — no WRITE BUFFER
-           mode=6 needed. After this, a 4-byte WRITE BUFFER to RAM triggers
-           the hook installation. */
-        if (strncmp(g_kernelID, "ID05", 4) == 0) {
+    } /* end fw 1.11 MODE SELECT block */
+
+fw106_logselect:
+    /* ---- LOG SELECT: inject LibreDrive RAM patch (fw 1.06 / kernel ID05) ----
+       From Wireshark capture of MakeMKV activating BDR-XD07U fw 1.06:
+       CDB: 4C 00 00 00 00 00 00 05 00 00 00 00  (12-byte, param len = 0x0500)
+       Data: 0x500 bytes = 27-byte header + LibreDrive patch payload.
+       No knock or MODE SELECT precedes this on fw 1.06. */
+    if (strncmp(g_kernelID, "ID05", 4) == 0) {
             /* Full LOG SELECT data for BDR-XD07U fw 1.06, kernel ID05.
                0x500 bytes exactly as captured from MakeMKV USB traffic. */
             static const UCHAR logsel_xd07u_1_06[0x500] = {
@@ -3871,7 +3875,6 @@ static int libredrive_activate(void) {
             printf("[LD] LibreDrive activated! (Pioneer MODE SELECT / FreeMKV hook)\n\n");
             return 0;
         }
-    }
 
     /* ---- Try VID read (renesas.rs VID_CDB) as alternate active check ----
        If the drive is active (encryption bypassed), reading VID directly

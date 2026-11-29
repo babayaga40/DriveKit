@@ -2987,6 +2987,35 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                EFE (266): EAL@204, ADL@208, ADs@212+EAL */
                             if (mfe_tag == 260) { mfe_eal = le32(mfe+168); mfe_adl = le32(mfe+172); mfe_ad_off = 176+mfe_eal; }
                             else                { mfe_eal = le32(mfe+204); mfe_adl = le32(mfe+208); mfe_ad_off = 212+mfe_eal; }
+                            /* Dump raw bytes around ICB tag and EAL/ADL for diagnosis */
+                            printf("    [UDF]   MetaFE raw[16..35] ICBtag: "
+                                   "%02X%02X %02X%02X %02X%02X %02X%02X %02X%02X "
+                                   "%02X%02X %02X%02X %02X%02X %02X%02X %02X%02X\n",
+                                   mfe[16],mfe[17],mfe[18],mfe[19],mfe[20],mfe[21],mfe[22],mfe[23],
+                                   mfe[24],mfe[25],mfe[26],mfe[27],mfe[28],mfe[29],mfe[30],mfe[31],
+                                   mfe[32],mfe[33],mfe[34],mfe[35]); fflush(stdout);
+                            printf("    [UDF]   MetaFE raw[160..215]: "
+                                   "%02X%02X%02X%02X %02X%02X%02X%02X "
+                                   "%02X%02X%02X%02X %02X%02X%02X%02X "
+                                   "%02X%02X%02X%02X %02X%02X%02X%02X "
+                                   "%02X%02X%02X%02X %02X%02X%02X%02X "
+                                   "%02X%02X%02X%02X %02X%02X%02X%02X "
+                                   "%02X%02X%02X%02X %02X%02X%02X%02X "
+                                   "%02X%02X%02X%02X %02X%02X\n",
+                                   mfe[160],mfe[161],mfe[162],mfe[163],
+                                   mfe[164],mfe[165],mfe[166],mfe[167],
+                                   mfe[168],mfe[169],mfe[170],mfe[171],
+                                   mfe[172],mfe[173],mfe[174],mfe[175],
+                                   mfe[176],mfe[177],mfe[178],mfe[179],
+                                   mfe[180],mfe[181],mfe[182],mfe[183],
+                                   mfe[184],mfe[185],mfe[186],mfe[187],
+                                   mfe[188],mfe[189],mfe[190],mfe[191],
+                                   mfe[192],mfe[193],mfe[194],mfe[195],
+                                   mfe[196],mfe[197],mfe[198],mfe[199],
+                                   mfe[200],mfe[201],mfe[202],mfe[203],
+                                   mfe[204],mfe[205],mfe[206],mfe[207],
+                                   mfe[208],mfe[209],mfe[210],mfe[211],
+                                   mfe[212],mfe[213]); fflush(stdout);
                             printf("    [UDF]   Metadata FE: ad_type=%u EAL=%u ADL=%u ad_off=%u\n",
                                    mfe_ad_type, mfe_eal, mfe_adl, mfe_ad_off); fflush(stdout);
                             /* Walk ADs: each AD entry maps a contiguous run of virtual blocks
@@ -3157,6 +3186,36 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
     uint16_t rfe_tag = le16(rfe);
     printf("    [UDF] Root FE tag=%u (want 260=FE or 266=EFE)\n", rfe_tag); fflush(stdout);
     if (rfe_tag != 260 && rfe_tag != 266) return 1;
+
+    /* Dump raw bytes for diagnosis */
+    printf("    [UDF] Root FE raw[16..35] ICBtag: "
+           "%02X%02X %02X%02X %02X%02X %02X%02X %02X%02X "
+           "%02X%02X %02X%02X %02X%02X %02X%02X %02X%02X\n",
+           rfe[16],rfe[17],rfe[18],rfe[19],rfe[20],rfe[21],rfe[22],rfe[23],
+           rfe[24],rfe[25],rfe[26],rfe[27],rfe[28],rfe[29],rfe[30],rfe[31],
+           rfe[32],rfe[33],rfe[34],rfe[35]); fflush(stdout);
+    printf("    [UDF] Root FE raw[160..215]: "
+           "%02X%02X%02X%02X %02X%02X%02X%02X "
+           "%02X%02X%02X%02X %02X%02X%02X%02X "
+           "%02X%02X%02X%02X %02X%02X%02X%02X "
+           "%02X%02X%02X%02X %02X%02X%02X%02X "
+           "%02X%02X%02X%02X %02X%02X%02X%02X "
+           "%02X%02X%02X%02X %02X%02X%02X%02X "
+           "%02X%02X%02X%02X %02X%02X\n",
+           rfe[160],rfe[161],rfe[162],rfe[163],
+           rfe[164],rfe[165],rfe[166],rfe[167],
+           rfe[168],rfe[169],rfe[170],rfe[171],
+           rfe[172],rfe[173],rfe[174],rfe[175],
+           rfe[176],rfe[177],rfe[178],rfe[179],
+           rfe[180],rfe[181],rfe[182],rfe[183],
+           rfe[184],rfe[185],rfe[186],rfe[187],
+           rfe[188],rfe[189],rfe[190],rfe[191],
+           rfe[192],rfe[193],rfe[194],rfe[195],
+           rfe[196],rfe[197],rfe[198],rfe[199],
+           rfe[200],rfe[201],rfe[202],rfe[203],
+           rfe[204],rfe[205],rfe[206],rfe[207],
+           rfe[208],rfe[209],rfe[210],rfe[211],
+           rfe[212],rfe[213]); fflush(stdout);
 
     uint32_t rfe_ext_attr_len, rfe_ext_data_len, rfe_ad_off;
     if (rfe_tag == 260) {

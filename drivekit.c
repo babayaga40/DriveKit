@@ -2776,6 +2776,10 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
     uint32_t root_icb_lba = 0;
     uint32_t meta_file_lba = 0;    /* Metadata File ICB LBA (Type 2 partition map) */
     uint32_t meta_mirror_lba = 0;  /* Metadata Mirror File ICB LBA */
+    /* MetaFE AD mapping saved for use in Root FE directory walk:
+       virtual block N → physical LBA = part_start + meta_phys_offset + (N - meta_vblock_base2) */
+    uint32_t meta_phys_offset = 0;
+    uint32_t meta_vblock_base2 = 0;
     int i;
 
     /* Wake the drive / keep it spinning */
@@ -2971,6 +2975,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                    blocks, where loc is a physical LBA in the main partition.
                    For root_lb=N: find which AD covers block N, compute physical LBA. */
                 uint32_t candidate = 0;
+                /* meta_phys_offset and meta_vblock_base2 declared at function scope above */
                 if (root_pr == 0) {
                     /* Physical partition: direct mapping */
                     candidate = part_start + root_lb;
@@ -3049,6 +3054,8 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                        (ad_i2-mfe_ad_off)/ad_sz, ad_len, ad_loc, vblock, vblock+blocks_in_extent-1); fflush(stdout);
                                 if (root_lb >= vblock && root_lb < vblock + blocks_in_extent) {
                                     candidate = part_start + ad_loc + (root_lb - vblock);
+                                    meta_phys_offset = ad_loc;
+                                    meta_vblock_base2 = vblock;
                                     printf("    [UDF]   root_lb=%u → vblock_base=%u ad_loc=%u → phys LBA %u\n",
                                            root_lb, vblock, ad_loc, candidate); fflush(stdout);
                                     break;
@@ -3267,9 +3274,17 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
     for (ad_i = rfe_ad_off; ad_i + rfe_ad_step <= rfe_ad_end; ad_i += rfe_ad_step) {
         uint32_t e_len = le32(rfe + ad_i) & 0x3FFFFFFF;
         uint32_t e_loc = le32(rfe + ad_i + 4);
-        uint32_t e_abs = part_start + e_loc;
+        if (e_len == 0) break;
+        /* e_loc is a virtual block number in the metadata partition.
+           Map through MetaFE AD: vblock → part_start + meta_phys_offset + (vblock - meta_vblock_base2) */
+        uint32_t e_abs;
+        if (meta_phys_offset || meta_vblock_base2 == 0) {
+            e_abs = part_start + meta_phys_offset + (e_loc - meta_vblock_base2);
+        } else {
+            e_abs = part_start + e_loc; /* fallback: direct mapping */
+        }
         uint32_t e_secs = (e_len + 2047) / 2048;
-        printf("    [UDF]   Root AD: len=%u loc=%u abs=%u secs=%u\n", e_len, e_loc, e_abs, e_secs); fflush(stdout);
+        printf("    [UDF]   Root AD: len=%u vblock=%u abs=%u secs=%u\n", e_len, e_loc, e_abs, e_secs); fflush(stdout);
         uint32_t si;
         for (si = 0; si < e_secs; si++) {
             uint8_t dsec[2048];
@@ -3298,12 +3313,19 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                 }
                 printf("    [UDF]     FID @ pos=%u fc=0x%02X l_fi=%u icb=%u name='%s'\n",
                     pos, fc, l_fi, icb_loc, fn_buf); fflush(stdout);
-                if ((fc & 0x02) == 0 && (fc & 0x04) && l_fi > 0) {
-                    /* directory bit set */
+                if ((fc & 0x02) && l_fi > 0) {
+                    /* ECMA-167 §7.6: file characteristics bit 1 = Directory */
                     if (strcmp(fn_buf, "AACS") == 0) {
                         *part_start_out = part_start;
-                        *aacs_lba_out   = part_start + icb_loc;
-                        printf("    [UDF] Found AACS dir! aacs_lba=%u\n", *aacs_lba_out); fflush(stdout);
+                        /* icb_loc is a virtual block in the metadata partition; map to physical */
+                        uint32_t aacs_phys;
+                        if (meta_phys_offset || meta_vblock_base2 == 0) {
+                            aacs_phys = part_start + meta_phys_offset + (icb_loc - meta_vblock_base2);
+                        } else {
+                            aacs_phys = part_start + icb_loc;
+                        }
+                        *aacs_lba_out = aacs_phys;
+                        printf("    [UDF] Found AACS dir! vblock=%u aacs_lba=%u\n", icb_loc, *aacs_lba_out); fflush(stdout);
                         return 0;
                     }
                 }

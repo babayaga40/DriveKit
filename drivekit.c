@@ -3289,6 +3289,18 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
         for (si = 0; si < e_secs; si++) {
             uint8_t dsec[2048];
             if (read10(e_abs + si, 1, dsec, NULL)) { printf("    [UDF]     Dir sector read failed\n"); fflush(stdout); continue; }
+            /* Dump first 128 bytes of directory sector for diagnosis */
+            printf("    [UDF]     Dir sector LBA=%u raw[0..127]:\n", e_abs+si);
+            uint32_t dbi;
+            for (dbi = 0; dbi < 128; dbi += 16) {
+                printf("    [UDF]     [%3u] %02X%02X%02X%02X %02X%02X%02X%02X  %02X%02X%02X%02X %02X%02X%02X%02X\n",
+                    dbi,
+                    dsec[dbi+0],dsec[dbi+1],dsec[dbi+2],dsec[dbi+3],
+                    dsec[dbi+4],dsec[dbi+5],dsec[dbi+6],dsec[dbi+7],
+                    dsec[dbi+8],dsec[dbi+9],dsec[dbi+10],dsec[dbi+11],
+                    dsec[dbi+12],dsec[dbi+13],dsec[dbi+14],dsec[dbi+15]);
+            }
+            fflush(stdout);
             uint32_t pos = 0;
             while (pos + 38 <= 2048) {
                 if (le16(dsec + pos) != 257) { pos++; continue; }

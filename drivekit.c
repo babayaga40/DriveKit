@@ -2776,8 +2776,15 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
     uint32_t root_icb_lba = 0;
     uint32_t meta_file_lba = 0;    /* Metadata File ICB LBA (Type 2 partition map) */
     uint32_t meta_mirror_lba = 0;  /* Metadata Mirror File ICB LBA */
-    /* MetaFE AD mapping saved for use in Root FE directory walk:
-       virtual block N → physical LBA = part_start + meta_phys_offset + (N - meta_vblock_base2) */
+    /* MetaFE AD table: maps all virtual block extents to physical LBAs.
+       virtual block N → physical LBA = part_start + meta_ad_phys[i] + (N - meta_ad_vstart[i])
+       for the i where meta_ad_vstart[i] <= N < meta_ad_vstart[i] + meta_ad_len[i] */
+    #define META_AD_MAX 32
+    uint32_t meta_ad_vstart[META_AD_MAX]; /* vblock start of each AD extent */
+    uint32_t meta_ad_phys[META_AD_MAX];   /* physical partition-relative LBA (ad_loc) */
+    uint32_t meta_ad_len[META_AD_MAX];    /* number of blocks in extent */
+    uint32_t meta_ad_count = 0;
+    /* Legacy single-extent fields kept for compat */
     uint32_t meta_phys_offset = 0;
     uint32_t meta_vblock_base2 = 0;
     int i;
@@ -3052,13 +3059,19 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                 uint32_t blocks_in_extent = (ad_len + 2047) / 2048;
                                 printf("    [UDF]   MetaFE AD[%u]: len=%u loc=%u vblock=%u..%u\n",
                                        (ad_i2-mfe_ad_off)/ad_sz, ad_len, ad_loc, vblock, vblock+blocks_in_extent-1); fflush(stdout);
-                                if (root_lb >= vblock && root_lb < vblock + blocks_in_extent) {
+                                /* Save all extents in the AD table for later vblock→LBA lookups */
+                                if (meta_ad_count < META_AD_MAX) {
+                                    meta_ad_vstart[meta_ad_count] = vblock;
+                                    meta_ad_phys[meta_ad_count]   = ad_loc;
+                                    meta_ad_len[meta_ad_count]    = blocks_in_extent;
+                                    meta_ad_count++;
+                                }
+                                if (!candidate && root_lb >= vblock && root_lb < vblock + blocks_in_extent) {
                                     candidate = part_start + ad_loc + (root_lb - vblock);
                                     meta_phys_offset = ad_loc;
                                     meta_vblock_base2 = vblock;
                                     printf("    [UDF]   root_lb=%u → vblock_base=%u ad_loc=%u → phys LBA %u\n",
                                            root_lb, vblock, ad_loc, candidate); fflush(stdout);
-                                    break;
                                 }
                                 vblock += blocks_in_extent;
                             }
@@ -3277,11 +3290,17 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
         if (e_len == 0) break;
         /* e_loc is a virtual block number in the metadata partition.
            Map through MetaFE AD: vblock → part_start + meta_phys_offset + (vblock - meta_vblock_base2) */
-        uint32_t e_abs;
-        if (meta_phys_offset || meta_vblock_base2 == 0) {
-            e_abs = part_start + meta_phys_offset + (e_loc - meta_vblock_base2);
-        } else {
-            e_abs = part_start + e_loc; /* fallback: direct mapping */
+        /* Map virtual block e_loc through MetaFE AD table to physical LBA */
+        uint32_t e_abs = 0;
+        {
+            uint32_t ti;
+            for (ti = 0; ti < meta_ad_count; ti++) {
+                if (e_loc >= meta_ad_vstart[ti] && e_loc < meta_ad_vstart[ti] + meta_ad_len[ti]) {
+                    e_abs = part_start + meta_ad_phys[ti] + (e_loc - meta_ad_vstart[ti]);
+                    break;
+                }
+            }
+            if (!e_abs) e_abs = part_start + e_loc; /* fallback */
         }
         uint32_t e_secs = (e_len + 2047) / 2048;
         printf("    [UDF]   Root AD: len=%u vblock=%u abs=%u secs=%u\n", e_len, e_loc, e_abs, e_secs); fflush(stdout);
@@ -3289,55 +3308,54 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
         for (si = 0; si < e_secs; si++) {
             uint8_t dsec[2048];
             if (read10(e_abs + si, 1, dsec, NULL)) { printf("    [UDF]     Dir sector read failed\n"); fflush(stdout); continue; }
-            /* Dump first 128 bytes of directory sector for diagnosis */
-            printf("    [UDF]     Dir sector LBA=%u raw[0..127]:\n", e_abs+si);
-            uint32_t dbi;
-            for (dbi = 0; dbi < 128; dbi += 16) {
-                printf("    [UDF]     [%3u] %02X%02X%02X%02X %02X%02X%02X%02X  %02X%02X%02X%02X %02X%02X%02X%02X\n",
-                    dbi,
-                    dsec[dbi+0],dsec[dbi+1],dsec[dbi+2],dsec[dbi+3],
-                    dsec[dbi+4],dsec[dbi+5],dsec[dbi+6],dsec[dbi+7],
-                    dsec[dbi+8],dsec[dbi+9],dsec[dbi+10],dsec[dbi+11],
-                    dsec[dbi+12],dsec[dbi+13],dsec[dbi+14],dsec[dbi+15]);
-            }
-            fflush(stdout);
+            printf("    [UDF]     Dir sector @ LBA %u\n", e_abs+si); fflush(stdout);
+            /* Walk FIDs by proper stride (not byte-by-byte) to avoid false positives.
+               ECMA-167 §14.4 FID: tag(16B) + fvn(2B) + fc(1B) + l_fi(1B) + ICB(16B) + l_iu(2B) + impl_use(l_iu) + file_id(l_fi), padded to 4B.
+               Minimum FID size = 38 bytes (l_fi=0, l_iu=0). */
             uint32_t pos = 0;
             while (pos + 38 <= 2048) {
-                if (le16(dsec + pos) != 257) { pos++; continue; }
+                uint16_t fid_tag = le16(dsec + pos);
+                if (fid_tag != 257) { pos += 4; continue; } /* align-stride skip */
                 uint8_t  fc   = dsec[pos + 18];
                 uint8_t  l_fi = dsec[pos + 19];
                 uint16_t l_iu = le16(dsec + pos + 36);
-                uint32_t icb_loc = le32(dsec + pos + 20);
-                /* Print every FID we find */
+                /* Sanity check: l_iu and l_fi must fit in sector */
+                if (pos + 38 + l_iu + l_fi > 2048) { pos += 4; continue; }
+                /* FID ICB is a long_ad at [20..35]: extent_length@20, lb_num@24, part_ref@28 */
+                uint32_t icb_vblock = le32(dsec + pos + 24); /* lb_num = virtual block in metadata partition */
+                uint16_t icb_pref   = (uint16_t)(dsec[pos+28] | (dsec[pos+29]<<8));
                 char fn_buf[64] = {0};
                 const uint8_t *fn = dsec + pos + 38 + l_iu;
-                if (l_fi > 0 && l_fi <= 32 && pos + 38 + l_iu + l_fi <= 2048) {
-                    if (fn[0] == 8) {
+                if (l_fi > 0) {
+                    if (fn[0] == 8) { /* CS0 OSTA compressed 8-bit */
                         uint32_t ci;
                         for (ci = 0; ci < (uint32_t)(l_fi-1) && ci < 62; ci++)
                             fn_buf[ci] = (char)fn[ci+1];
-                    } else if (fn[0] == 16) {
-                        /* UTF-16BE */
+                    } else if (fn[0] == 16) { /* CS0 OSTA compressed 16-bit */
                         uint32_t ci;
                         for (ci = 0; ci < (uint32_t)((l_fi-1)/2) && ci < 62; ci++)
                             fn_buf[ci] = (char)fn[1+ci*2+1];
                     }
                 }
-                printf("    [UDF]     FID @ pos=%u fc=0x%02X l_fi=%u icb=%u name='%s'\n",
-                    pos, fc, l_fi, icb_loc, fn_buf); fflush(stdout);
+                printf("    [UDF]     FID @ pos=%u fc=0x%02X l_fi=%u vblock=%u part=%u name='%s'\n",
+                    pos, fc, l_fi, icb_vblock, icb_pref, fn_buf); fflush(stdout);
                 if ((fc & 0x02) && l_fi > 0) {
                     /* ECMA-167 §7.6: file characteristics bit 1 = Directory */
                     if (strcmp(fn_buf, "AACS") == 0) {
                         *part_start_out = part_start;
-                        /* icb_loc is a virtual block in the metadata partition; map to physical */
-                        uint32_t aacs_phys;
-                        if (meta_phys_offset || meta_vblock_base2 == 0) {
-                            aacs_phys = part_start + meta_phys_offset + (icb_loc - meta_vblock_base2);
-                        } else {
-                            aacs_phys = part_start + icb_loc;
+                        /* Map ICB virtual block through MetaFE AD table to physical LBA */
+                        uint32_t aacs_phys = 0;
+                        uint32_t ti;
+                        for (ti = 0; ti < meta_ad_count; ti++) {
+                            if (icb_vblock >= meta_ad_vstart[ti] &&
+                                icb_vblock < meta_ad_vstart[ti] + meta_ad_len[ti]) {
+                                aacs_phys = part_start + meta_ad_phys[ti] + (icb_vblock - meta_ad_vstart[ti]);
+                                break;
+                            }
                         }
+                        if (!aacs_phys) aacs_phys = part_start + icb_vblock; /* fallback */
                         *aacs_lba_out = aacs_phys;
-                        printf("    [UDF] Found AACS dir! vblock=%u aacs_lba=%u\n", icb_loc, *aacs_lba_out); fflush(stdout);
+                        printf("    [UDF] Found AACS dir! vblock=%u aacs_lba=%u\n", icb_vblock, *aacs_lba_out); fflush(stdout);
                         return 0;
                     }
                 }

@@ -4425,34 +4425,34 @@ static int libredrive_activate(void) {
             }
             Sleep(100);
 
-            /* Diagnostic: read 16 bytes from 0x00A103CE (the microcode entry point).
-               On a genuine pre-cutoff drive the MODE SELECT blob loads code there;
-               on a post-cutoff drive that RAM region will be zeros or garbage.
-               buf=0xE3 gives access to the extended RAM window. */
+            /* Diagnostic: re-read handler ptrs at 0x0E20 after MODE SELECT.
+               On a genuine pre-cutoff drive the blob rewrites these ptrs as part
+               of its init — they will differ from the values read in step 2.
+               If they are unchanged the microcode did not load; skip WB patch. */
             {
-                /* RB mode=0x02 buf=0xE3 offset=0x00A103CE len=0x10 */
-                UCHAR ram_cdb[12] = {0x3C,0x02,0xE3,0x00,0xA1,0x03,0xCE,0x00,0x00,0x10,0x00,0x00};
-                UCHAR ram_buf[16] = {0};
-                UCHAR ram_sense[SENSE_SIZE] = {0};
-                int   ram_st = 0;
-                send_scsi(g_hDrive, ram_cdb, 12, ram_buf, 16,
-                          SCSI_IOCTL_DATA_IN, ram_sense, &ram_st);
-                printf("[LD]   RAM @ 0x00A103CE (microcode entry): %s",
-                       ram_st == 0 ? "" : "FAIL ");
-                if (ram_st == 0) {
-                    int ri;
-                    for (ri = 0; ri < 16; ri++) printf("%02X ", ram_buf[ri]);
-                    /* Check if it looks like real code (non-zero) */
-                    int has_code = 0;
-                    for (ri = 0; ri < 16; ri++) if (ram_buf[ri]) { has_code = 1; break; }
-                    printf("→ %s\n", has_code ? "code present ✓" : "ALL ZEROS — microcode not loaded");
-                    if (!has_code) {
-                        printf("[LD]   Microcode not in RAM — skipping WB patch to avoid firmware crash.\n");
+                UCHAR post_ms_cdb[12] = {0x3C,0x02,0xB0,0x00,0x0E,0x20,0x00,0x00,0x10,0x00,0x00,0x00};
+                UCHAR post_ms_buf[16] = {0};
+                UCHAR post_ms_sense[SENSE_SIZE] = {0};
+                int   post_ms_st = 0;
+                send_scsi(g_hDrive, post_ms_cdb, 12, post_ms_buf, 16,
+                          SCSI_IOCTL_DATA_IN, post_ms_sense, &post_ms_st);
+                if (post_ms_st == 0) {
+                    printf("[LD]   RB 0xB0+0x0E20 post-MS: [%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X]\n",
+                           post_ms_buf[0],post_ms_buf[1],post_ms_buf[2],post_ms_buf[3],
+                           post_ms_buf[4],post_ms_buf[5],post_ms_buf[6],post_ms_buf[7],
+                           post_ms_buf[8],post_ms_buf[9],post_ms_buf[10],post_ms_buf[11],
+                           post_ms_buf[12],post_ms_buf[13],post_ms_buf[14],post_ms_buf[15]);
+                    /* Compare with pre-MS values in slot_buf */
+                    int ptrs_changed = (memcmp(post_ms_buf, slot_buf, 16) != 0);
+                    printf("[LD]   Handler ptrs %s after MODE SELECT.\n",
+                           ptrs_changed ? "CHANGED ✓ — microcode loaded" : "UNCHANGED — microcode did not load");
+                    if (!ptrs_changed) {
+                        printf("[LD]   Skipping WB patch — no microcode in RAM, would crash drive.\n");
                         goto pre_cutoff_failed;
                     }
                 } else {
-                    printf("(SK=%02X ASC=%02X) — cannot verify, proceeding\n",
-                           ram_sense[2]&0x0F, ram_sense[12]);
+                    printf("[LD]   RB 0xB0+0x0E20 post-MS: FAIL (SK=%02X ASC=%02X) — cannot verify, proceeding\n",
+                           post_ms_sense[2]&0x0F, post_ms_sense[12]);
                 }
             }
         }

@@ -4898,11 +4898,12 @@ static int cmd_ripuhd(void) {
     uint32_t last_pct = 0xFF;
     DWORD    t_start = GetTickCount();
 
-    printf("  Ripping");
+    DWORD t_last_print = t_start;
+    printf("  Ripping    0%%  LBA 0x00000000    0.0 MB/s  errors: 0");
+    fflush(stdout);
     while (lba < total_sectors) {
         WORD count = RIP_CHUNK;
         if (lba + count > total_sectors) {
-            /* Round up to next multiple of 3 for alignment, then clamp */
             WORD rem = (WORD)(total_sectors - lba);
             count = rem;
         }
@@ -4922,9 +4923,6 @@ static int cmd_ripuhd(void) {
         if (decrypt && num_unit_keys > 0) {
             WORD s;
             for (s = 0; s + 2 < count; s += 3) {
-                /* Pick unit key: sectors on a UHD disc are grouped by clip.
-                   Simple heuristic: use key 0 for all (TODO: map by clip index).
-                   Unit key index cycles through num_unit_keys by clip boundary. */
                 int uk_idx = 0; /* TODO: derive from clip/CLPI map */
                 if (uk_idx >= num_unit_keys) uk_idx = num_unit_keys - 1;
                 aacs_decrypt_sector(
@@ -4938,29 +4936,38 @@ static int cmd_ripuhd(void) {
         fwrite(chunk_buf, 1, (size_t)count * 2048, fp);
         lba += count;
 
-        uint32_t pct = (uint32_t)((uint64_t)lba * 100 / total_sectors);
-        if (pct != last_pct) {
-            if (pct % 5 == 0) {
-                DWORD elapsed = (GetTickCount() - t_start) / 1000;
-                double mb_s = lba > 0 && elapsed > 0 ?
-                    (double)lba * 2048.0 / 1024.0 / 1024.0 / elapsed : 0.0;
-                printf("\r  Ripping  %3lu%%  LBA 0x%08lX  %5.1f MB/s  errors: %lu",
-                       pct, lba, mb_s, errors);
-                fflush(stdout);
-            }
-            last_pct = pct;
+        /* Print progress every 2 seconds */
+        DWORD now = GetTickCount();
+        if (now - t_last_print >= 2000 || lba >= total_sectors) {
+            t_last_print = now;
+            DWORD elapsed_ms = now - t_start;
+            double elapsed_s = elapsed_ms / 1000.0;
+            double mb_done = (double)lba * 2048.0 / 1024.0 / 1024.0;
+            double mb_total = (double)total_sectors * 2048.0 / 1024.0 / 1024.0;
+            double mb_s = elapsed_s > 0.1 ? mb_done / elapsed_s : 0.0;
+            uint32_t pct = (uint32_t)((uint64_t)lba * 100 / total_sectors);
+            double eta_s = (mb_s > 0.1 && lba < total_sectors) ?
+                           (mb_total - mb_done) / mb_s : 0.0;
+            int eta_m = (int)(eta_s / 60);
+            int eta_ss = (int)eta_s % 60;
+            printf("\r  Ripping  %3u%%  LBA 0x%08lX  %5.1f MB/s  ETA %d:%02d  errors: %lu",
+                   pct, (unsigned long)lba, mb_s, eta_m, eta_ss, (unsigned long)errors);
+            fflush(stdout);
         }
     }
     #undef RIP_CHUNK
 
     fclose(fp);
-    DWORD elapsed = (GetTickCount() - t_start) / 1000;
-    double mb_s = elapsed > 0 ? (double)total_sectors*2048.0/1024.0/1024.0/elapsed : 0.0;
-    printf("\r  Ripping  100%%  done                              \n\n");
+    DWORD elapsed_ms = GetTickCount() - t_start;
+    double elapsed_s = elapsed_ms / 1000.0;
+    double mb_total = (double)total_sectors * 2048.0 / 1024.0 / 1024.0;
+    double mb_s_avg = elapsed_s > 0.1 ? mb_total / elapsed_s : 0.0;
+    int el_m = (int)(elapsed_s / 60), el_s = (int)elapsed_s % 60;
+    printf("\r  Ripping  100%%  done                                        \n\n");
     printf("  Written   : %lu sectors  (%.2f GB)\n",
-           total_sectors, (double)total_sectors*2048.0/1000000000.0);
-    printf("  Errors    : %lu\n", errors);
-    printf("  Time      : %lus  (%.1f MB/s avg)\n", elapsed, mb_s);
+           (unsigned long)total_sectors, (double)total_sectors*2048.0/1000000000.0);
+    printf("  Errors    : %lu\n", (unsigned long)errors);
+    printf("  Time      : %d:%02d  (%.1f MB/s avg)\n", el_m, el_s, mb_s_avg);
     printf("  Output    : %s\n\n", iso_path);
     if (!decrypt)
         printf("  Note: Output is raw (encrypted). Re-run with --keydb keydb.cfg for decryption.\n\n");

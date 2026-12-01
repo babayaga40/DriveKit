@@ -13,6 +13,8 @@ New to DriveKit? See **[USERGUIDE.md](USERGUIDE.md)** for step-by-step flashing 
 ---
 
 **December 2026 milestones:**
+- **LibreDrive activation reverse-engineered from USBPcap capture** (BDR-XD06U SAT 8B30/ID69, FW 1.11). A 164 MB MakeMKV USB traffic capture was parsed to discover the exact activation sequence: MODE SELECT with the blob always returns SK=05 ASC=26 (expected, not a failure), and the actual activation is a `WRITE BUFFER buf=0xB0 offset=0x0E20` handler-patch that overwrites ptr[0] from `0x005b617a` to `0x00A103CE` (microcode entry point), switching the drive into LibreDrive/raw-read mode. The pre-cutoff path sends **no knock command** before MODE SELECT. Post-activation RB 0x77 returns `MMkvLbDrLbDr...` confirming success. DriveKit's pre-cutoff activation path corrected: bail-out after MODE SELECT failure removed; WB handler-patch now always executes.
+- **Firmware-generation dispatch refactored** from fragile kernel ID string checks (`ID05`/`ID69`) to a definitive **RB 0x77 initial-state probe**: value `0x00` or `0xBD` = pre-cutoff (MODE SELECT path); `0xAA` = already active; anything else = post-cutoff (LOG SELECT path). Robust across all Pioneer Renesas drives regardless of firmware version naming.
 - Added **`ripuhd`**, a full UHD Blu-ray ripper. Implements a UDF 2.5 Metadata Partition walker (Extended File Entry / Type 2 partition maps), reads `AACS/Unit_Key_RO.inf`, looks up the VUK in `keydb.cfg`, and rips the disc as a decrypted ISO. Confirmed working on BDR-XD06U (SAT 8B30/ID69, FW 1.11) with full AACS decryption (`Mode: DECRYPTED`). Progress display shows MB/s and ETA, updating every 2 seconds.
 
 **November 2026 milestones:**

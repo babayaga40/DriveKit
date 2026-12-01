@@ -4441,12 +4441,13 @@ fw106_logselect:
          active signal); otherwise tail-calls the original handler at 0x00414BF2.
 
        Addresses confirmed from fw1.11 (8B30 1.11) flash image analysis:
-         table_address  = 0x005B5698  ← flat handler ptr table, slot [0x65]
-         original_rb    = 0x00414BF2  ← READ BUFFER handler in flash
-         object_address = 0x005B4640  ← writable zeroed scratch RAM (16-byte aligned)
+         table_address  = 0x005B5698  - flat handler ptr table, slot [0x65]
+         original_rb    = 0x00414BF2  - READ BUFFER handler in flash
+         object_address = 0x005B4640  - writable zeroed scratch RAM (16-byte aligned)
+       Guard: g_driveID == 0x8B30 (XD06U) && g_kernelID == "ID69" (fw1.11)
     */
     if (!strcmp(g_kernelID, "ID69") &&
-        g_platform_id == 0x8B30) {
+        g_driveID == 0x8B30) {
 
 #define ID69_OBJECT_ADDR  0x005B4640UL  /* trampoline target in scratch RAM   */
 #define ID69_TABLE_ADDR   0x005B5698UL  /* dispatch table slot [0x65] in RAM  */

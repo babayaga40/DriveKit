@@ -4797,7 +4797,7 @@ fw106_logselect:
                        trig_st == 0 ? "GOOD" : "FAIL");
                 if (trig_st) printf(" (SK=%02X ASC=%02X)", trig_sense[2]&0x0F, trig_sense[12]);
                 printf("\n");
-                Sleep(100);
+                Sleep(500);  /* give microcode time to install */
             }
 
             /* ---- Post-trigger verify: RB 0xE3, guard × 2 ----
@@ -4811,10 +4811,12 @@ fw106_logselect:
                 int   rbe3_st = 0;
                 send_scsi(g_hDrive, rbe3_cdb, 12, rbe3_buf, 0x20,
                           SCSI_IOCTL_DATA_IN, rbe3_sense, &rbe3_st);
-                printf("[LD]   RB 0xE3 @ 0x000000: %02X %02X %02X %02X | MMkv@0x0C: %02X %02X %02X %02X\n",
+                printf("[LD]   RB 0xE3 @ 0x000000: %02X %02X %02X %02X | MMkv@0x0C: %02X %02X %02X %02X",
                        rbe3_buf[0],rbe3_buf[1],rbe3_buf[2],rbe3_buf[3],
                        rbe3_buf[12],rbe3_buf[13],rbe3_buf[14],rbe3_buf[15]);
-                Sleep(20);
+                if (rbe3_st) printf(" [FAIL SK=%02X ASC=%02X]", rbe3_sense[2]&0x0F, rbe3_sense[12]);
+                printf("\n");
+                Sleep(200);
 
                 /* Guard × 2 — expect MMkv */
                 UCHAR rb93_cdb[12] = {0x3C,0x02,0x93,0x3C,0x4E,0xEC,0x00,0x00,0x04,0x00,0x00,0x00};
@@ -4823,14 +4825,18 @@ fw106_logselect:
                 int   rb93_st = 0;
                 send_scsi(g_hDrive, rb93_cdb, 12, rb93_buf, 4,
                           SCSI_IOCTL_DATA_IN, rb93_sense, &rb93_st);
-                printf("[LD]   RB 0x93 @ 0x3C4EEC (1): %02X %02X %02X %02X\n",
+                printf("[LD]   RB 0x93 @ 0x3C4EEC (1): %02X %02X %02X %02X",
                        rb93_buf[0],rb93_buf[1],rb93_buf[2],rb93_buf[3]);
-                Sleep(20);
+                if (rb93_st) printf(" [FAIL SK=%02X ASC=%02X ASCQ=%02X]", rb93_sense[2]&0x0F, rb93_sense[12], rb93_sense[13]);
+                printf("\n");
+                Sleep(200);
                 memset(rb93_buf, 0, 4); memset(rb93_sense, 0, SENSE_SIZE); rb93_st = 0;
                 send_scsi(g_hDrive, rb93_cdb, 12, rb93_buf, 4,
                           SCSI_IOCTL_DATA_IN, rb93_sense, &rb93_st);
-                printf("[LD]   RB 0x93 @ 0x3C4EEC (2): %02X %02X %02X %02X\n",
+                printf("[LD]   RB 0x93 @ 0x3C4EEC (2): %02X %02X %02X %02X",
                        rb93_buf[0],rb93_buf[1],rb93_buf[2],rb93_buf[3]);
+                if (rb93_st) printf(" [FAIL SK=%02X ASC=%02X ASCQ=%02X]", rb93_sense[2]&0x0F, rb93_sense[12], rb93_sense[13]);
+                printf("\n");
 
                 int stage1_ok = (rb93_st == 0 &&
                                  rb93_buf[0]==0x4D && rb93_buf[1]==0x4D &&

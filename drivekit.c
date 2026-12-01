@@ -4368,8 +4368,45 @@ static int libredrive_activate(void) {
         printf("[LD] Trying MODE SELECT microcode (pre-cutoff path)...\n");
         fflush(stdout);
 
-        /* Step 1 (probe RB 0xB0 offset 0x0004) already done above in the common preamble.
-           No knock needed: MakeMKV USB capture confirms no knock is sent on pre-cutoff drives. */
+        /* Step 1a: Knock — arms the drive to accept the MODE SELECT microcode.
+           Required on both ID69 (XD06U fw1.11) and ID05 (XD07U pre-cutoff).
+           CDB: 3B 02 41 A5 AA AA 00 00 00 00 00 00 (WRITE BUFFER, vendor-specific) */
+        {
+            UCHAR knock_cdb[12] = {0x3B,0x02,0x41,0xA5,0xAA,0xAA,0x00,0x00,0x00,0x00,0x00,0x00};
+            UCHAR knock_sense[SENSE_SIZE] = {0};
+            int   knock_st = 0;
+            send_scsi(g_hDrive, knock_cdb, 12, NULL, 0,
+                      SCSI_IOCTL_DATA_OUT, knock_sense, &knock_st);
+            printf("[LD]   Knock (3B 02 41 A5 AA AA): %s",
+                   knock_st == 0 ? "GOOD" : "FAIL");
+            if (knock_st) printf(" (SK=%02X ASC=%02X)", knock_sense[2]&0x0F, knock_sense[12]);
+            printf("\n");
+            Sleep(50);
+        }
+
+        /* Step 1b: Direct state reset — write 0x00 to selector 0x92 addr 0x0d3c.
+           Clears the Renesas activation state flags so the drive will accept
+           the microcode patch cleanly. */
+        {
+            UCHAR rst_buf[4] = {0x00, 0x00, 0x00, 0x00};
+            UCHAR rst_cdb[12] = {0x3B,0x02,0x92,0x00,0x0D,0x3C,0x00,0x00,0x04,0x00,0x00,0x00};
+            UCHAR rst_sense[SENSE_SIZE] = {0};
+            int   rst_st = 0;
+            send_scsi(g_hDrive, rst_cdb, 12, rst_buf, 4,
+                      SCSI_IOCTL_DATA_OUT, rst_sense, &rst_st);
+            printf("[LD]   Direct state reset (WB 0x92 @ 0x0d3c = 0x00): %s",
+                   rst_st == 0 ? "GOOD" : "FAIL");
+            if (rst_st) printf(" (SK=%02X ASC=%02X)", rst_sense[2]&0x0F, rst_sense[12]);
+            printf("\n");
+            Sleep(50);
+            /* Confirm state */
+            {
+                UCHAR sv_buf[4] = {0};
+                int svst = diag_read(0x92, 0x0d3c, sv_buf, 4);
+                printf("[LD]   State after reset: %02X %02X %02X %02X\n",
+                       sv_buf[0],sv_buf[1],sv_buf[2],sv_buf[3]);
+            }
+        }
 
         /* Step 2: RB mode=0x02 buf=0xB0 offset=0x0E20 — read 4 handler pointers */
         UCHAR slot_buf[16] = {0};

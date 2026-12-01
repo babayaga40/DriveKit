@@ -4184,6 +4184,34 @@ static int libredrive_activate(void) {
         printf("[LD] Trying MODE SELECT microcode (Pioneer fw 1.11 / ID69 path)...\n");
         fflush(stdout);
 
+        /* Step 0: Knock — required to reset drive state machine before MODE SELECT.
+           State @ 0x0d3c = 0x07 (loaded|checked|result all set) means a previous
+           activation attempt left the drive in a "failed" state. The knock resets
+           the state machine back to 0x00 so MODE SELECT is accepted.
+           CDB: 3B 02 41 A5 AA AA 00 00 00 00  (no data phase) */
+        {
+            UCHAR knock_cdb[10] = {0x3B,0x02,0x41,0xA5,0xAA,0xAA,0x00,0x00,0x00,0x00};
+            UCHAR knock_sense[SENSE_SIZE] = {0};
+            int   knock_st = 0;
+            send_scsi(g_hDrive, knock_cdb, 10, NULL, 0,
+                      SCSI_IOCTL_DATA_OUT, knock_sense, &knock_st);
+            printf("[LD]   Knock (3B 02 41 A5 AA AA): %s",
+                   knock_st == 0 ? "GOOD" : "FAIL");
+            if (knock_st) printf(" (SK=%02X ASC=%02X)", knock_sense[2]&0x0F, knock_sense[12]);
+            printf("\n");
+            Sleep(100);
+
+            /* Re-read state to see if knock cleared it */
+            {
+                UCHAR sv2[4] = {0};
+                if (diag_read(0x92, 0x0d3c, sv2, 4) == 0)
+                    printf("[LD]   State after knock: %02X %02X %02X %02X "
+                           "(loaded=%u checked=%u result=%u)\n",
+                           sv2[0],sv2[1],sv2[2],sv2[3],
+                           sv2[0]&1,(sv2[0]>>1)&1,(sv2[0]>>2)&1);
+            }
+        }
+
         /* Step 1 (probe RB 0xB0 offset 0x0004) already done above in the common preamble. */
 
         /* Step 2: RB mode=0x02 buf=0xB0 offset=0x0E20 — read 4 handler pointers */

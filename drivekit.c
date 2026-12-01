@@ -4047,28 +4047,43 @@ static int libredrive_activate(void) {
         return 0;
     }
 
-    /* ---- Dispatch: pre-cutoff vs post-cutoff based on RB 0x77 initial state ----
+    /* ---- Dispatch: pre-cutoff vs post-cutoff ----
 
-       We detect the firmware generation from RB 0x77 (32 bytes), NOT from the
-       kernel ID string.  Kernel IDs are fragile — Pioneer uses many variants and
-       new ones appear with each firmware release.  The RB 0x77 marker is the
-       authoritative signal:
+       PRIMARY signal: INQUIRY firmware date at byte [0x25].
+       Pioneer pushed post-cutoff firmware from 2022-12-27 onward.
+       Any drive with date < "22/12/27" is pre-cutoff regardless of kernel ID.
 
-         buf77[0] == 0x00  → pre-cutoff (clean/unactivated state)
-                             Use MODE SELECT microcode + WB handler-patch path.
-                             Confirmed from MakeMKV USB capture of XD06U fw1.11.
+       SECONDARY confirmation: RB 0x77 initial state byte.
+         0x00 or 0xBD → consistent with pre-cutoff (clean or partial prior run)
+         0xAA         → already active (handled above)
+         other        → post-cutoff marker (MODE SELECT path blocked)
 
-         buf77[0] == 0xBD  → pre-cutoff, microcode already partially loaded
-                             (bd 6a 9d 9a marker from a previous partial run).
-                             Also take the MODE SELECT path — it is idempotent.
+       We use the INQUIRY date as the primary decision because RB 0x77 = 0x00
+       is ambiguous: it appears on pre-cutoff ID69 (XD06U) AND pre-cutoff ID05
+       (XD07U), but those two drives need different blobs/offsets. The date
+       correctly identifies the generation on all tested families.
 
-         buf77[0] == 0xAA  → already fully active (AA 0B E0 FF); handled above.
-
-         anything else     → post-cutoff (Pioneer patched firmware; MODE SELECT
-         or cmd rejected     microcode load is blocked).  Use LOG SELECT path.
-
-       This replaces the old ID05/ID69 string checks. */
+       If INQUIRY date is unreadable we fall back to RB 0x77 alone. */
     {
+        /* Read INQUIRY date */
+        UCHAR inq_date_buf[64] = {0};
+        UCHAR inq_date_sense[SENSE_SIZE] = {0};
+        int   inq_date_st = 0;
+        UCHAR inq_cdb[6] = {0x12, 0x00, 0x00, 0x00, 0x40, 0x00};
+        send_scsi(g_hDrive, inq_cdb, 6, inq_date_buf, 64,
+                  SCSI_IOCTL_DATA_IN, inq_date_sense, &inq_date_st);
+
+        char fw_date[9] = {0};
+        int  date_valid = 0;
+        if (inq_date_st == 0 && inq_date_buf[0x25] >= 0x20) {
+            int di;
+            for (di = 0; di < 8 && inq_date_buf[0x25+di] >= 0x20 && inq_date_buf[0x25+di] <= 0x7E; di++)
+                fw_date[di] = inq_date_buf[0x25+di];
+            date_valid = (fw_date[0] != 0);
+        }
+        printf("[LD]   FW date (INQUIRY[0x25]): %s\n", date_valid ? fw_date : "(unreadable)");
+
+        /* Read RB 0x77 for secondary confirmation */
         UCHAR rb77_dispatch[32] = {0};
         UCHAR rb77_sense[SENSE_SIZE] = {0};
         int   rb77_st = 0;
@@ -4080,11 +4095,31 @@ static int libredrive_activate(void) {
                rb77_dispatch[2], rb77_dispatch[3],
                rb77_st ? " (command rejected)" : "");
 
-        int is_pre_cutoff = (rb77_st == 0 &&
-                             (rb77_dispatch[0] == 0x00 ||
-                              rb77_dispatch[0] == 0xBD));
-        printf("[LD]   Firmware generation: %s\n",
-               is_pre_cutoff ? "pre-cutoff (MODE SELECT path)" : "post-cutoff (LOG SELECT path)");
+        /* Decision */
+        int is_pre_cutoff;
+        if (date_valid) {
+            /* Primary: date-based. "22/12/27" is the first post-cutoff date. */
+            is_pre_cutoff = (strcmp(fw_date, "22/12/27") < 0);
+            printf("[LD]   Generation (date): %s\n",
+                   is_pre_cutoff ? "pre-cutoff" : "post-cutoff");
+            /* Log if RB 0x77 disagrees */
+            int rb77_says_pre = (rb77_st == 0 &&
+                                 (rb77_dispatch[0] == 0x00 || rb77_dispatch[0] == 0xBD));
+            if (rb77_says_pre != is_pre_cutoff) {
+                printf("[LD]   NOTE: RB 0x77 (%s) disagrees with date (%s) — trusting date.\n",
+                       rb77_says_pre ? "pre" : "post",
+                       is_pre_cutoff ? "pre" : "post");
+            }
+        } else {
+            /* Fallback: RB 0x77 only */
+            is_pre_cutoff = (rb77_st == 0 &&
+                             (rb77_dispatch[0] == 0x00 || rb77_dispatch[0] == 0xBD));
+            printf("[LD]   Generation (RB 0x77 fallback): %s\n",
+                   is_pre_cutoff ? "pre-cutoff" : "post-cutoff");
+        }
+
+        printf("[LD]   Activation path: %s\n",
+               is_pre_cutoff ? "MODE SELECT + WB handler-patch" : "knock + LOG SELECT");
         fflush(stdout);
 
         if (!is_pre_cutoff) {
@@ -10774,10 +10809,10 @@ int main(int argc, char *argv[])
         printf("    Live 0x400000  = Kernel (64 KiB)\n");
         printf("    Live 0x410000  = Normal firmware (~1.8 MB, plaintext in stream)\n");
         printf("    0xFF3FF000     = crypto/DMA engine\n\n");
-        printf("  Pre/post-cutoff detection: RB 0x77 initial-state probe\n");
-        printf("    0x00 or 0xBD = pre-cutoff (MODE SELECT activation path)\n");
-        printf("    0xAA         = already LibreDrive active\n");
-        printf("    other        = post-cutoff (LOG SELECT activation path)\n\n");
+        printf("  Pre/post-cutoff detection:\n");
+        printf("    PRIMARY:   INQUIRY date at byte [0x25] — date < 22/12/27 = pre-cutoff\n");
+        printf("    SECONDARY: RB 0x77 initial state (0x00/0xBD=pre, 0xAA=active, other=post)\n");
+        printf("    Date is authoritative; RB 0x77 alone is ambiguous across drive families.\n\n");
         printf("  LibreDrive activation (from MakeMKV USBPcap capture Dec 2026):\n");
         printf("  PRE-CUTOFF: MODE SELECT (blob; SK=05 ASC=26 expected, not a failure)\n");
         printf("              WB buf=0xB0 offset=0x0E20 patches ptr[0] 005b617a->00A103CE\n");

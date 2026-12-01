@@ -4701,8 +4701,8 @@ fw106_logselect:
        BDR-XD07U fw 1.06 (kernel ID05).
 
        Sequence (confirmed from Wireshark capture of XD07U fw 1.06 / ID69):
-         1. READ BUFFER 0xB0 @ offset 0x500000, len 0xA4  (fw dump, ignored)
-         2. WRITE BUFFER knock 3B 02 41 A5 AA AA           (arms drive for patch)
+         1. WRITE BUFFER knock 3B 02 41 A5 AA AA           (arms drive for patch)
+         2. READ BUFFER 0xB0 @ offset 0x500000, len 0xA4  (fw dump, ignored)
          3. READ BUFFER 0x93 @ 0x3C4EEC                   (guard: expect CC D4 CC CC)
          4. LOG SELECT (0x500 bytes)                        (inject microcode)
          5. WRITE BUFFER 3B 02 93 @ 0x00AA82 → 00A103E4   (trigger hook install)
@@ -4713,24 +4713,9 @@ fw106_logselect:
        The knock is required — without it LOG SELECT payload is discarded silently. */
     {
 
-        /* ---- Step 1: READ BUFFER 0xB0 @ offset 0x500000 (fw dump, ignored) ----
-           Capture shows: 3C 02 B0 50 00 00 00 00 A4 00 00 00
-           Offset bytes [3..5] = 0x50 0x00 0x00 → offset 0x500000.
-           Earlier code incorrectly used offset 0x000004. */
-        {
-            UCHAR b0_cdb[12] = {0x3C,0x02,0xB0,0x50,0x00,0x00,0x00,0x00,0xA4,0x00,0x00,0x00};
-            UCHAR b0_buf[0xA4] = {0};
-            UCHAR b0_sense[SENSE_SIZE] = {0};
-            int   b0_st = 0;
-            send_scsi(g_hDrive, b0_cdb, 12, b0_buf, 0xA4,
-                      SCSI_IOCTL_DATA_IN, b0_sense, &b0_st);
-            printf("[LD]   RB 0xB0 (fw dump): %s\n", b0_st == 0 ? "GOOD" : "FAIL");
-            Sleep(20);
-        }
-
-        /* ---- Step 2: WRITE BUFFER knock (arms drive to accept LOG SELECT payload) ----
+        /* ---- Step 1: WRITE BUFFER knock (arms drive to accept LOG SELECT payload) ----
            CDB: 3B 02 41 A5 AA AA 00 00 00 00 00 00  (no data, len=0)
-           This is the same knock used by the fw 1.11 path. */
+           Capture order: knock FIRST, then RB 0xB0, then guard, then LOG SELECT. */
         {
             UCHAR knock_cdb[12] = {0x3B,0x02,0x41,0xA5,0xAA,0xAA,0x00,0x00,0x00,0x00,0x00,0x00};
             UCHAR knock_sense[SENSE_SIZE] = {0};
@@ -4742,6 +4727,20 @@ fw106_logselect:
             if (knock_st) printf(" (SK=%02X ASC=%02X)", knock_sense[2]&0x0F, knock_sense[12]);
             printf("\n");
             Sleep(50);
+        }
+
+        /* ---- Step 2: READ BUFFER 0xB0 @ offset 0x500000 (fw dump, ignored) ----
+           Capture shows: 3C 02 B0 50 00 00 00 00 A4 00 00 00
+           Sent AFTER knock — drive must be armed first to respond to this read. */
+        {
+            UCHAR b0_cdb[12] = {0x3C,0x02,0xB0,0x50,0x00,0x00,0x00,0x00,0xA4,0x00,0x00,0x00};
+            UCHAR b0_buf[0xA4] = {0};
+            UCHAR b0_sense[SENSE_SIZE] = {0};
+            int   b0_st = 0;
+            send_scsi(g_hDrive, b0_cdb, 12, b0_buf, 0xA4,
+                      SCSI_IOCTL_DATA_IN, b0_sense, &b0_st);
+            printf("[LD]   RB 0xB0 @ 0x500000 (fw dump): %s\n", b0_st == 0 ? "GOOD" : "FAIL");
+            Sleep(20);
         }
 
         /* ---- Step 3: READ BUFFER 0x93 @ 0x3C4EEC — guard check ----

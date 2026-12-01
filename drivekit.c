@@ -4785,15 +4785,26 @@ fw106_logselect:
             }
 
             /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → 00A103E4 ----
-               TESTING: skip for now — user reports LOG SELECT itself activated
-               the drive (drive spun/activated during LOG SELECT wait, not after WB).
-               WB may be a post-confirmation step MakeMKV does after MMkv, not a
-               prerequisite for activation. Re-enable if guard stays CC D4 CC CC. */
-            /* SKIPPED */
-            printf("[LD]   WB trigger skipped — testing LOG SELECT-only activation\n");
+               Fires AFTER the 8s microcode init wait. Patches the dispatch table
+               to enable the bypass hook. Without this, microcode sits idle in RAM.
+               Confirmed: LOG SELECT alone leaves guard at CC D4 CC CC (not active). */
+            {
+                UCHAR trig_data[4] = {0x00, 0xA1, 0x03, 0xE4};
+                UCHAR trig_cdb[12] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
+                UCHAR trig_sense[SENSE_SIZE] = {0};
+                int   trig_st = 0;
+                send_scsi(g_hDrive, trig_cdb, 12,
+                          trig_data, 4,
+                          SCSI_IOCTL_DATA_OUT, trig_sense, &trig_st);
+                printf("[LD]   WRITE BUFFER trigger (3B 02 93 00 AA 82 → 00A103E4): %s",
+                       trig_st == 0 ? "GOOD" : "FAIL");
+                if (trig_st) printf(" (SK=%02X ASC=%02X)", trig_sense[2]&0x0F, trig_sense[12]);
+                printf("\n");
+                Sleep(100);
+            }
 
-            /* ---- Post-verify: RB 0xE3, guard × 2 ----
-               Check guard immediately after the 8s LOG SELECT wait.
+            /* ---- Post-trigger verify: RB 0xE3, guard × 2 ----
+               After WB trigger the stub should be running.
                Guard flips from CC D4 CC CC to 4D 4D 6B 76 (MMkv). */
             {
                 /* RB 0xE3 @ 0x000000 — FreeMKV hook probe, MMkv at offset 0x0C */

@@ -4525,11 +4525,11 @@ static int libredrive_activate(void) {
                            post_ms_buf[0],post_ms_buf[1],post_ms_buf[2],post_ms_buf[3],
                            ptrs_changed ? "CHANGED ✓" : "unchanged");
                     if (!ptrs_changed) {
-                        /* Microcode did not load — WB patch would jump CPU to empty RAM
-                           and crash the drive. Skip WB and go to failure handler, which
-                           for ID05 will fall through to LOG SELECT. */
-                        printf("[LD]   Microcode not loaded — skipping WB to protect drive.\n");
-                        goto pre_cutoff_failed;
+                        /* Ptrs unchanged — but send WB anyway, exactly like the pcapng.
+                           MakeMKV does not check ptrs before WB; it fires unconditionally.
+                           The drive did not crash with unchanged ptrs in earlier testing
+                           (LED stayed on). Log a warning and continue to WB. */
+                        printf("[LD]   Ptrs unchanged after MODE SELECT — sending WB anyway (pcapng behaviour).\n");
                     }
                 }
             }

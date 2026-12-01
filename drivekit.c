@@ -3368,7 +3368,8 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
    2. Full:    0x<40hex> = TITLE | D | DATE | M | 0x<mk> | ... | V | 0x<vuk> | ...
    hash_hex: the 40-char lowercase hex of SHA-1(Unit_Key_RO.inf).
    Returns 1 if found, sets vuk_out (16 bytes). */
-static int keydb_lookup(const char *keydb_path, const char *hash_hex, uint8_t *vuk_out) {
+/* title_out: optional buffer (at least 256 bytes) to receive the disc title; set to NULL to skip */
+static int keydb_lookup(const char *keydb_path, const char *hash_hex, uint8_t *vuk_out, char *title_out) {
     FILE *fp = fopen(keydb_path, "r");
     if (!fp) return 0;
     char line[4096];
@@ -3384,7 +3385,21 @@ static int keydb_lookup(const char *keydb_path, const char *hash_hex, uint8_t *v
 
         /* Detect format: full keydb has '=' after hash, simple has VUK directly */
         if (*p == '=') {
-            /* Full keydb.cfg format: scan for "| V | 0x<vuk>" field */
+            /* Full keydb.cfg format: parse "TITLE | D | DATE | M | 0x<mk> | ... | V | 0x<vuk>" */
+            /* Extract title: first field after '=' before the first '|' */
+            if (title_out) {
+                char *tp = p + 1;
+                while (*tp == ' ' || *tp == '\t') tp++;
+                char *tend = strchr(tp, '|');
+                if (!tend) tend = tp + strlen(tp);
+                size_t tlen = (size_t)(tend - tp);
+                /* Trim trailing spaces */
+                while (tlen > 0 && (tp[tlen-1] == ' ' || tp[tlen-1] == '\t')) tlen--;
+                if (tlen > 255) tlen = 255;
+                memcpy(title_out, tp, tlen);
+                title_out[tlen] = '\0';
+            }
+            /* Scan for "| V | 0x<vuk>" field */
             char *vp = p;
             while ((vp = strchr(vp, '|')) != NULL) {
                 vp++;
@@ -3406,7 +3421,8 @@ static int keydb_lookup(const char *keydb_path, const char *hash_hex, uint8_t *v
                 }
             }
         } else {
-            /* Simple format: VUK follows hash directly */
+            /* Simple format: VUK follows hash directly — no title field */
+            if (title_out) title_out[0] = '\0';
             if (strlen(p) >= 32) {
                 int i;
                 for (i = 0; i < 16; i++) {
@@ -4720,9 +4736,11 @@ static int cmd_uhdinfo(void) {
                           (g_outFile[0]   ? g_outFile   : NULL);
         if (kdb) {
             uint8_t vuk[16] = {0};
+            char kdb_title[256] = {0};
             printf("[7] keyDB lookup in: %s\n", kdb);
-            if (keydb_lookup(kdb, hash_hex, vuk)) {
+            if (keydb_lookup(kdb, hash_hex, vuk, kdb_title)) {
                 printf("    Status    : FOUND\n");
+                if (kdb_title[0]) printf("    Title     : %s\n", kdb_title);
                 printf("    VUK       : ");
                 for(i=0;i<16;i++) printf("%02X",vuk[i]); printf("\n");
                 printf("\n    You have the Volume Unique Key.\n");
@@ -4860,7 +4878,9 @@ static int cmd_ripuhd(void) {
             sha1_final(&sha, digest);
             for(i=0;i<20;i++) sprintf(hash_hex+i*2,"%02x",digest[i]);
             printf("[KEY] Disc hash : 0x%s\n", hash_hex);
-            if (keydb_lookup(kdb, hash_hex, vuk)) {
+            { char kdb_title[256]={0};
+            if (keydb_lookup(kdb, hash_hex, vuk, kdb_title)) {
+                if (kdb_title[0]) printf("[KEY] Title     : %s\n", kdb_title);
                 printf("[KEY] VUK found : ");
                 for(i=0;i<16;i++) printf("%02X",vuk[i]); printf("\n");
                 num_unit_keys = aacs_derive_unit_keys(inf_data, inf_size, vuk,
@@ -4870,6 +4890,7 @@ static int cmd_ripuhd(void) {
             } else {
                 printf("[KEY] Disc NOT found in keyDB — ripping raw (encrypted).\n");
             }
+            } /* kdb_title scope */
             free(inf_data); inf_data = NULL;
         } else {
             printf("[KEY] Could not read Unit_Key_RO.inf — ripping raw.\n");

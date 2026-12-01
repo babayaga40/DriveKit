@@ -4619,8 +4619,12 @@ pre_cutoff_failed:
         /* ID05 (XD07U): has post-cutoff protection despite pre-cutoff date.
            Fall through to LOG SELECT path which bypasses the protection. */
         if (strncmp(g_kernelID, "ID05", 4) == 0) {
-            printf("[LD]   ID05 detected — trying LOG SELECT path as fallback...\n\n");
-            goto fw106_logselect;
+            /* LOG SELECT is NOT in the XD07U pcapng — sending it may corrupt drive RAM state
+               and prevent a subsequent cold-plug MODE SELECT attempt from working.
+               Fail cleanly so the user can power-cycle and retry the pre-cutoff path. */
+            printf("[LD]   ID05: LOG SELECT path disabled (not in pcapng — would corrupt RAM state).\n");
+            printf("[LD]   Power-cycle the drive (unplug 30s) and retry immediately.\n\n");
+            return 1;
         }
         printf("[LD]   Activation failed.\n\n");
         return 1;

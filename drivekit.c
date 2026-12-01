@@ -182,6 +182,7 @@ static int   cmd_decodemicrocode(void);
 static int   cmd_diagdump(void);
 static int   cmd_rbprobe(void);
 static int   cmd_setprobe(void);
+static int   cmd_livedump(void);
 
 /* =========================================================
    UTILITY: memmem for Windows
@@ -5884,6 +5885,124 @@ static int cmd_probeb0(void)
 }
 
 /* =========================================================
+   COMMAND: livedump
+   Live RAM dump via READ BUFFER mode 0x0B (Combined Header
+   and Data).  Unlike the cold 0xB0 dump (which shows 0x55-
+   filled RAM), this reads the drive's RAM while it is running,
+   capturing the decompressed COMP image and all runtime state.
+
+   The COMP region decompresses to CPU 0x5BFBB4 at boot.
+   We dump from 0x5B0000 to cover the full COMP window and a
+   safety margin on either side.  The result is used offline to
+   locate the READ BUFFER dispatch table (the freemkv-style
+   dynamic patching target).
+
+   READ BUFFER 0x0B CDB (10-byte):
+     3C 0B [bufID] [addr_hi] [addr_mid] [addr_lo]
+     [len_hi_mid] [len_hi] [len_lo] 00
+
+   Usage:
+     drivekit livedump G
+     drivekit livedump G --file myram.bin
+   ========================================================= */
+static int cmd_livedump(void)
+{
+    /* Dump range: CPU 0x5B0000 .. 0x5E0000 (192 KB).
+       Covers the full COMP-decompressed region including the
+       READ BUFFER dispatch table we need to patch.          */
+    const DWORD DUMP_START  = 0x5B0000UL;
+    const DWORD DUMP_END    = 0x5E0000UL;
+    const DWORD CHUNK_SIZE  = 0x1000UL;   /* 4 KB per transfer */
+
+    UCHAR  sense[SENSE_SIZE];
+    UCHAR  chunk[0x1000];
+    UCHAR  cdb[10];
+    DWORD  addr, total, written, this_chunk;
+    int    status;
+    FILE  *fp = NULL;
+    char   outname[256];
+    int    errors = 0;
+
+    printf("=== LIVE RAM DUMP via READ BUFFER mode 0x0B ===\n\n");
+    printf("  Range : CPU 0x%06lX – 0x%06lX\n", DUMP_START, DUMP_END);
+    printf("  Chunk : 0x%04lX bytes\n", CHUNK_SIZE);
+    total = DUMP_END - DUMP_START;
+    printf("  Total : 0x%06lX (%lu bytes)\n\n", total, total);
+
+    /* Choose output filename */
+    if (g_outFile[0]) {
+        strncpy(outname, g_outFile, sizeof(outname)-1);
+        outname[sizeof(outname)-1] = '\0';
+    } else {
+        snprintf(outname, sizeof(outname), "livedump_%s.bin", g_kernelID);
+    }
+    printf("  Output: %s\n\n", outname);
+
+    fp = fopen(outname, "wb");
+    if (!fp) {
+        fprintf(stderr, "[livedump] Cannot open output file: %s\n", outname);
+        return 1;
+    }
+
+    written = 0;
+    for (addr = DUMP_START; addr < DUMP_END; addr += CHUNK_SIZE) {
+        this_chunk = CHUNK_SIZE;
+        if (addr + this_chunk > DUMP_END)
+            this_chunk = DUMP_END - addr;
+
+        /* Build 10-byte READ BUFFER CDB for mode 0x0B */
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x3C;                      /* READ BUFFER      */
+        cdb[1] = 0x0B;                      /* mode: combined   */
+        cdb[2] = 0x00;                      /* buffer ID 0      */
+        cdb[3] = (addr >> 16) & 0xFF;       /* address [23:16]  */
+        cdb[4] = (addr >>  8) & 0xFF;       /* address [15:8]   */
+        cdb[5] =  addr        & 0xFF;       /* address [7:0]    */
+        cdb[6] = (this_chunk >> 16) & 0xFF; /* length [23:16]   */
+        cdb[7] = (this_chunk >>  8) & 0xFF; /* length [15:8]    */
+        cdb[8] =  this_chunk        & 0xFF; /* length [7:0]     */
+        cdb[9] = 0x00;
+
+        memset(chunk, 0x55, sizeof(chunk));
+        if (send_scsi(g_hDrive, cdb, 10, chunk, this_chunk,
+                      SCSI_IOCTL_DATA_IN, sense, &status) || status) {
+            fprintf(stderr, "[livedump] READ failed @ 0x%06lX: "
+                    "key=%02X ASC=%02X ASCQ=%02X\n",
+                    addr,
+                    sense[2] & 0x0F, sense[12], sense[13]);
+            /* Write 0x55-filled placeholder so offsets stay valid */
+            memset(chunk, 0x55, this_chunk);
+            errors++;
+        }
+
+        fwrite(chunk, 1, this_chunk, fp);
+        written += this_chunk;
+
+        /* Progress every 16 chunks (64 KB) */
+        if (((addr - DUMP_START) & 0xFFFF) == 0) {
+            printf("  [livedump] 0x%06lX / 0x%06lX  (%lu%%)\r",
+                   addr, DUMP_END,
+                   (addr - DUMP_START) * 100UL / total);
+            fflush(stdout);
+        }
+    }
+    fclose(fp);
+
+    printf("\n\n  Written : %lu bytes to %s\n", written, outname);
+    if (errors)
+        printf("  WARNING : %d chunk(s) failed (placeholder 0x55 written)\n",
+               errors);
+    else
+        printf("  All chunks OK — no read errors.\n");
+
+    printf("\n  Next step: scan %s for READ BUFFER dispatch table:\n", outname);
+    printf("    python3 scan_livedump.py %s 0x%06lX\n\n",
+           outname, DUMP_START);
+
+    return errors ? 1 : 0;
+}
+
+/* =========================================================
    COMMAND: modelcheck
    Pioneer drive model lookup table ported from BDRFlash
    sub_40EE0C. Identifies Pioneer drive by packed 16-bit
@@ -10527,6 +10646,7 @@ int main(int argc, char *argv[])
     else if (strcmp(cmd, "rbprobe")    == 0) ret = cmd_rbprobe();
     else if (strcmp(cmd, "setprobe")   == 0) ret = cmd_setprobe();
     else if (strcmp(cmd, "probeb0")     == 0) ret = cmd_probeb0();
+    else if (strcmp(cmd, "livedump")    == 0) ret = cmd_livedump();
     else if (strcmp(cmd, "modelcheck")  == 0) ret = cmd_modelcheck();
     else if (strcmp(cmd, "keycheck")    == 0) ret = cmd_keycheck();
     else if (strcmp(cmd, "brutekey")    == 0) ret = cmd_brutekey();

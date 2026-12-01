@@ -3978,6 +3978,21 @@ static int libredrive_activate(void) {
             g_kernelID[4] = '\0';
             printf("[LD]   Kernel ID: '%s'\n", g_kernelID);
         }
+
+        /* Populate g_driveID from 0xF1 bytes[0x10..0x1F] (platform string).
+           Platform format: "SAT 8B30ID69" — hex ID immediately follows leading
+           non-hex chars. strtol stops at the first non-hex char after the number,
+           so "8B30ID69" → 0x8B30. Only update if not already set by caller. */
+        if (pst == 0 && g_driveID == 0) {
+            char plat[16] = {0};
+            int pi;
+            for (pi = 0; pi < 12 && probe_buf[0x10+pi] >= 0x20 && probe_buf[0x10+pi] < 0x7F; pi++)
+                plat[pi] = (char)probe_buf[0x10+pi];
+            const char *pp = plat;
+            while (*pp && (*pp < '0' || *pp > '9')) pp++;
+            if (*pp) g_driveID = (WORD)strtol(pp, NULL, 16);
+            printf("[LD]   Drive ID:  0x%04X (platform='%s')\n", (unsigned)g_driveID, plat);
+        }
         fflush(stdout);
 
         if (!is_renesas) {
@@ -4444,10 +4459,12 @@ fw106_logselect:
          table_address  = 0x005B5698  - flat handler ptr table, slot [0x65]
          original_rb    = 0x00414BF2  - READ BUFFER handler in flash
          object_address = 0x005B4640  - writable zeroed scratch RAM (16-byte aligned)
-       Guard: g_driveID == 0x8B30 (XD06U) && g_kernelID == "ID69" (fw1.11)
+       Guard: g_kernelID == "ID69" (fw1.11, XD06U/BDR-XS06).
+       g_driveID == 0x8B30 also accepted; 0 accepted as fallback in case
+       platform parse did not run before this point.
     */
     if (!strcmp(g_kernelID, "ID69") &&
-        g_driveID == 0x8B30) {
+        (g_driveID == 0x8B30 || g_driveID == 0)) {
 
 #define ID69_OBJECT_ADDR  0x005B4640UL  /* trampoline target in scratch RAM   */
 #define ID69_TABLE_ADDR   0x005B5698UL  /* dispatch table slot [0x65] in RAM  */

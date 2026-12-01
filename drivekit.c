@@ -5897,9 +5897,10 @@ static int cmd_probeb0(void)
    locate the READ BUFFER dispatch table (the freemkv-style
    dynamic patching target).
 
-   READ BUFFER 0x0B CDB (10-byte):
-     3C 0B [bufID] [addr_hi] [addr_mid] [addr_lo]
-     [len_hi_mid] [len_hi] [len_lo] 00
+   Uses READ BUFFER mode 0x02, buffer ID 0xB0 — Pioneer's "CPU
+   memory" selector, same as diag_read(0xB0, ...).  Mode 0x0B
+   only returns the fixed internal buffer from offset 0 and
+   cannot reach external RAM at 0x500000+.
 
    Usage:
      drivekit livedump G
@@ -5923,7 +5924,7 @@ static int cmd_livedump(void)
     char   outname[256];
     int    errors = 0;
 
-    printf("=== LIVE RAM DUMP via READ BUFFER mode 0x0B ===\n\n");
+    printf("=== LIVE RAM DUMP via READ BUFFER mode 0x02 / buf 0xB0 ===\n\n");
     printf("  Range : CPU 0x%06lX - 0x%06lX\n", LD_START, LD_END);
     printf("  Chunk : 0x%04lX bytes\n", LD_CHUNK);
     total = LD_END - LD_START;
@@ -5950,17 +5951,20 @@ static int cmd_livedump(void)
         if (addr + this_chunk > LD_END)
             this_chunk = LD_END - addr;
 
-        /* Build 10-byte READ BUFFER CDB for mode 0x0B */
+        /* Use mode 0x02 / buffer ID 0xB0 = Pioneer "CPU memory" selector.
+           This is the same path as diag_read(0xB0, ...) and can reach
+           external RAM at 0x5xxxxx, unlike mode 0x0B which only reads
+           the fixed internal buffer from offset 0. */
         memset(cdb, 0, sizeof(cdb));
-        cdb[0] = 0x3C;                      /* READ BUFFER      */
-        cdb[1] = 0x0B;                      /* mode: combined   */
-        cdb[2] = 0x00;                      /* buffer ID 0      */
-        cdb[3] = (addr >> 16) & 0xFF;       /* address [23:16]  */
-        cdb[4] = (addr >>  8) & 0xFF;       /* address [15:8]   */
-        cdb[5] =  addr        & 0xFF;       /* address [7:0]    */
-        cdb[6] = (this_chunk >> 16) & 0xFF; /* length [23:16]   */
-        cdb[7] = (this_chunk >>  8) & 0xFF; /* length [15:8]    */
-        cdb[8] =  this_chunk        & 0xFF; /* length [7:0]     */
+        cdb[0] = 0x3C;                      /* READ BUFFER          */
+        cdb[1] = 0x02;                      /* mode: data           */
+        cdb[2] = 0xB0;                      /* buffer ID: CPU mem   */
+        cdb[3] = (addr >> 16) & 0xFF;
+        cdb[4] = (addr >>  8) & 0xFF;
+        cdb[5] =  addr        & 0xFF;
+        cdb[6] = (this_chunk >> 16) & 0xFF;
+        cdb[7] = (this_chunk >>  8) & 0xFF;
+        cdb[8] =  this_chunk        & 0xFF;
         cdb[9] = 0x00;
 
         memset(chunk, 0x55, sizeof(chunk));

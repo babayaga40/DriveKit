@@ -4522,40 +4522,127 @@ fw106_logselect:
         */
         /*
          * Trampoline byte layout (H8S/2600, big-endian):
-         *   +00  6E 50 00 01   MOV.B @(0x0001,ER5), R0L   — CDB[1] = RB mode byte
-         *   +04  50 77         CMP.B #0x77, R0L
-         *   +06  46 0C         BNE   +0x0C  → target = (0x06+2)+0x0C = 0x14  (tail_call)
-         *   +08  7A 10 AA 0B E0 FF   MOV.L #0xAA0BE0FF, ER0
-         *   +0E  01 00 69 60   MOV.L ER0, @ER6             — write magic to response buf
-         *   +12  54 70         RTS
-         *   +14  7A 10 xx xx xx xx   MOV.L #orig_rb, ER0   — tail_call
-         *   +1A  59 00         JMP  @ER0
-         *   Total: 28 bytes (0x1C)
          *
-         * BNE displacement: H8S Bcc displacement is signed, relative to PC after
-         * the branch (i.e. next instruction address). BNE at +06 → next PC = 0x08.
-         * Target = 0x14. Displacement = 0x14 - 0x08 = 0x0C. ✓
+         * Flash analysis of fw1.11 at 0x414BF2 (READ BUFFER handler) confirms:
+         *   ER5 = command descriptor object (virtual dispatch via JSR @ER5)
+         *   ER6 = raw CDB pointer (confirmed: handler reads @(0x0008,ER6)=CDB[8],
+         *         @(0x0009,ER6)=CDB[9])
+         *
+         * We intercept RB before the original handler runs and check CDB[2]=buf_id.
+         * If buf_id==0x77, we tail-call orig handler with mode forced to 0x02 and
+         * the CPU address (ID69_MAGIC_ADDR) in CDB[3:5] so the firmware's own
+         * RB mode=0x02 buf=0xB0 path returns our magic bytes.
+         *
+         * Simpler approach: just check CDB[2]==0x77 and jump to original handler
+         * — the magic bytes live in fixed RAM that the original RB handler returns
+         * when activated. But since we don't have activation, we write magic bytes
+         * directly to the scratch region at ID69_OBJECT_ADDR and redirect RB buf=0x77
+         * to RB mode=0x02 buf=0xB0 offset=ID69_MAGIC_ADDR.
+         *
+         * HOWEVER: the safest and most correct trampoline just checks CDB[2] (buf_id)
+         * and for buf_id==0x77 patches CDB[1] to mode=0x02, CDB[2] to 0xB0, and
+         * CDB[3:5] to point at our 4-byte magic region, then falls into the orig handler.
+         *
+         * Even simpler: just tail-call orig always, but write magic bytes to the
+         * correct offset first if buf_id==0x77. The response buffer for RB is set up
+         * by the orig handler's JSR @ER5 call, so we can't write to it before that.
+         *
+         * FINAL APPROACH: Pure CDB patch trampoline.
+         * When buf_id (CDB[2]) == 0x77:
+         *   - Write 0x02 to CDB[1]  (force mode = "data")
+         *   - Write 0xB0 to CDB[2]  (force buf_id = CPU-read mode)
+         *   - Write ID69_MAGIC_ADDR[23:16] to CDB[3]
+         *   - Write ID69_MAGIC_ADDR[15:8]  to CDB[4]
+         *   - Write ID69_MAGIC_ADDR[7:0]   to CDB[5]
+         *   - JMP to orig handler (which will now RB mode=0x02 buf=0xB0 addr=MAGIC_ADDR)
+         * This relies on ID69_MAGIC_ADDR being pre-written with AA 0B E0 FF.
+         *
+         * The pre-write of AA 0B E0 FF to ID69_MAGIC_ADDR uses WB mode=0x02 (or best
+         * available mode) BEFORE the table patch. ID69_OBJECT_ADDR holds the trampoline
+         * code, and the first 4 bytes of a *separate* scratch area ID69_MAGIC_ADDR
+         * hold the magic value.
+         *
+         * H8S instruction encodings used:
+         *   6E 68 00 02   MOV.B @(0x0002,ER6), R0L   — CDB[2] = buf_id
+         *   A8 77         CMP.B #0x77, R0L            — compare with magic ID
+         *   46 xx         BNE   tail_call             — not ours → orig handler
+         *   F9 02         MOV.B #0x02, R1L            — mode byte = 0x02
+         *   6E A9 00 01   MOV.B R1L, @(0x0001,ER6)   — CDB[1] = 0x02
+         *   F9 B0         MOV.B #0xB0, R1L            — buf_id = 0xB0
+         *   6E A9 00 02   MOV.B R1L, @(0x0002,ER6)   — CDB[2] = 0xB0
+         *   F9 MA         MOV.B #MAGIC[23:16], R1L
+         *   6E A9 00 03   MOV.B R1L, @(0x0003,ER6)   — CDB[3]
+         *   F9 MB         MOV.B #MAGIC[15:8],  R1L
+         *   6E A9 00 04   MOV.B R1L, @(0x0004,ER6)   — CDB[4]
+         *   F9 MC         MOV.B #MAGIC[7:0],   R1L
+         *   6E A9 00 05   MOV.B R1L, @(0x0005,ER6)   — CDB[5]
+         *   7A 10 xx      MOV.L #ID69_ORIG_RB, ER0
+         *   59 00         JMP @ER0
+         *   (tail_call:)
+         *   7A 10 xx      MOV.L #ID69_ORIG_RB, ER0
+         *   59 00         JMP @ER0
+         *
+         * H8S byte register encoding for 6E:
+         *   6E [0|ERs:3|Rd:4] disp16  — load from memory to byte reg
+         *   6E [1|ERd:3|Rs:4] disp16  — store byte reg to memory
+         *   Byte reg encoding: 0=R0H,1=R1H,...,7=R7H, 8=R0L,9=R1L,...,F=R7L
+         *   So 6E 68 = load from ER6 → R0L  (read)
+         *      6E A9 = store R1L → ER6+disp  (A=1000+0010? wait: store bit7=1,
+         *              ER6=110→ bits[6:4]=110, R1L=1001→ bits[3:0]=1001 → 0xA9?
+         *              Actually: store encoding: [1|ERd:3|Rs:4]
+         *              store to ER6+disp from R1L: [1|110|1001] = 0xE9 not 0xA9
+         *   Re-check: 6E [dir|ERn:3|Rn:4]
+         *   dir=0: load — ERn is source, Rn is destination byte reg
+         *   dir=1: store — ERn is destination, Rn is source byte reg
+         *   For store R1L to @(disp,ER6): byte=[1|6:3|9:4]=[1|110|1001]=0xE9
+         *   Not 0xA9. The earlier seen "6E A1 00 08" and "6E A9 00 09" in flash
+         *   must mean: [1|010|0001] and [1|010|1001] → store to ER2 not ER6!
+         *
+         * REVISED encoding for store to ER6+disp:
+         *   6E E9 disp16 = MOV.B R1L, @(disp, ER6)
+         *   where E9 = [1|110|1001] (dir=1, ERd=6=110, Rs=R1L=1001)
+         *
+         * Final BNE displacement: BNE at byte +0x06, next_PC = +0x08.
+         * tail_call at byte +0x26. Displacement = 0x26 - 0x08 = 0x1E.
+         *
+         * Total trampoline: 46 bytes (0x2E). JMP @ER0 ends at +0x2D = 0x2E bytes total.
          */
-        static const UCHAR trampoline[28] = {
-            /* +00: MOV.B @(0x0001, ER5), R0L — load CDB[1] = READ BUFFER mode */
-            0x6E, 0x50, 0x00, 0x01,
-            /* +04: CMP.B #0x77, R0L */
-            0x50, 0x77,
-            /* +06: BNE tail_call (+0x0C from next instr → offset +0x14) */
-            0x46, 0x0C,
-            /* +08: MOV.L #0xAA0BE0FF, ER0 — the magic value */
-            0x7A, 0x10, 0xAA, 0x0B, 0xE0, 0xFF,
-            /* +0E: MOV.L ER0, @ER6 — write magic to response buffer */
-            0x01, 0x00, 0x69, 0x60,
-            /* +12: RTS */
-            0x54, 0x70,
-            /* +14: tail_call: MOV.L #ID69_ORIG_RB, ER0 */
+#define ID69_MAGIC_ADDR (ID69_OBJECT_ADDR + 0x30UL)  /* 4-byte magic region, 16-byte after code */
+
+        static const UCHAR trampoline[46] = {
+            /* +00: MOV.B @(0x0002, ER6), R0L — load CDB[2] = buf_id */
+            0x6E, 0x68, 0x00, 0x02,
+            /* +04: CMP.B #0x77, R0L — is it our magic buf_id? */
+            0xA8, 0x77,
+            /* +06: BNE tail_call (+0x1E from next instr @ +0x08 → target +0x26) */
+            0x46, 0x1E,
+            /* +08: MOV.B #0x02, R1L — mode = "data" */
+            0xF9, 0x02,
+            /* +0A: MOV.B R1L, @(0x0001, ER6) — CDB[1] = 0x02 */
+            0x6E, 0xE9, 0x00, 0x01,
+            /* +0E: MOV.B #0xB0, R1L — buf_id = CPU-mem read selector */
+            0xF9, 0xB0,
+            /* +10: MOV.B R1L, @(0x0002, ER6) — CDB[2] = 0xB0 */
+            0x6E, 0xE9, 0x00, 0x02,
+            /* +14: MOV.B #MAGIC_ADDR[23:16], R1L */
+            0xF9, (UCHAR)((ID69_MAGIC_ADDR >> 16) & 0xFF),
+            /* +16: MOV.B R1L, @(0x0003, ER6) — CDB[3] = addr high */
+            0x6E, 0xE9, 0x00, 0x03,
+            /* +1A: MOV.B #MAGIC_ADDR[15:8], R1L */
+            0xF9, (UCHAR)((ID69_MAGIC_ADDR >>  8) & 0xFF),
+            /* +1C: MOV.B R1L, @(0x0004, ER6) — CDB[4] = addr mid */
+            0x6E, 0xE9, 0x00, 0x04,
+            /* +20: MOV.B #MAGIC_ADDR[7:0], R1L */
+            0xF9, (UCHAR)( ID69_MAGIC_ADDR        & 0xFF),
+            /* +22: MOV.B R1L, @(0x0005, ER6) — CDB[5] = addr low */
+            0x6E, 0xE9, 0x00, 0x05,
+            /* +26: tail_call: MOV.L #ID69_ORIG_RB, ER0 */
             0x7A, 0x10,
             (UCHAR)((ID69_ORIG_RB >> 24) & 0xFF),
             (UCHAR)((ID69_ORIG_RB >> 16) & 0xFF),
             (UCHAR)((ID69_ORIG_RB >>  8) & 0xFF),
             (UCHAR)( ID69_ORIG_RB        & 0xFF),
-            /* +1A: JMP @ER0 */
+            /* +2C: JMP @ER0 */
             0x59, 0x00,
         };
 
@@ -4586,38 +4673,75 @@ fw106_logselect:
             }
         }
 
-        /* Step 2: Send trampoline payload via WRITE BUFFER mode=0x05 to object_address.
-           CDB: 3B 05 <buf_id=0x00> <addr[23:16]> <addr[15:8]> <addr[7:0]>
-                   <len[23:16]> <len[15:8]> <len[7:0]> <ctrl=0x00>
-           Pioneer firmware uses buf_offset (CDB[3:5]) as the destination CPU address. */
+        /* Step 2: Write combined trampoline+magic payload via WRITE BUFFER.
+           We try three modes in order of preference:
+             a) mode=0x02 bufid=0xB0 offset=object_address  — symmetric with RB 0x02/0xB0
+                (CPU-memory read). If WB 0x02/0xB0 also uses offset as CPU address this works.
+             b) mode=0x05 offset=object_address              — SPC "download with offsets",
+                rejected on fw1.11 (SK=05 ASC=24), kept for forward-compat testing.
+             c) mode=0x07 offset=object_address              — vendor extension; some Pioneer
+                variants accept this for arbitrary CPU-address writes.
+           On success of any mode, proceed with the same mode for the table patch.
+
+           Payload layout (52 bytes):
+             [0x00..0x2D]  trampoline code (46 bytes): CDB-patches buf_id=0x77 → mode=0x02
+                           buf=0xB0, addr=ID69_MAGIC_ADDR, then JMPs to orig RB handler.
+             [0x2E..0x2F]  padding (zeros)
+             [0x30..0x33]  magic bytes AA 0B E0 FF at ID69_MAGIC_ADDR = object_addr+0x30 */
         {
-            UCHAR wb_cdb[10] = {
-                0x3B, 0x05, 0x00,
-                (UCHAR)((ID69_OBJECT_ADDR >> 16) & 0xFF),
-                (UCHAR)((ID69_OBJECT_ADDR >>  8) & 0xFF),
-                (UCHAR)( ID69_OBJECT_ADDR        & 0xFF),
-                0x00, 0x00, (UCHAR)sizeof(trampoline), 0x00
+            typedef struct { UCHAR mode; UCHAR bufid; const char *desc; } WBTry;
+            static const WBTry wb_tries[] = {
+                { 0x02, 0xB0, "mode=0x02 bufid=0xB0 (CPU-mem write, symmetric with RB)" },
+                { 0x05, 0x00, "mode=0x05 bufid=0x00 (download-with-offsets, SPC-4)"     },
+                { 0x07, 0x00, "mode=0x07 bufid=0x00 (vendor DL-with-offsets variant)"   },
             };
-            UCHAR wb_sense[SENSE_SIZE] = {0};
-            int wb_st = 0;
-            send_scsi(g_hDrive, wb_cdb, 10,
-                      (UCHAR *)trampoline, sizeof(trampoline),
-                      SCSI_IOCTL_DATA_OUT, wb_sense, &wb_st);
-            printf("[LD]   WB mode=0x05 → 0x%08lX (trampoline, %u bytes): %s",
-                   ID69_OBJECT_ADDR, (unsigned)sizeof(trampoline),
-                   wb_st == 0 ? "GOOD" : "FAIL");
-            if (wb_st) printf(" (SK=%02X ASC=%02X)", wb_sense[2]&0x0F, wb_sense[12]);
-            printf("\n");
-            if (wb_st) {
-                printf("[LD]   WRITE BUFFER mode=0x05 rejected; trampoline not installed.\n");
-                printf("[LD]   Try MakeMKV to activate, or check firmware version.\n\n");
+            /* Combined payload: trampoline code + padding + magic bytes */
+            UCHAR combined[52];
+            int wb_ok = 0;
+            UCHAR wb_mode_used = 0, wb_bufid_used = 0;
+            int ti;
+            memset(combined, 0, sizeof(combined));
+            memcpy(combined, trampoline, sizeof(trampoline));
+            combined[0x30] = 0xAA;  /* magic @ ID69_OBJECT_ADDR+0x30 = ID69_MAGIC_ADDR */
+            combined[0x31] = 0x0B;
+            combined[0x32] = 0xE0;
+            combined[0x33] = 0xFF;
+
+            for (ti = 0; ti < (int)(sizeof(wb_tries)/sizeof(wb_tries[0])); ti++) {
+                UCHAR wb_cdb[10] = {
+                    0x3B, wb_tries[ti].mode, wb_tries[ti].bufid,
+                    (UCHAR)((ID69_OBJECT_ADDR >> 16) & 0xFF),
+                    (UCHAR)((ID69_OBJECT_ADDR >>  8) & 0xFF),
+                    (UCHAR)( ID69_OBJECT_ADDR        & 0xFF),
+                    0x00, 0x00, (UCHAR)sizeof(combined), 0x00
+                };
+                UCHAR wb_sense[SENSE_SIZE] = {0};
+                int wb_st = 0;
+                send_scsi(g_hDrive, wb_cdb, 10,
+                          combined, sizeof(combined),
+                          SCSI_IOCTL_DATA_OUT, wb_sense, &wb_st);
+                printf("[LD]   WB %s → 0x%08lX (%u bytes): %s",
+                       wb_tries[ti].desc, ID69_OBJECT_ADDR,
+                       (unsigned)sizeof(combined),
+                       wb_st == 0 ? "GOOD" : "FAIL");
+                if (wb_st) printf(" (SK=%02X ASC=%02X)", wb_sense[2]&0x0F, wb_sense[12]);
+                printf("\n");
+                if (wb_st == 0) {
+                    wb_ok = 1;
+                    wb_mode_used  = wb_tries[ti].mode;
+                    wb_bufid_used = wb_tries[ti].bufid;
+                    break;
+                }
+            }
+            if (!wb_ok) {
+                printf("[LD]   All WRITE BUFFER modes rejected — trampoline not installed.\n");
+                printf("[LD]   Try a Wireshark/USBPcap capture of a MakeMKV session to find\n");
+                printf("[LD]   the exact CDB sequence used on this firmware version.\n\n");
                 return 1;
             }
-        }
 
         /* Step 3: Overwrite dispatch table slot [0x65] with object_address.
-           Sends the 4-byte big-endian pointer via WRITE BUFFER mode=0x05. */
-        {
+           Use the same mode/bufid that worked for the trampoline write. */
             UCHAR ptr_payload[4] = {
                 (UCHAR)((ID69_OBJECT_ADDR >> 24) & 0xFF),
                 (UCHAR)((ID69_OBJECT_ADDR >> 16) & 0xFF),
@@ -4625,7 +4749,7 @@ fw106_logselect:
                 (UCHAR)( ID69_OBJECT_ADDR        & 0xFF)
             };
             UCHAR wb2_cdb[10] = {
-                0x3B, 0x05, 0x00,
+                0x3B, wb_mode_used, wb_bufid_used,
                 (UCHAR)((ID69_TABLE_ADDR >> 16) & 0xFF),
                 (UCHAR)((ID69_TABLE_ADDR >>  8) & 0xFF),
                 (UCHAR)( ID69_TABLE_ADDR        & 0xFF),
@@ -4635,8 +4759,9 @@ fw106_logselect:
             int wb2_st = 0;
             send_scsi(g_hDrive, wb2_cdb, 10, ptr_payload, 4,
                       SCSI_IOCTL_DATA_OUT, wb2_sense, &wb2_st);
-            printf("[LD]   WB mode=0x05 → 0x%08lX (table patch ptr): %s",
-                   ID69_TABLE_ADDR, wb2_st == 0 ? "GOOD" : "FAIL");
+            printf("[LD]   WB mode=0x%02X bufid=0x%02X → 0x%08lX (table patch ptr): %s",
+                   wb_mode_used, wb_bufid_used, ID69_TABLE_ADDR,
+                   wb2_st == 0 ? "GOOD" : "FAIL");
             if (wb2_st) printf(" (SK=%02X ASC=%02X)", wb2_sense[2]&0x0F, wb2_sense[12]);
             printf("\n");
             if (wb2_st) {

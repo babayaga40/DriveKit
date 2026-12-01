@@ -4118,8 +4118,12 @@ fw106_logselect:
          7. LOG SELECT #1 (0x500 bytes)
 
        The knock (step 3) is required — without it LOG SELECT is accepted as a
-       command but the drive discards the payload silently. */
-    if (strncmp(g_kernelID, "ID05", 4) == 0) {
+       command but the drive discards the payload silently.
+
+       Kernel gate removed: allow any kernel ID to attempt this path.
+       The guard check at step 4 (expects CD DC EF DE) provides natural
+       rejection if the blobs do not match the running firmware. */
+    {
 
         /* ---- Step 1: READ BUFFER 0xB0 @ offset 4 (fw dump, ignored) ---- */
         {
@@ -4322,15 +4326,13 @@ fw106_logselect:
                     if (stage2_ok) {
                         /* MakeMKV protocol ends here: RB 0x77 == AA 0B E0 FF means
                            the H8S microcode is loaded and sector decryption is active.
-                           No further trigger needed for fw 1.06 / kernel ID05. */
-                        printf("[LD] LibreDrive ACTIVE (Renesas two-stage, fw 1.06 / ID05)\n\n");
+                           No further trigger needed for this kernel. */
+                        printf("[LD] LibreDrive ACTIVE (Renesas two-stage, kernel %s)\n\n", g_kernelID);
                         return 0;
                     }
                 } /* end if stage1_ok */
             } /* end RB verify block */
-        } else {
-            printf("[LD]   LOG SELECT patch: kernel '%s' not in table, skipping\n", g_kernelID);
-        }
+        } /* end LOG SELECT block */
 
         /* ---- FreeMKV hook probe: READ BUFFER mode=0x0E magic=C0DE ----
            CDB: 3C 0E C0 DE 00 00 00 00 40 00

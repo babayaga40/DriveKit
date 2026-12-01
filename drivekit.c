@@ -4704,7 +4704,7 @@ fw106_logselect:
          1. WRITE BUFFER knock 3B 02 41 A5 AA AA           (arms drive for patch)
          2. READ BUFFER 0xB0 @ offset 0x500000, len 0xA4  (fw dump, ignored)
          3. READ BUFFER 0x93 @ 0x3C4EEC                   (guard: expect CC D4 CC CC)
-         4. LOG SELECT (0x500 bytes)                        (inject microcode)
+         4. LOG SELECT (0x730 bytes, logsel2_xd07u_1_06)     (inject microcode)
          5. WRITE BUFFER 3B 02 93 @ 0x00AA82 → 00A103E4   (trigger hook install)
          6. READ BUFFER 0xE3 @ 0x000000                    (FreeMKV hook probe)
          7. READ BUFFER 0x93 @ 0x3C4EEC × 2               (guard now = 4D 4D 6B 76)
@@ -4765,16 +4765,18 @@ fw106_logselect:
         }
 
             /* Full LOG SELECT data for BDR-XD07U fw 1.06, kernel ID69.
-               0x500 bytes exactly as captured from MakeMKV USB traffic. */
+               0x730 bytes (logsel2_xd07u_1_06, starts 07 2E) — confirmed from
+               new pcapng: both blobs user attached are identical 0x730-byte blobs.
+               Earlier code incorrectly sent the 0x500 blob (logsel_xd07u_1_06). */
 
-            /* LOG SELECT CDB: opcode=0x4C, param_list_length=0x0500 (bytes 7-8) */
-            UCHAR ls_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
+            /* LOG SELECT CDB: opcode=0x4C, param_list_length=0x0730 (bytes 7-8) */
+            UCHAR ls_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x07,0x30,0x00,0x00,0x00};
             UCHAR ls_sense[SENSE_SIZE] = {0};
             int   ls_st = 0;
             send_scsi(g_hDrive, ls_cdb, 12,
-                      (UCHAR *)logsel_xd07u_1_06, sizeof(logsel_xd07u_1_06),
+                      (UCHAR *)logsel2_xd07u_1_06, sizeof(logsel2_xd07u_1_06),
                       SCSI_IOCTL_DATA_OUT, ls_sense, &ls_st);
-            printf("[LD]   LOG SELECT (patch payload, kernel ID69): %s",
+            printf("[LD]   LOG SELECT (patch payload, kernel ID69, 0x730 bytes): %s",
                    ls_st == 0 ? "GOOD" : "FAIL");
             if (ls_st) printf(" (SK=%02X ASC=%02X)", ls_sense[2]&0x0F, ls_sense[12]);
             printf("\n");

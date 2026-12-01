@@ -4097,10 +4097,11 @@ static int libredrive_activate(void) {
         UCHAR rb77_cdb[12] = {0x3C,0x02,0x77,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00,0x00};
         send_scsi(g_hDrive, rb77_cdb, 12, rb77_dispatch, 32,
                   SCSI_IOCTL_DATA_IN, rb77_sense, &rb77_st);
-        /* command rejected = st!=0 OR all-zero payload (drive zeroes buf on reject) */
-        rb77_was_rejected = (rb77_st != 0 ||
-                             (rb77_dispatch[0]==0 && rb77_dispatch[1]==0 &&
-                              rb77_dispatch[2]==0 && rb77_dispatch[3]==0));
+        /* command rejected = SCSI error status only.
+           All-zero payload is NOT a reliable rejection signal — a genuine pre-cutoff
+           drive in clean state also returns 00 00 00 00 from RB 0x77 before activation.
+           Only treat as rejected when the SCSI command itself fails (CHECK CONDITION). */
+        rb77_was_rejected = (rb77_st != 0);
         printf("[LD]   RB 0x77 initial: %02X %02X %02X %02X%s\n",
                rb77_dispatch[0], rb77_dispatch[1],
                rb77_dispatch[2], rb77_dispatch[3],
@@ -4423,6 +4424,37 @@ static int libredrive_activate(void) {
                 printf("[LD]   MODE SELECT returned error (expected on pre-cutoff drives) — continuing to WB patch.\n");
             }
             Sleep(100);
+
+            /* Diagnostic: read 16 bytes from 0x00A103CE (the microcode entry point).
+               On a genuine pre-cutoff drive the MODE SELECT blob loads code there;
+               on a post-cutoff drive that RAM region will be zeros or garbage.
+               buf=0xE3 gives access to the extended RAM window. */
+            {
+                /* RB mode=0x02 buf=0xE3 offset=0x00A103CE len=0x10 */
+                UCHAR ram_cdb[12] = {0x3C,0x02,0xE3,0x00,0xA1,0x03,0xCE,0x00,0x00,0x10,0x00,0x00};
+                UCHAR ram_buf[16] = {0};
+                UCHAR ram_sense[SENSE_SIZE] = {0};
+                int   ram_st = 0;
+                send_scsi(g_hDrive, ram_cdb, 12, ram_buf, 16,
+                          SCSI_IOCTL_DATA_IN, ram_sense, &ram_st);
+                printf("[LD]   RAM @ 0x00A103CE (microcode entry): %s",
+                       ram_st == 0 ? "" : "FAIL ");
+                if (ram_st == 0) {
+                    int ri;
+                    for (ri = 0; ri < 16; ri++) printf("%02X ", ram_buf[ri]);
+                    /* Check if it looks like real code (non-zero) */
+                    int has_code = 0;
+                    for (ri = 0; ri < 16; ri++) if (ram_buf[ri]) { has_code = 1; break; }
+                    printf("→ %s\n", has_code ? "code present ✓" : "ALL ZEROS — microcode not loaded");
+                    if (!has_code) {
+                        printf("[LD]   Microcode not in RAM — skipping WB patch to avoid firmware crash.\n");
+                        goto pre_cutoff_failed;
+                    }
+                } else {
+                    printf("(SK=%02X ASC=%02X) — cannot verify, proceeding\n",
+                           ram_sense[2]&0x0F, ram_sense[12]);
+                }
+            }
         }
 
         /* Step 4: WB mode=0x02 buf=0xB0 offset=0x0E20 — write patched handler pointers.

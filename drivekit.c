@@ -4700,16 +4700,18 @@ fw106_logselect:
        path is blocked.  Confirmed from Wireshark capture of MakeMKV activating
        BDR-XD07U fw 1.06 (kernel ID05).
 
-       Sequence (confirmed from Wireshark capture of XD07U fw 1.06 / ID69):
+       Two-stage sequence (confirmed from pcapng of XD07U fw 1.06 / ID69):
          1. WRITE BUFFER knock 3B 02 41 A5 AA AA           (arms drive for patch)
          2. READ BUFFER 0xB0 @ offset 0x500000, len 0xA4  (fw dump, ignored)
          3. READ BUFFER 0x93 @ 0x3C4EEC                   (guard: expect CC D4 CC CC)
-         4. LOG SELECT (0x730 bytes, logsel2_xd07u_1_06)     (inject microcode)
+         4. LOG SELECT stage-1 (0x500 bytes, logsel_xd07u_1_06, starts 04 FE)
          5. WRITE BUFFER 3B 02 93 @ 0x00AA82 → 00A103E4   (trigger hook install)
          6. READ BUFFER 0xE3 @ 0x000000                    (FreeMKV hook probe)
          7. READ BUFFER 0x93 @ 0x3C4EEC × 2               (guard now = 4D 4D 6B 76)
+         8. LOG SELECT stage-2 (0x730 bytes, logsel2_xd07u_1_06, starts 07 2E)
+         9. INQUIRY                                         (re-confirm drive model)
+        10. READ BUFFER 0x77 @ 0x120200                    (verify: expect AA 0B E0 FF)
 
-       Single-stage activation — no LOG SELECT #2, no RB 0x77 for ID69.
        The knock is required — without it LOG SELECT payload is discarded silently. */
     {
 
@@ -4764,95 +4766,128 @@ fw106_logselect:
             Sleep(20);
         }
 
-            /* Full LOG SELECT data for BDR-XD07U fw 1.06, kernel ID69.
-               0x730 bytes (logsel2_xd07u_1_06, starts 07 2E) — confirmed from
-               new pcapng: both blobs user attached are identical 0x730-byte blobs.
-               Earlier code incorrectly sent the 0x500 blob (logsel_xd07u_1_06). */
-
-            /* LOG SELECT CDB: opcode=0x4C, param_list_length=0x0730 (bytes 7-8) */
-            UCHAR ls_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x07,0x30,0x00,0x00,0x00};
-            UCHAR ls_sense[SENSE_SIZE] = {0};
-            int   ls_st = 0;
-            send_scsi(g_hDrive, ls_cdb, 12,
-                      (UCHAR *)logsel2_xd07u_1_06, sizeof(logsel2_xd07u_1_06),
-                      SCSI_IOCTL_DATA_OUT, ls_sense, &ls_st);
-            printf("[LD]   LOG SELECT (patch payload, kernel ID69, 0x730 bytes): %s",
-                   ls_st == 0 ? "GOOD" : "FAIL");
-            if (ls_st) printf(" (SK=%02X ASC=%02X)", ls_sense[2]&0x0F, ls_sense[12]);
-            printf("\n");
-            Sleep(100);
-
-            /* ---- WRITE BUFFER mode=0x02, bufID=0x93, offset=0x00AA82, data=00A103E4 ----
-               Capture: 3B 02 93 00 AA 82 00 00 04 00 00 00 → 00 A1 03 E4
-               This 4-byte write to Renesas RAM triggers the hook installation
-               after the LOG SELECT has loaded the patch code. Address 0x00A103E4
-               is a function pointer in the firmware dispatch table.
-               Earlier code had wrong offset 0x00AA7A — corrected to 0x00AA82. */
-            UCHAR trig_data[4] = {0x00, 0xA1, 0x03, 0xE4};
-            UCHAR trig_cdb[12] = {0x3B, 0x02, 0x93, 0x00, 0xAA, 0x82, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00};
-            UCHAR trig_sense[SENSE_SIZE] = {0};
-            int   trig_st = 0;
-            send_scsi(g_hDrive, trig_cdb, 12,
-                      trig_data, 4,
-                      SCSI_IOCTL_DATA_OUT, trig_sense, &trig_st);
-            printf("[LD]   WRITE BUFFER trigger (3B 02 93 00 AA 82 → 00A103E4): %s",
-                   trig_st == 0 ? "GOOD" : "FAIL");
-            if (trig_st) printf(" (SK=%02X ASC=%02X)", trig_sense[2]&0x0F, trig_sense[12]);
-            printf("\n");
-            Sleep(100);
-
-            /* ---- Post-trigger verify: MakeMKV reads RB 0xE3 then 0x93 @ 0x3C4EEC ----
-               From Wireshark capture of XD07U fw 1.06 / ID69, after WB trigger:
-                 1. RB 0xE3 @ 0x000000, len 0x20  (FreeMKV hook probe — MMkv at offset 0x0C)
-                 2. RB 0x93 @ 0x3C4EEC, len 4     (guard: now 4D 4D 6B 76 = "MMkv")
-                 3. RB 0x93 @ 0x3C4EEC, len 4     (second confirm)
-               No LOG SELECT #2, no RB 0x77 — single-stage activation for ID69. */
+            /* ---- Stage 1: LOG SELECT 0x500 (logsel_xd07u_1_06, starts 04 FE) ----
+               pcapng confirmed order: 0x500 blob FIRST, then WB trigger, then 0x730 blob.
+               CDB: 4C 00 00 00 00 00 00 05 00 00 00 00 */
             {
-                /* Step A: RB 0xE3 @ 0x000000 (FreeMKV hook probe) */
+                UCHAR ls_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
+                UCHAR ls_sense[SENSE_SIZE] = {0};
+                int   ls_st = 0;
+                send_scsi(g_hDrive, ls_cdb, 12,
+                          (UCHAR *)logsel_xd07u_1_06, sizeof(logsel_xd07u_1_06),
+                          SCSI_IOCTL_DATA_OUT, ls_sense, &ls_st);
+                printf("[LD]   LOG SELECT stage-1 (0x500 bytes, 04 FE): %s",
+                       ls_st == 0 ? "GOOD" : "FAIL");
+                if (ls_st) printf(" (SK=%02X ASC=%02X)", ls_sense[2]&0x0F, ls_sense[12]);
+                printf("\n");
+                Sleep(100);
+            }
+
+            /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → 00A103E4 ----
+               Fires after stage-1 LOG SELECT. Arms the hook entry point. */
+            {
+                UCHAR trig_data[4] = {0x00, 0xA1, 0x03, 0xE4};
+                UCHAR trig_cdb[12] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
+                UCHAR trig_sense[SENSE_SIZE] = {0};
+                int   trig_st = 0;
+                send_scsi(g_hDrive, trig_cdb, 12,
+                          trig_data, 4,
+                          SCSI_IOCTL_DATA_OUT, trig_sense, &trig_st);
+                printf("[LD]   WRITE BUFFER trigger (3B 02 93 00 AA 82 → 00A103E4): %s",
+                       trig_st == 0 ? "GOOD" : "FAIL");
+                if (trig_st) printf(" (SK=%02X ASC=%02X)", trig_sense[2]&0x0F, trig_sense[12]);
+                printf("\n");
+                Sleep(100);
+            }
+
+            /* ---- Post-trigger verify: RB 0xE3, guard × 2 ----
+               After WB trigger the stub should be running.
+               Guard flips from CC D4 CC CC to 4D 4D 6B 76 (MMkv). */
+            {
+                /* RB 0xE3 @ 0x000000 — FreeMKV hook probe, MMkv at offset 0x0C */
                 UCHAR rbe3_cdb[12] = {0x3C,0x02,0xE3,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00,0x00};
                 UCHAR rbe3_buf[0x20] = {0};
                 UCHAR rbe3_sense[SENSE_SIZE] = {0};
                 int   rbe3_st = 0;
                 send_scsi(g_hDrive, rbe3_cdb, 12, rbe3_buf, 0x20,
                           SCSI_IOCTL_DATA_IN, rbe3_sense, &rbe3_st);
-                printf("[LD]   RB 0xE3 @ 0x000000: %02X %02X %02X %02X %02X %02X %02X %02X ...\n",
+                printf("[LD]   RB 0xE3 @ 0x000000: %02X %02X %02X %02X | MMkv@0x0C: %02X %02X %02X %02X\n",
                        rbe3_buf[0],rbe3_buf[1],rbe3_buf[2],rbe3_buf[3],
-                       rbe3_buf[4],rbe3_buf[5],rbe3_buf[6],rbe3_buf[7]);
+                       rbe3_buf[12],rbe3_buf[13],rbe3_buf[14],rbe3_buf[15]);
                 Sleep(20);
 
-                /* Step B: RB 0x93 @ 0x3C4EEC — guard now "MMkv" when active */
+                /* Guard × 2 — expect MMkv */
                 UCHAR rb93_cdb[12] = {0x3C,0x02,0x93,0x3C,0x4E,0xEC,0x00,0x00,0x04,0x00,0x00,0x00};
                 UCHAR rb93_buf[4]  = {0};
                 UCHAR rb93_sense[SENSE_SIZE] = {0};
                 int   rb93_st = 0;
                 send_scsi(g_hDrive, rb93_cdb, 12, rb93_buf, 4,
                           SCSI_IOCTL_DATA_IN, rb93_sense, &rb93_st);
-                printf("[LD]   RB 0x93 @ 0x3C4EEC (stub marker): %02X %02X %02X %02X\n",
+                printf("[LD]   RB 0x93 @ 0x3C4EEC (1): %02X %02X %02X %02X\n",
                        rb93_buf[0],rb93_buf[1],rb93_buf[2],rb93_buf[3]);
                 Sleep(20);
-
-                /* Step C: second read of 0x93 @ 0x3C4EEC (MakeMKV reads twice) */
                 memset(rb93_buf, 0, 4); memset(rb93_sense, 0, SENSE_SIZE); rb93_st = 0;
                 send_scsi(g_hDrive, rb93_cdb, 12, rb93_buf, 4,
                           SCSI_IOCTL_DATA_IN, rb93_sense, &rb93_st);
-                printf("[LD]   RB 0x93 @ 0x3C4EEC (confirm):      %02X %02X %02X %02X\n",
+                printf("[LD]   RB 0x93 @ 0x3C4EEC (2): %02X %02X %02X %02X\n",
                        rb93_buf[0],rb93_buf[1],rb93_buf[2],rb93_buf[3]);
 
-                /* Active = "MMkv" (4D 4D 6B 76) at guard address — single-stage for ID69 */
                 int stage1_ok = (rb93_st == 0 &&
                                  rb93_buf[0]==0x4D && rb93_buf[1]==0x4D &&
                                  rb93_buf[2]==0x6B && rb93_buf[3]==0x76);
-                printf("[LD]   LibreDrive stub: %s\n",
+                printf("[LD]   Stage-1 stub: %s\n",
                        stage1_ok ? "ACTIVE (MMkv ✓)" : "NOT active");
                 Sleep(50);
 
                 if (stage1_ok) {
-                    /* ID69 fw 1.06: single-stage activation — MMkv at guard = fully active.
-                       No LOG SELECT #2 or RB 0x77 verify needed for this kernel. */
-                    printf("[LD] LibreDrive ACTIVE (single-stage LOG SELECT, kernel %s)\n\n", g_kernelID);
-                    return 0;
+                    /* ---- Stage 2: LOG SELECT 0x730 (logsel2_xd07u_1_06, starts 07 2E) ----
+                       Sent after stub confirms active. Full LibreDrive engine. */
+                    {
+                        UCHAR ls2_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x07,0x30,0x00,0x00,0x00};
+                        UCHAR ls2_sense[SENSE_SIZE] = {0};
+                        int   ls2_st = 0;
+                        send_scsi(g_hDrive, ls2_cdb, 12,
+                                  (UCHAR *)logsel2_xd07u_1_06, sizeof(logsel2_xd07u_1_06),
+                                  SCSI_IOCTL_DATA_OUT, ls2_sense, &ls2_st);
+                        printf("[LD]   LOG SELECT stage-2 (0x730 bytes, 07 2E): %s",
+                               ls2_st == 0 ? "GOOD" : "FAIL");
+                        if (ls2_st) printf(" (SK=%02X ASC=%02X)", ls2_sense[2]&0x0F, ls2_sense[12]);
+                        printf("\n");
+                        Sleep(100);
+                    }
+
+                    /* INQUIRY (MakeMKV re-confirms drive model after stage-2) */
+                    {
+                        UCHAR inq_cdb[6] = {0x12,0x00,0x00,0x00,0x60,0x00};
+                        UCHAR inq_buf[0x60] = {0};
+                        UCHAR inq_sense[SENSE_SIZE] = {0};
+                        int   inq_st = 0;
+                        send_scsi(g_hDrive, inq_cdb, 6, inq_buf, 0x60,
+                                  SCSI_IOCTL_DATA_IN, inq_sense, &inq_st);
+                        Sleep(20);
+                    }
+
+                    /* RB 0x77 @ 0x120200 — verify stage-2 active */
+                    {
+                        UCHAR rb77_cdb[12] = {0x3C,0x02,0x77,0x12,0x02,0x00,0x00,0x00,0x04,0x00,0x00,0x00};
+                        UCHAR rb77_buf[4]  = {0};
+                        UCHAR rb77_sense[SENSE_SIZE] = {0};
+                        int   rb77_st = 0;
+                        send_scsi(g_hDrive, rb77_cdb, 12, rb77_buf, 4,
+                                  SCSI_IOCTL_DATA_IN, rb77_sense, &rb77_st);
+                        int stage2_ok = (rb77_st == 0 &&
+                                         rb77_buf[0]==0xAA && rb77_buf[1]==0x0B &&
+                                         rb77_buf[2]==0xE0 && rb77_buf[3]==0xFF);
+                        printf("[LD]   RB 0x77 @ 0x120200: %02X %02X %02X %02X → %s\n",
+                               rb77_buf[0],rb77_buf[1],rb77_buf[2],rb77_buf[3],
+                               stage2_ok ? "AA 0B E0 FF ✓" : "UNEXPECTED");
+                        if (stage2_ok) {
+                            printf("[LD] LibreDrive ACTIVE (two-stage LOG SELECT, kernel %s)\n\n", g_kernelID);
+                            return 0;
+                        }
+                    }
                 } /* end if stage1_ok */
-            } /* end RB verify block */
+            } /* end post-trigger verify */
         } /* end LOG SELECT block */
 
         /* ---- FreeMKV hook probe: READ BUFFER mode=0x0E magic=C0DE ----

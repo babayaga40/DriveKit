@@ -4335,16 +4335,33 @@ fw106_logselect:
         /* ---- FreeMKV hook probe: READ BUFFER mode=0x0E magic=C0DE ----
            CDB: 3C 0E C0 DE 00 00 00 00 40 00
            If the hook is live the firmware returns a non-error response.
-           If not, drive returns CHECK CONDITION (default reject handler). */
+           If not, drive returns CHECK CONDITION (default reject handler).
+           For fw 1.11 (e.g. XD06U ID69): MODE SELECT arms the hook but it
+           installs asynchronously during AACS authentication. Poll with
+           retries to allow the drive time to complete auth and install hook. */
         UCHAR hook_cdb[10]  = {0x3C, 0x0E, 0xC0, 0xDE, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00};
         UCHAR hook_buf[64]  = {0};
         UCHAR hook_sense[SENSE_SIZE] = {0};
         int   hook_st = 0;
-        send_scsi(g_hDrive, hook_cdb, 10, hook_buf, 64,
-                  SCSI_IOCTL_DATA_IN, hook_sense, &hook_st);
-        int hook_live = (hook_st == 0);
-        printf("[LD]   FreeMKV hook probe (3C 0E C0 DE): %s\n",
-               hook_live ? "LIVE" : "not active");
+        int   hook_live = 0;
+        int   hook_try;
+        for (hook_try = 0; hook_try < 10; hook_try++) {
+            memset(hook_buf,   0, sizeof(hook_buf));
+            memset(hook_sense, 0, SENSE_SIZE);
+            hook_st = 0;
+            send_scsi(g_hDrive, hook_cdb, 10, hook_buf, 64,
+                      SCSI_IOCTL_DATA_IN, hook_sense, &hook_st);
+            hook_live = (hook_st == 0);
+            if (hook_try == 0)
+                printf("[LD]   FreeMKV hook probe (3C 0E C0 DE): %s",
+                       hook_live ? "LIVE" : "not active");
+            else
+                printf(" / retry %d: %s", hook_try, hook_live ? "LIVE" : "wait");
+            fflush(stdout);
+            if (hook_live) break;
+            Sleep(500);
+        }
+        printf("\n");
 
         if (hook_live) {
             /* ---- SET encryption=OFF: READ BUFFER mode=0x0E subcmd=0x01 param=0x00 ----

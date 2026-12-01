@@ -104,6 +104,7 @@ static int     g_has_f1token = 0;       /* 1 if 0xF1 token was captured */
 static char    g_keydb_path[260] = {0}; /* --keydb: path to user's keydb.cfg */
 static int     g_raw_rip = 0;           /* --raw: skip decryption in ripuhd */
 static int     g_stream_rip = 0;        /* --stream: rip largest .m2ts instead of full ISO */
+static volatile int g_rip_abort = 0;   /* set by Ctrl+C handler during ripuhd; checked between reads */
 
 /* Forward typedef so PIONEER_DRIVE can be used in early functions */
 typedef struct PIONEER_DRIVE_S {
@@ -5001,6 +5002,35 @@ static int udf_find_largest_file(uint32_t dir_lba,
     }
     return (best_size > 0) ? 1 : 0;
 }
+
+/* Ctrl+C handler for ripuhd: set abort flag instead of killing immediately.
+   The rip loop checks g_rip_abort between reads and exits cleanly. */
+static BOOL WINAPI rip_ctrl_handler(DWORD dwCtrlType) {
+    if (dwCtrlType == CTRL_C_EVENT || dwCtrlType == CTRL_BREAK_EVENT) {
+        g_rip_abort = 1;
+        return TRUE; /* suppress default termination */
+    }
+    return FALSE;
+}
+
+/* Send TEST UNIT READY until the drive responds GOOD or we give up.
+   Lets the drive finish any inflight request before we close the handle. */
+static void rip_drain_drive(void) {
+    int i;
+    for (i = 0; i < 8; i++) {
+        UCHAR tur[6] = {0x00,0,0,0,0,0}; /* TEST UNIT READY */
+        UCHAR sense[64] = {0};
+        int st = 0;
+        int rc = send_scsi(g_hDrive, tur, 6, NULL, 0, SCSI_IOCTL_DATA_IN, sense, &st);
+        if (rc == 0 && st == 0) break; /* GOOD — drive is idle */
+        Sleep(200);
+    }
+    /* PREVENT ALLOW MEDIUM REMOVAL — allow (prevent=0), so tray isn't locked */
+    UCHAR pamr[6] = {0x1E,0,0,0,0x00,0}; /* prevent bit = 0 */
+    UCHAR sense2[64] = {0}; int st2 = 0;
+    send_scsi(g_hDrive, pamr, 6, NULL, 0, SCSI_IOCTL_DATA_IN, sense2, &st2);
+}
+
 static int cmd_ripuhd(void) {
     uint32_t part_start=0, aacs_lba=0;
     size_t   inf_size=0;
@@ -5196,6 +5226,11 @@ static int cmd_ripuhd(void) {
     uint32_t last_pct = 0xFF;
     DWORD    t_start = GetTickCount();
 
+    /* Register Ctrl+C handler: signals g_rip_abort instead of killing the process.
+       This lets the current READ10 finish so the drive doesn't get stuck. */
+    g_rip_abort = 0;
+    SetConsoleCtrlHandler(rip_ctrl_handler, TRUE);
+
     DWORD t_last_print = t_start;
     printf("  Ripping    0%%  LBA 0x00000000    0.0 MB/s  errors: 0");
     fflush(stdout);
@@ -5234,6 +5269,9 @@ static int cmd_ripuhd(void) {
         fwrite(chunk_buf, 1, (size_t)count * 2048, fp);
         lba += count;
 
+        /* Check for Ctrl+C abort between reads (after the current READ10 finishes) */
+        if (g_rip_abort) break;
+
         /* Print progress every 2 seconds */
         DWORD now = GetTickCount();
         if (now - t_last_print >= 2000 || lba >= rip_end) {
@@ -5256,7 +5294,21 @@ static int cmd_ripuhd(void) {
     }
     #undef RIP_CHUNK
 
+    /* Deregister Ctrl+C handler (restore default) */
+    SetConsoleCtrlHandler(rip_ctrl_handler, FALSE);
+
     fclose(fp);
+
+    if (g_rip_abort) {
+        /* Let the drive finish any inflight command before closing the handle */
+        printf("\n\n  ** Rip aborted by user. Draining drive... **\n");
+        fflush(stdout);
+        rip_drain_drive();
+        printf("  Drive settled. Output file contains %lu sectors ripped so far.\n", (unsigned long)(lba - rip_start));
+        printf("  Output    : %s\n\n", iso_path);
+        return 1;
+    }
+
     DWORD elapsed_ms = GetTickCount() - t_start;
     double elapsed_s = elapsed_ms / 1000.0;
     double mb_total = (double)total_sectors * 2048.0 / 1024.0 / 1024.0;

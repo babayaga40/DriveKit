@@ -5910,9 +5910,9 @@ static int cmd_livedump(void)
     /* Dump range: CPU 0x5B0000 .. 0x5E0000 (192 KB).
        Covers the full COMP-decompressed region including the
        READ BUFFER dispatch table we need to patch.          */
-    const DWORD DUMP_START  = 0x5B0000UL;
-    const DWORD DUMP_END    = 0x5E0000UL;
-    const DWORD CHUNK_SIZE  = 0x1000UL;   /* 4 KB per transfer */
+#define LD_START  0x5B0000UL
+#define LD_END    0x5E0000UL
+#define LD_CHUNK  0x1000UL    /* 4 KB per transfer */
 
     UCHAR  sense[SENSE_SIZE];
     UCHAR  chunk[0x1000];
@@ -5924,9 +5924,9 @@ static int cmd_livedump(void)
     int    errors = 0;
 
     printf("=== LIVE RAM DUMP via READ BUFFER mode 0x0B ===\n\n");
-    printf("  Range : CPU 0x%06lX – 0x%06lX\n", DUMP_START, DUMP_END);
-    printf("  Chunk : 0x%04lX bytes\n", CHUNK_SIZE);
-    total = DUMP_END - DUMP_START;
+    printf("  Range : CPU 0x%06lX - 0x%06lX\n", LD_START, LD_END);
+    printf("  Chunk : 0x%04lX bytes\n", LD_CHUNK);
+    total = LD_END - LD_START;
     printf("  Total : 0x%06lX (%lu bytes)\n\n", total, total);
 
     /* Choose output filename */
@@ -5945,10 +5945,10 @@ static int cmd_livedump(void)
     }
 
     written = 0;
-    for (addr = DUMP_START; addr < DUMP_END; addr += CHUNK_SIZE) {
-        this_chunk = CHUNK_SIZE;
-        if (addr + this_chunk > DUMP_END)
-            this_chunk = DUMP_END - addr;
+    for (addr = LD_START; addr < LD_END; addr += LD_CHUNK) {
+        this_chunk = LD_CHUNK;
+        if (addr + this_chunk > LD_END)
+            this_chunk = LD_END - addr;
 
         /* Build 10-byte READ BUFFER CDB for mode 0x0B */
         memset(cdb, 0, sizeof(cdb));
@@ -5979,10 +5979,10 @@ static int cmd_livedump(void)
         written += this_chunk;
 
         /* Progress every 16 chunks (64 KB) */
-        if (((addr - DUMP_START) & 0xFFFF) == 0) {
+        if (((addr - LD_START) & 0xFFFF) == 0) {
             printf("  [livedump] 0x%06lX / 0x%06lX  (%lu%%)\r",
-                   addr, DUMP_END,
-                   (addr - DUMP_START) * 100UL / total);
+                   addr, LD_END,
+                   (addr - LD_START) * 100UL / total);
             fflush(stdout);
         }
     }
@@ -5997,9 +5997,12 @@ static int cmd_livedump(void)
 
     printf("\n  Next step: scan %s for READ BUFFER dispatch table:\n", outname);
     printf("    python3 scan_livedump.py %s 0x%06lX\n\n",
-           outname, DUMP_START);
+           outname, LD_START);
 
     return errors ? 1 : 0;
+#undef LD_START
+#undef LD_END
+#undef LD_CHUNK
 }
 
 /* =========================================================

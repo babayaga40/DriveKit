@@ -103,6 +103,7 @@ static int     g_has_token = 0;         /* 1 if valid token was retrieved */
 static int     g_has_f1token = 0;       /* 1 if 0xF1 token was captured */
 static char    g_keydb_path[260] = {0}; /* --keydb: path to user's keydb.cfg */
 static int     g_raw_rip = 0;           /* --raw: skip decryption in ripuhd */
+static int     g_stream_rip = 0;        /* --stream: rip largest .m2ts instead of full ISO */
 
 /* Forward typedef so PIONEER_DRIVE can be used in early functions */
 typedef struct PIONEER_DRIVE_S {
@@ -4801,8 +4802,205 @@ static int cmd_uhdinfo(void) {
      drivekit ripuhd E output.iso                        -- raw dump
      drivekit ripuhd E output.iso --keydb keydb.cfg      -- decrypted
      drivekit ripuhd E output.iso --keydb keydb.cfg --raw -- force raw
+     drivekit ripuhd E --stream [--out movie.m2ts]        -- rip largest .m2ts
 
    ========================================================= */
+
+/* Walk a directory (physical LBA) and find a subdirectory by name.
+   Uses the same FID walk as udf_read_file_from_dir but matches directory entries (fc bit 1 set).
+   Returns the subdirectory's ICB physical LBA, or 0 on failure.
+   Requires g_meta_ad_* globals to be populated by udf_find_aacs_dir first. */
+static uint32_t udf_find_subdir(uint32_t dir_lba, const char *name) {
+    uint8_t sec[2048];
+    uint32_t i;
+
+    if (read10(dir_lba, 1, sec, NULL)) return 0;
+    uint16_t tag_id = le16(sec);
+    if (tag_id != 260 && tag_id != 266) return 0;
+
+    uint32_t ext_attr_len, ext_data_len, ad_offset;
+    if (tag_id == 260) {
+        ext_attr_len = le32(sec + 168);
+        ext_data_len = le32(sec + 172);
+        ad_offset    = 176 + ext_attr_len;
+    } else {
+        ext_attr_len = le32(sec + 208);
+        ext_data_len = le32(sec + 212);
+        ad_offset    = 216 + ext_attr_len;
+    }
+    if (ad_offset + 8 > 2048) return 0;
+
+    uint8_t  ad_type = sec[32] & 0x07;
+    if (ad_type != 0 && ad_type != 1) return 0;
+    uint32_t ad_step = (ad_type == 0) ? 8 : 16;
+
+    for (i = ad_offset; i + ad_step <= (uint32_t)(ad_offset + ext_data_len) && i + ad_step <= 2048; i += ad_step) {
+        uint32_t ext_vb  = le32(sec + i + 4);
+        uint32_t abs_loc = meta_vb2phys(ext_vb);
+        uint32_t ext_len = le32(sec + i) & 0x3FFFFFFF;
+        uint32_t remaining = ext_len;
+        uint32_t dsec_lba = abs_loc;
+
+        while (remaining > 0) {
+            uint8_t dsec[2048];
+            if (read10(dsec_lba, 1, dsec, NULL)) break;
+            uint32_t chunk = (remaining < 2048) ? remaining : 2048;
+            uint32_t pos = 0;
+            while (pos + 38 <= chunk) {
+                uint16_t fid_tag = le16(dsec + pos);
+                if (fid_tag != 257) { pos += 4; continue; }
+                uint8_t  fc   = dsec[pos + 18];
+                uint8_t  l_fi = dsec[pos + 19];
+                uint16_t l_iu = le16(dsec + pos + 36);
+                if (pos + 38 + l_iu + l_fi > 2048) { pos += 4; continue; }
+                uint32_t icb_vb  = le32(dsec + pos + 24);
+                uint32_t icb_abs = meta_vb2phys(icb_vb);
+
+                if (l_fi > 0 && (fc & 0x02)) { /* bit 1 = Directory */
+                    const uint8_t *fn = dsec + pos + 38 + l_iu;
+                    char fname_buf[256] = {0};
+                    uint8_t cs = fn[0];
+                    if (cs == 8 && l_fi <= 254) {
+                        uint32_t ci;
+                        for (ci = 0; ci < (uint32_t)(l_fi-1) && ci < 254; ci++)
+                            fname_buf[ci] = (char)fn[ci+1];
+                    } else if (cs == 16 && l_fi <= 255) {
+                        uint32_t ci;
+                        for (ci = 0; ci < (uint32_t)((l_fi-1)/2) && ci < 127; ci++)
+                            fname_buf[ci] = (char)fn[ci*2+2];
+                    }
+                    if (strcmp(fname_buf, name) == 0)
+                        return icb_abs;
+                }
+
+                uint32_t fid_len = 38 + l_iu + l_fi;
+                uint32_t padded  = (fid_len + 3) & ~3u;
+                pos += padded;
+            }
+            remaining -= (remaining < 2048) ? remaining : 2048;
+            dsec_lba++;
+        }
+    }
+    return 0;
+}
+
+/* Walk a directory and find the largest file (by info_len in its FE).
+   Writes the winning filename to best_name (up to name_max bytes), and sets
+   *start_lba and *num_sectors for the first extent of that file.
+   Returns 1 on success, 0 if nothing was found.
+   Requires g_meta_ad_* globals to be populated by udf_find_aacs_dir first. */
+static int udf_find_largest_file(uint32_t dir_lba,
+                                  char *best_name, size_t name_max,
+                                  uint32_t *start_lba, uint32_t *num_sectors) {
+    uint8_t sec[2048];
+    uint32_t i;
+    uint64_t best_size = 0;
+    *start_lba   = 0;
+    *num_sectors = 0;
+    best_name[0] = '\0';
+
+    if (read10(dir_lba, 1, sec, NULL)) return 0;
+    uint16_t tag_id = le16(sec);
+    if (tag_id != 260 && tag_id != 266) return 0;
+
+    uint32_t ext_attr_len, ext_data_len, ad_offset;
+    if (tag_id == 260) {
+        ext_attr_len = le32(sec + 168);
+        ext_data_len = le32(sec + 172);
+        ad_offset    = 176 + ext_attr_len;
+    } else {
+        ext_attr_len = le32(sec + 208);
+        ext_data_len = le32(sec + 212);
+        ad_offset    = 216 + ext_attr_len;
+    }
+    if (ad_offset + 8 > 2048) return 0;
+
+    uint8_t  ad_type = sec[32] & 0x07;
+    if (ad_type != 0 && ad_type != 1) return 0;
+    uint32_t ad_step = (ad_type == 0) ? 8 : 16;
+
+    for (i = ad_offset; i + ad_step <= (uint32_t)(ad_offset + ext_data_len) && i + ad_step <= 2048; i += ad_step) {
+        uint32_t ext_vb  = le32(sec + i + 4);
+        uint32_t abs_loc = meta_vb2phys(ext_vb);
+        uint32_t ext_len = le32(sec + i) & 0x3FFFFFFF;
+        uint32_t remaining = ext_len;
+        uint32_t dsec_lba = abs_loc;
+
+        while (remaining > 0) {
+            uint8_t dsec[2048];
+            if (read10(dsec_lba, 1, dsec, NULL)) break;
+            uint32_t chunk = (remaining < 2048) ? remaining : 2048;
+            uint32_t pos = 0;
+            while (pos + 38 <= chunk) {
+                uint16_t fid_tag = le16(dsec + pos);
+                if (fid_tag != 257) { pos += 4; continue; }
+                uint8_t  fc   = dsec[pos + 18];
+                uint8_t  l_fi = dsec[pos + 19];
+                uint16_t l_iu = le16(dsec + pos + 36);
+                if (pos + 38 + l_iu + l_fi > 2048) { pos += 4; continue; }
+                uint32_t icb_vb  = le32(dsec + pos + 24);
+                uint32_t icb_abs = meta_vb2phys(icb_vb);
+
+                if (l_fi > 0 && !(fc & 0x02)) { /* file, not directory */
+                    const uint8_t *fn = dsec + pos + 38 + l_iu;
+                    char fname_buf[256] = {0};
+                    uint8_t cs = fn[0];
+                    if (cs == 8 && l_fi <= 254) {
+                        uint32_t ci;
+                        for (ci = 0; ci < (uint32_t)(l_fi-1) && ci < 254; ci++)
+                            fname_buf[ci] = (char)fn[ci+1];
+                    } else if (cs == 16 && l_fi <= 255) {
+                        uint32_t ci;
+                        for (ci = 0; ci < (uint32_t)((l_fi-1)/2) && ci < 127; ci++)
+                            fname_buf[ci] = (char)fn[ci*2+2];
+                    }
+
+                    /* Read this file's FE to get info_len (uint64 at offset 56) */
+                    uint8_t fe[2048];
+                    if (read10(icb_abs, 1, fe, NULL) == 0) {
+                        uint16_t fe_tag = le16(fe);
+                        if (fe_tag == 260 || fe_tag == 266) {
+                            /* info_len: 8-byte LE uint64 at offset 56 */
+                            uint64_t info_lo = le32(fe + 56);
+                            uint64_t info_hi = le32(fe + 60);
+                            uint64_t info_len = info_lo | (info_hi << 32);
+                            if (info_len > best_size) {
+                                best_size = info_len;
+                                strncpy(best_name, fname_buf, name_max - 1);
+                                best_name[name_max - 1] = '\0';
+                                /* Get first extent start LBA from FE ADs */
+                                uint32_t fe_eal, fe_edl, fe_ado;
+                                if (fe_tag == 260) {
+                                    fe_eal = le32(fe + 168);
+                                    fe_edl = le32(fe + 172);
+                                    fe_ado = 176 + fe_eal;
+                                } else {
+                                    fe_eal = le32(fe + 208);
+                                    fe_edl = le32(fe + 212);
+                                    fe_ado = 216 + fe_eal;
+                                }
+                                (void)fe_edl;
+                                uint8_t fe_ad_type = fe[32] & 0x07;
+                                if ((fe_ad_type == 0 || fe_ad_type == 1) && fe_ado + 8 <= 2048) {
+                                    uint32_t first_vb = le32(fe + fe_ado + 4);
+                                    *start_lba   = meta_vb2phys(first_vb);
+                                    *num_sectors  = (uint32_t)((info_len + 2047) / 2048);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                uint32_t fid_len = 38 + l_iu + l_fi;
+                uint32_t padded  = (fid_len + 3) & ~3u;
+                pos += padded;
+            }
+            remaining -= (remaining < 2048) ? remaining : 2048;
+            dsec_lba++;
+        }
+    }
+    return (best_size > 0) ? 1 : 0;
+}
 static int cmd_ripuhd(void) {
     uint32_t part_start=0, aacs_lba=0;
     size_t   inf_size=0;
@@ -4824,14 +5022,21 @@ static int cmd_ripuhd(void) {
         if (ext && (!_stricmp(ext,".iso")||!_stricmp(ext,".img")))
             strncpy(iso_path, g_outFile, sizeof(iso_path)-1);
     }
-    if (!iso_path[0]) {
+    if (!iso_path[0] && !g_stream_rip) {
         fprintf(stderr, "Usage: drivekit ripuhd E output.iso [--keydb keydb.cfg]\n");
         fprintf(stderr, "       drivekit ripuhd E output.iso --keydb keydb.cfg --raw\n");
+        fprintf(stderr, "       drivekit ripuhd E --stream [--out movie.m2ts]\n");
         return 1;
     }
+    /* --stream with --out: pick up output name from --out / g_outFile */
+    if (g_stream_rip && !iso_path[0] && g_outFile[0])
+        strncpy(iso_path, g_outFile, sizeof(iso_path)-1);
 
     printf("=== UHD DISC RIP ===\n\n");
-    printf("  Output    : %s\n", iso_path);
+    if (iso_path[0])
+        printf("  Output    : %s\n", iso_path);
+    else
+        printf("  Output    : (auto, from BDMV/STREAM largest file)\n");
 
     /* Auto-activate LibreDrive */
     if (libredrive_activate() != 0) {
@@ -4902,6 +5107,77 @@ static int cmd_ripuhd(void) {
     else          printf("  Mode      : DECRYPTED (%d unit keys)\n", num_unit_keys);
     printf("\n");
 
+    /* --stream: walk BDMV/STREAM, find largest .m2ts, narrow the rip window */
+    uint32_t rip_start = 0;          /* first LBA to read (0 = whole disc) */
+    if (g_stream_rip) {
+        printf("[STREAM] Walking UDF for BDMV/STREAM...\n");
+        /* udf_find_aacs_dir must have been called above (kdb path) or we call it now */
+        if (!part_start) {
+            udf_find_aacs_dir(&part_start, &aacs_lba);
+        }
+        if (part_start) {
+            /* Root FE: scan partition for FSD (tag 256), then get root ICB */
+            uint32_t root_lba = 0;
+            {
+                int si;
+                for (si = 0; si < 128; si++) {
+                    uint8_t fsd[2048];
+                    if (read10(part_start + si, 1, fsd, NULL)) break;
+                    if (le16(fsd) == 256) {
+                        uint32_t root_lb = le32(fsd + 404);
+                        root_lba = meta_vb2phys(root_lb);
+                        break;
+                    }
+                }
+            }
+            if (root_lba) {
+                uint32_t bdmv_lba   = udf_find_subdir(root_lba,  "BDMV");
+                uint32_t stream_lba = bdmv_lba ? udf_find_subdir(bdmv_lba, "STREAM") : 0;
+                if (stream_lba) {
+                    char   m2ts_name[256] = {0};
+                    uint32_t m2ts_start = 0, m2ts_sects = 0;
+                    if (udf_find_largest_file(stream_lba, m2ts_name, sizeof(m2ts_name),
+                                             &m2ts_start, &m2ts_sects) && m2ts_sects > 0) {
+                        printf("[STREAM] Largest file : %s  (%.2f GB, %lu sectors, LBA 0x%08lX)\n",
+                               m2ts_name,
+                               (double)m2ts_sects * 2048.0 / 1000000000.0,
+                               (unsigned long)m2ts_sects,
+                               (unsigned long)m2ts_start);
+                        rip_start     = m2ts_start;
+                        total_sectors = m2ts_sects;
+                        /* Use --out / auto-name based on title or filename */
+                        if (!iso_path[0] || strstr(iso_path, "output.iso")) {
+                            /* Build default output name from m2ts filename, strip extension */
+                            char base[256] = {0};
+                            strncpy(base, m2ts_name, sizeof(base)-1);
+                            char *dot = strrchr(base, '.');
+                            if (dot) *dot = '\0';
+                            snprintf(iso_path, sizeof(iso_path), "%s.m2ts", base[0] ? base : "stream");
+                        } else {
+                            /* Ensure .m2ts extension on whatever name was given */
+                            size_t olen = strlen(iso_path);
+                            if (olen < 5 || _stricmp(iso_path + olen - 5, ".m2ts") != 0) {
+                                /* Append .m2ts if no extension or wrong extension */
+                                char *dot = strrchr(iso_path, '.');
+                                if (dot) *dot = '\0';
+                                strncat(iso_path, ".m2ts", sizeof(iso_path) - strlen(iso_path) - 1);
+                            }
+                        }
+                        printf("[STREAM] Output       : %s\n\n", iso_path);
+                    } else {
+                        printf("[STREAM] No files found in BDMV/STREAM — ripping full disc.\n\n");
+                    }
+                } else {
+                    printf("[STREAM] BDMV/STREAM not found — ripping full disc.\n\n");
+                }
+            } else {
+                printf("[STREAM] Could not locate root directory — ripping full disc.\n\n");
+            }
+        } else {
+            printf("[STREAM] UDF walk failed — ripping full disc.\n\n");
+        }
+    }
+
     /* Open output ISO */
     FILE *fp = fopen(iso_path, "wb");
     if (!fp) {
@@ -4914,7 +5190,8 @@ static int cmd_ripuhd(void) {
        We use 15 sectors per read (5 Aligned Units = 30 KiB). */
     #define RIP_CHUNK 15  /* must be multiple of 3 */
     uint8_t  chunk_buf[RIP_CHUNK * 2048];
-    uint32_t lba = 0;
+    uint32_t lba = rip_start;        /* 0 for full ISO, m2ts start for --stream */
+    uint32_t rip_end = rip_start + total_sectors;
     uint32_t errors = 0;
     uint32_t last_pct = 0xFF;
     DWORD    t_start = GetTickCount();
@@ -4922,10 +5199,10 @@ static int cmd_ripuhd(void) {
     DWORD t_last_print = t_start;
     printf("  Ripping    0%%  LBA 0x00000000    0.0 MB/s  errors: 0");
     fflush(stdout);
-    while (lba < total_sectors) {
+    while (lba < rip_end) {
         WORD count = RIP_CHUNK;
-        if (lba + count > total_sectors) {
-            WORD rem = (WORD)(total_sectors - lba);
+        if (lba + count > rip_end) {
+            WORD rem = (WORD)(rip_end - lba);
             count = rem;
         }
 
@@ -4959,15 +5236,16 @@ static int cmd_ripuhd(void) {
 
         /* Print progress every 2 seconds */
         DWORD now = GetTickCount();
-        if (now - t_last_print >= 2000 || lba >= total_sectors) {
+        if (now - t_last_print >= 2000 || lba >= rip_end) {
             t_last_print = now;
             DWORD elapsed_ms = now - t_start;
             double elapsed_s = elapsed_ms / 1000.0;
-            double mb_done = (double)lba * 2048.0 / 1024.0 / 1024.0;
+            uint32_t sects_done  = lba - rip_start;
+            double mb_done  = (double)sects_done   * 2048.0 / 1024.0 / 1024.0;
             double mb_total = (double)total_sectors * 2048.0 / 1024.0 / 1024.0;
             double mb_s = elapsed_s > 0.1 ? mb_done / elapsed_s : 0.0;
-            uint32_t pct = (uint32_t)((uint64_t)lba * 100 / total_sectors);
-            double eta_s = (mb_s > 0.1 && lba < total_sectors) ?
+            uint32_t pct = total_sectors ? (uint32_t)((uint64_t)sects_done * 100 / total_sectors) : 0;
+            double eta_s = (mb_s > 0.1 && lba < rip_end) ?
                            (mb_total - mb_done) / mb_s : 0.0;
             int eta_m = (int)(eta_s / 60);
             int eta_ss = (int)eta_s % 60;
@@ -9920,6 +10198,8 @@ int main(int argc, char *argv[])
             strncpy(g_keydb_path, argv[++i], sizeof(g_keydb_path)-1);
         } else if (strcmp(argv[i], "--raw") == 0) {
             g_raw_rip = 1;
+        } else if (strcmp(argv[i], "--stream") == 0) {
+            g_stream_rip = 1;
         } else if (strcmp(argv[i], "--nounlock") == 0) {
             g_nounlock = 1;
         } else if (strcmp(argv[i], "--postcutoff") == 0) {

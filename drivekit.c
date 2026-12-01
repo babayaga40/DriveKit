@@ -4414,6 +4414,19 @@ static int libredrive_activate(void) {
             }
         }
 
+        /* pcapng cmd [30]: RB 0xB0+0x0004 (fw dump, 0xA4 bytes) — sent between first RB 0xF1
+           and the handler-ptr read. We were skipping this; add it to match MakeMKV exactly. */
+        {
+            UCHAR fwd_cdb[12] = {0x3C,0x02,0xB0,0x00,0x00,0x04,0x00,0x00,0xA4,0x00,0x00,0x00};
+            UCHAR fwd_buf[0xA4] = {0};
+            UCHAR fwd_sense[SENSE_SIZE] = {0};
+            int   fwd_st = 0;
+            send_scsi(g_hDrive, fwd_cdb, 12, fwd_buf, 0xA4,
+                      SCSI_IOCTL_DATA_IN, fwd_sense, &fwd_st);
+            printf("[LD]   RB 0xB0+0x0004 (fw dump, pcapng cmd[30]): %s\n",
+                   fwd_st == 0 ? "GOOD" : "FAIL");
+        }
+
         /* Step 2: RB mode=0x02 buf=0xB0 offset=0x0E20 — read 4 handler pointers */
         UCHAR slot_buf[16] = {0};
         {

@@ -239,5 +239,102 @@ def main():
     scan_command_objects(data, base)
     scan_rts_tables(data, base)
 
+# ---------------------------------------------------------------------------
+# Scan 6: Find pointers to the READ BUFFER command object (0x5CD8A3)
+# and show its full context, plus the SCSI dispatch table clusters.
+# ---------------------------------------------------------------------------
+def scan_object_refs(data, base):
+    end = base + len(data)
+
+    # The candidate object from scan [3]
+    OBJECT_CPU = 0x5CD8A3
+
+    print(f"\n[6] READ BUFFER object deep-dive (CPU 0x{OBJECT_CPU:06X}):")
+
+    # Show 48 bytes of context, aligned back to nearest 4
+    obj_off = cpu_to_offset(OBJECT_CPU, base)
+    aligned = max(0, obj_off - (obj_off % 4))
+    print(f"  Context @ CPU 0x{offset_to_cpu(aligned, base):06X} (aligned):")
+    for i in range(aligned, min(aligned+64, len(data)), 16):
+        chunk = data[i:i+16]
+        hex_str = ' '.join(f'{b:02X}' for b in chunk)
+        asc = ''.join(chr(b) if 0x20<=b<0x7F else '.' for b in chunk)
+        marker = " ← object start" if i == obj_off else \
+                 (" ← -1 byte"     if i == obj_off-1 else "")
+        print(f"    CPU 0x{offset_to_cpu(i,base):06X}  {hex_str}  {asc}{marker}")
+
+    # Search for 0x005CD8A3 as a 32-bit big-endian value in the dump
+    target_bytes = struct.pack('>I', OBJECT_CPU)
+    print(f"\n  Searching for pointer 0x{OBJECT_CPU:08X} in dump:")
+    off = 0
+    refs = []
+    while True:
+        idx = data.find(target_bytes, off)
+        if idx == -1: break
+        cpu = offset_to_cpu(idx, base)
+        refs.append((idx, cpu))
+        ctx = data[max(0,idx-8):idx+16]
+        print(f"    @ offset 0x{idx:05X}  CPU 0x{cpu:06X}: {ctx.hex(' ')}")
+        off = idx + 1
+
+    # Also search for nearby aligned addresses (object may start at ±1-3 bytes)
+    for nearby in (OBJECT_CPU-1, OBJECT_CPU+1, OBJECT_CPU-2, OBJECT_CPU+2,
+                   OBJECT_CPU & ~3, (OBJECT_CPU & ~3)+4):
+        if nearby == OBJECT_CPU: continue
+        nb = struct.pack('>I', nearby)
+        idx = data.find(nb)
+        if idx != -1:
+            cpu = offset_to_cpu(idx, base)
+            print(f"    nearby 0x{nearby:08X} @ offset 0x{idx:05X}  CPU 0x{cpu:06X}: "
+                  f"{data[max(0,idx-4):idx+8].hex(' ')}")
+
+    if not refs:
+        print("    (no pointer found in dump — table may be in flash)")
+
+    # Show the SCSI pointer clusters fully
+    print(f"\n  SCSI dispatch clusters from scan [2]:")
+    clusters = [
+        (0x5B12B8, 9),
+        (0x5B12DC, 9),
+        (0x5B1300, 5),
+    ]
+    for tbl_cpu, n in clusters:
+        tbl_off = cpu_to_offset(tbl_cpu, base)
+        print(f"    Table @ CPU 0x{tbl_cpu:06X}  ({n} entries):")
+        for j in range(n):
+            entry_off = tbl_off + j*4
+            if entry_off + 4 > len(data): break
+            ptr = read_be32(data, entry_off)
+            entry_cpu = offset_to_cpu(entry_off, base)
+            in_range = "COMP-RAM" if (base <= ptr < end) else \
+                       "flash"    if (0x400000 <= ptr <= 0x4FFFFF) else "?"
+            print(f"      [{j:2d}] CPU 0x{entry_cpu:06X} → 0x{ptr:08X}  ({in_range})")
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        sys.exit(1)
+
+    fname = sys.argv[1]
+    base  = int(sys.argv[2], 16) if len(sys.argv) >= 3 else DUMP_BASE_DEFAULT
+
+    print(f"scan_livedump.py")
+    print(f"  file : {fname}")
+    print(f"  base : 0x{base:06X}")
+
+    with open(fname, 'rb') as f:
+        data = f.read()
+
+    print(f"  size : 0x{len(data):X} ({len(data):,} bytes)")
+    print(f"  covers CPU 0x{base:06X} - 0x{base+len(data):06X}")
+    print("-" * 70)
+
+    scan_known_offsets(data, base)
+    scan_cmpb_chain(data, base)
+    scan_ram_pointers(data, base)
+    scan_command_objects(data, base)
+    scan_rts_tables(data, base)
+    scan_object_refs(data, base)
+
 if __name__ == '__main__':
     main()

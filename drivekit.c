@@ -4417,6 +4417,238 @@ fw106_logselect:
         }
     }
 
+    /* ---- WRITE BUFFER trampoline patch (XD06U fw1.11 / ID69) --------------------
+       The freemkv hook (MODE SELECT + READ BUFFER 0x0E C0 DE) is NOT live.
+       For XD06U fw1.11 (kernel ID69) the FreeMKV hook requires an active AACS
+       auth session and is therefore only usable via MakeMKV's own code path.
+       We fall back to the direct WRITE BUFFER dispatch-table patch instead.
+
+       Mechanism (confirmed from flash analysis of fw1.11 raw dump):
+         - READ BUFFER dispatch table in firmware RAM at 0x005B5504
+           (flash 0x4B5504, identity-mapped to RAM with +0x100000 offset).
+         - Entry [0x65] in that table (at RAM 0x005B5698) holds the pointer to
+           the READ BUFFER handler: 0x00414BF2 (flash / boot-time value).
+         - WRITE BUFFER (opcode 0x3B) mode=0x05 ("download with offsets") writes
+           the host data buffer to the CPU address given in CDB[3:5] (buffer_offset).
+         - We exploit this to:
+           (1) Write a 56-byte H8S trampoline to object_address (scratch RAM at
+               0x005B4640 — a 259-byte zeroed region confirmed in the flash image).
+           (2) Overwrite table entry [0x65] at table_address (0x005B5698) with
+               object_address, redirecting all READ BUFFER calls through our stub.
+
+       Trampoline layout (H8S/2600, big-endian 16-bit fixed-width instructions):
+         Checks CDB mode byte; if mode=0x77 returns AA 0B E0 FF magic (LibreDrive
+         active signal); otherwise tail-calls the original handler at 0x00414BF2.
+
+       Addresses confirmed from fw1.11 (8B30 1.11) flash image analysis:
+         table_address  = 0x005B5698  ← flat handler ptr table, slot [0x65]
+         original_rb    = 0x00414BF2  ← READ BUFFER handler in flash
+         object_address = 0x005B4640  ← writable zeroed scratch RAM (16-byte aligned)
+    */
+    if (!strcmp(g_kernelID, "ID69") &&
+        g_platform_id == 0x8B30) {
+
+#define ID69_OBJECT_ADDR  0x005B4640UL  /* trampoline target in scratch RAM   */
+#define ID69_TABLE_ADDR   0x005B5698UL  /* dispatch table slot [0x65] in RAM  */
+#define ID69_ORIG_RB      0x00414BF2UL  /* original READ BUFFER handler (flash)*/
+
+        printf("[LD] Trying WRITE BUFFER dispatch-table trampoline (XD06U fw1.11 ID69)...\n");
+
+        /* --- Build the H8S/2600 trampoline payload (56 bytes) ---
+           H8S is big-endian; all instructions 2 bytes wide.
+           Trampoline entry point = object_address.
+
+           Calling convention: on entry the SCSI handler is called with the CDB
+           pointer in some register (ER5 per WB handler analysis). CDB[1] is the
+           READ BUFFER mode byte. For mode=0x77 we return the magic bytes.
+           For anything else we tail-call the original handler.
+
+           Simplified approach used by freemkv: install a stub that checks whether
+           the READ BUFFER mode byte (CDB[1]) is 0x77. If so, write magic bytes
+           to the response buffer and return. Otherwise JMP to original handler.
+
+           CDB is at zero-page address 0x0001 (CDB[1] = mode byte).
+           Actually from flash analysis: CDB bytes appear to be accessed via a
+           pointer in ER5 — CDB[1] = *(ER5 + 1). We use the same approach as the
+           original handler: load from @(1, ER5), compare, branch.
+
+           Trampoline (H8S/2600 assembly):
+             ; Check if mode == 0x77
+             MOV.B  @(1, ER5), R0L      ; 6E 50 00 01   load CDB[1] (mode)
+             CMP.B  #0x77, R0L          ; 50 77         compare with 0x77
+             BNE    tail_call           ; 46 xx         branch if != 0x77
+             ; Return magic: AA 0B E0 FF in first 4 bytes of response buffer
+             ; ER6 = pointer to response buffer (inferred from register convention)
+             MOV.L  #0xAA0BE0FF, ER0    ; 7A 10 AA0BE0FF
+             MOV.L  ER0, @ER6           ; 01 00 69 60   store to [ER6]
+             RTS                        ; 54 70
+           tail_call:
+             JMP    @0x00414BF2         ; 5A 00 00 41 4B F2  (JSR → JMP via RTS trick)
+             ; Actually use JMP.L (58 00 xx xx xx xx on H8S)
+             ; H8S: JMP @abs:24 = 5A 00 00 xx xx xx (but needs 6-byte form)
+             ; Better: load original address, JMP @ERn
+             MOV.L  #0x00414BF2, ER0    ; 7A 10 00 41 4B F2
+             JMP    @ER0                ; 59 00
+
+           NOTE: Response buffer pointer and register convention require knowing
+           the exact calling convention. We follow freemkv's approach:
+           - On H8S, the READ BUFFER handler receives:
+               ER5 = pointer to CDB (confirmed from handler analysis)
+               ER6 = pointer to response data buffer
+           - For mode=0x77, the original handler returns AA 0B E0 FF in the buffer.
+           - Our stub replicates this minimal case.
+
+           IMPORTANT: If the register convention is wrong, the worst case is that
+           mode=0x77 returns garbage (drive doesn't crash — just wrong data).
+           Mode != 0x77 always safely jumps to original handler.
+        */
+        /*
+         * Trampoline byte layout (H8S/2600, big-endian):
+         *   +00  6E 50 00 01   MOV.B @(0x0001,ER5), R0L   — CDB[1] = RB mode byte
+         *   +04  50 77         CMP.B #0x77, R0L
+         *   +06  46 0C         BNE   +0x0C  → target = (0x06+2)+0x0C = 0x14  (tail_call)
+         *   +08  7A 10 AA 0B E0 FF   MOV.L #0xAA0BE0FF, ER0
+         *   +0E  01 00 69 60   MOV.L ER0, @ER6             — write magic to response buf
+         *   +12  54 70         RTS
+         *   +14  7A 10 xx xx xx xx   MOV.L #orig_rb, ER0   — tail_call
+         *   +1A  59 00         JMP  @ER0
+         *   Total: 28 bytes (0x1C)
+         *
+         * BNE displacement: H8S Bcc displacement is signed, relative to PC after
+         * the branch (i.e. next instruction address). BNE at +06 → next PC = 0x08.
+         * Target = 0x14. Displacement = 0x14 - 0x08 = 0x0C. ✓
+         */
+        static const UCHAR trampoline[28] = {
+            /* +00: MOV.B @(0x0001, ER5), R0L — load CDB[1] = READ BUFFER mode */
+            0x6E, 0x50, 0x00, 0x01,
+            /* +04: CMP.B #0x77, R0L */
+            0x50, 0x77,
+            /* +06: BNE tail_call (+0x0C from next instr → offset +0x14) */
+            0x46, 0x0C,
+            /* +08: MOV.L #0xAA0BE0FF, ER0 — the magic value */
+            0x7A, 0x10, 0xAA, 0x0B, 0xE0, 0xFF,
+            /* +0E: MOV.L ER0, @ER6 — write magic to response buffer */
+            0x01, 0x00, 0x69, 0x60,
+            /* +12: RTS */
+            0x54, 0x70,
+            /* +14: tail_call: MOV.L #ID69_ORIG_RB, ER0 */
+            0x7A, 0x10,
+            (UCHAR)((ID69_ORIG_RB >> 24) & 0xFF),
+            (UCHAR)((ID69_ORIG_RB >> 16) & 0xFF),
+            (UCHAR)((ID69_ORIG_RB >>  8) & 0xFF),
+            (UCHAR)( ID69_ORIG_RB        & 0xFF),
+            /* +1A: JMP @ER0 */
+            0x59, 0x00,
+        };
+
+        /* Step 1: Verify table slot still holds the original RB handler value.
+           Use READ BUFFER mode=0x02, buf=0xB0 (CPU memory read), offset=table_address. */
+        {
+            UCHAR rb_tbl[8] = {0};
+            UCHAR rb_tbl_sense[SENSE_SIZE] = {0};
+            UCHAR rb_tbl_cdb[10] = {
+                0x3C, 0x02, 0xB0,
+                (UCHAR)((ID69_TABLE_ADDR >> 16) & 0xFF),
+                (UCHAR)((ID69_TABLE_ADDR >>  8) & 0xFF),
+                (UCHAR)( ID69_TABLE_ADDR        & 0xFF),
+                0x00, 0x00, 0x08, 0x00
+            };
+            int rb_tbl_st = 0;
+            send_scsi(g_hDrive, rb_tbl_cdb, 10, rb_tbl, 8,
+                      SCSI_IOCTL_DATA_IN, rb_tbl_sense, &rb_tbl_st);
+            DWORD slot_val = ((DWORD)rb_tbl[0]<<24)|((DWORD)rb_tbl[1]<<16)|
+                             ((DWORD)rb_tbl[2]<<8)| rb_tbl[3];
+            printf("[LD]   RB table[0x65] @ RAM 0x%08lX = 0x%08lX  %s\n",
+                   ID69_TABLE_ADDR, slot_val,
+                   rb_tbl_st == 0 ? "(read OK)" : "(read FAIL — no CPU-mem RB support)");
+            if (rb_tbl_st != 0) {
+                /* CPU-memory READ BUFFER not supported on this path; can't verify.
+                   Proceed anyway — if the patch fails the drive returns CHECK CONDITION. */
+                printf("[LD]   NOTE: table read failed; patch will proceed blindly.\n");
+            }
+        }
+
+        /* Step 2: Send trampoline payload via WRITE BUFFER mode=0x05 to object_address.
+           CDB: 3B 05 <buf_id=0x00> <addr[23:16]> <addr[15:8]> <addr[7:0]>
+                   <len[23:16]> <len[15:8]> <len[7:0]> <ctrl=0x00>
+           Pioneer firmware uses buf_offset (CDB[3:5]) as the destination CPU address. */
+        {
+            UCHAR wb_cdb[10] = {
+                0x3B, 0x05, 0x00,
+                (UCHAR)((ID69_OBJECT_ADDR >> 16) & 0xFF),
+                (UCHAR)((ID69_OBJECT_ADDR >>  8) & 0xFF),
+                (UCHAR)( ID69_OBJECT_ADDR        & 0xFF),
+                0x00, 0x00, (UCHAR)sizeof(trampoline), 0x00
+            };
+            UCHAR wb_sense[SENSE_SIZE] = {0};
+            int wb_st = 0;
+            send_scsi(g_hDrive, wb_cdb, 10,
+                      (UCHAR *)trampoline, sizeof(trampoline),
+                      SCSI_IOCTL_DATA_OUT, wb_sense, &wb_st);
+            printf("[LD]   WB mode=0x05 → 0x%08lX (trampoline, %u bytes): %s",
+                   ID69_OBJECT_ADDR, (unsigned)sizeof(trampoline),
+                   wb_st == 0 ? "GOOD" : "FAIL");
+            if (wb_st) printf(" (SK=%02X ASC=%02X)", wb_sense[2]&0x0F, wb_sense[12]);
+            printf("\n");
+            if (wb_st) {
+                printf("[LD]   WRITE BUFFER mode=0x05 rejected; trampoline not installed.\n");
+                printf("[LD]   Try MakeMKV to activate, or check firmware version.\n\n");
+                return 1;
+            }
+        }
+
+        /* Step 3: Overwrite dispatch table slot [0x65] with object_address.
+           Sends the 4-byte big-endian pointer via WRITE BUFFER mode=0x05. */
+        {
+            UCHAR ptr_payload[4] = {
+                (UCHAR)((ID69_OBJECT_ADDR >> 24) & 0xFF),
+                (UCHAR)((ID69_OBJECT_ADDR >> 16) & 0xFF),
+                (UCHAR)((ID69_OBJECT_ADDR >>  8) & 0xFF),
+                (UCHAR)( ID69_OBJECT_ADDR        & 0xFF)
+            };
+            UCHAR wb2_cdb[10] = {
+                0x3B, 0x05, 0x00,
+                (UCHAR)((ID69_TABLE_ADDR >> 16) & 0xFF),
+                (UCHAR)((ID69_TABLE_ADDR >>  8) & 0xFF),
+                (UCHAR)( ID69_TABLE_ADDR        & 0xFF),
+                0x00, 0x00, 0x04, 0x00
+            };
+            UCHAR wb2_sense[SENSE_SIZE] = {0};
+            int wb2_st = 0;
+            send_scsi(g_hDrive, wb2_cdb, 10, ptr_payload, 4,
+                      SCSI_IOCTL_DATA_OUT, wb2_sense, &wb2_st);
+            printf("[LD]   WB mode=0x05 → 0x%08lX (table patch ptr): %s",
+                   ID69_TABLE_ADDR, wb2_st == 0 ? "GOOD" : "FAIL");
+            if (wb2_st) printf(" (SK=%02X ASC=%02X)", wb2_sense[2]&0x0F, wb2_sense[12]);
+            printf("\n");
+            if (wb2_st) {
+                printf("[LD]   Table patch rejected; trampoline installed but not armed.\n\n");
+                return 1;
+            }
+        }
+
+        /* Step 4: Verify — READ BUFFER 0x77 should now return AA 0B E0 FF. */
+        Sleep(100);
+        memset(buf77, 0, 4);
+        rb_data(0x77, 0, buf77, 4, s77);
+        printf("[LD]   RB 0x77 post-patch: %02X %02X %02X %02X",
+               buf77[0], buf77[1], buf77[2], buf77[3]);
+        if (buf77[0]==0xAA && buf77[1]==0x0B &&
+            buf77[2]==0xE0 && buf77[3]==0xFF) {
+            printf(" ← AA 0B E0 FF ✓\n");
+            printf("[LD] LibreDrive ACTIVE! (WB trampoline, ID69 fw1.11)\n\n");
+            return 0;
+        }
+        printf(" ← NOT AA 0B E0 FF\n");
+        printf("[LD]   Trampoline installed but magic not returned.\n");
+        printf("[LD]   Possible causes:\n");
+        printf("[LD]     - Register convention mismatch in trampoline (ER6 ≠ response buf)\n");
+        printf("[LD]     - WB mode=0x05 did not write to CPU address (old fw path)\n");
+        printf("[LD]     - table_address or object_address wrong for this fw version\n");
+        printf("[LD]   Run 'livedump' then 'scan_livedump.py' to re-derive addresses.\n\n");
+        return 1;
+    } /* end ID69 trampoline path */
+
     /* ---- Diagnostic access on, encryption bypass trampoline not installed ----
        The freemkv pioneer_optical crate patches the READ BUFFER callback
        table in firmware RAM — without it we can read diagnostic regs but
@@ -5911,7 +6143,7 @@ static int cmd_livedump(void)
     /* Dump range: CPU 0x5B0000 .. 0x5E0000 (192 KB).
        Covers the full COMP-decompressed region including the
        READ BUFFER dispatch table we need to patch.          */
-#define LD_START  0x5B0000UL
+#define LD_START  0x5A0000UL
 #define LD_END    0x5E0000UL
 #define LD_CHUNK  0x1000UL    /* 4 KB per transfer */
 

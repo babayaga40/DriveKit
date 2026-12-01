@@ -4475,6 +4475,13 @@ static int libredrive_activate(void) {
                     printf("[LD]   RB 0xB0+0x0E20 post-MS: [%02X%02X%02X%02X] ptrs %s\n",
                            post_ms_buf[0],post_ms_buf[1],post_ms_buf[2],post_ms_buf[3],
                            ptrs_changed ? "CHANGED ✓" : "unchanged");
+                    if (!ptrs_changed) {
+                        /* Microcode did NOT load — WB patch would jump CPU to empty RAM
+                           and crash the drive (LED off).  Bail out now. */
+                        printf("[LD]   Handler ptrs unchanged — microcode not loaded into RAM.\n");
+                        printf("[LD]   Skipping WB patch to prevent firmware crash.\n");
+                        goto pre_cutoff_failed;
+                    }
                 }
             }
         }
@@ -4483,14 +4490,7 @@ static int libredrive_activate(void) {
            ptr[0] = 0x00A103CE  (microcode entry point, replaces whatever was at slot[0])
            ptr[1..3] = unchanged (copy from slot_buf read in step 2)
            Captured WB data: 00 A1 03 CE  00 5B 63 0A  00 5B 63 32  00 5B 62 BA
-           SAFETY: skip entirely if RB 0x77 initial read was rejected — the drive has
-           post-cutoff protection and the MODE SELECT blob was not actually loaded into
-           RAM.  Patching ptr[0] to 0x00A103CE on such a drive causes an immediate
-           firmware crash because the CPU jumps to an uninitialised RAM address. */
-        /* rb77_was_rejected no longer used as a bailout — the post-MS ptr comparison
-           above is the real guard: if ptrs unchanged, microcode didn't load and we
-           already jumped to pre_cutoff_failed. If we reach here, ptrs changed or
-           we couldn't verify — proceed with WB patch. */
+           Only reached if post-MS ptr check confirmed ptrs changed (microcode loaded). */
         {
             UCHAR wb_data[16];
             /* ptr[0]: microcode entry point (fixed from capture) */

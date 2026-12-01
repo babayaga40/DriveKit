@@ -4355,12 +4355,17 @@ static int libredrive_activate(void) {
             printf("[LD]   Drive may need a moment — try running libredrive again.\n\n");
         }
 
-pre_cutoff_failed:;
+pre_cutoff_failed:
+        printf("[LD]   Pre-cutoff activation failed.\n");
+        printf("[LD]   The MODE SELECT blob is firmware-specific (currently ID69/XD06U only).\n");
+        printf("[LD]   A MakeMKV USB capture on this drive family is needed to extract\n");
+        printf("[LD]   the correct blob and WB entry point for kernel %s.\n\n", g_kernelID);
+        return 1;
     } /* end pre-cutoff MODE SELECT path */
 
 fw106_logselect:
     /* ---- LOG SELECT: inject LibreDrive RAM patch (post-cutoff drives) ----
-       Reached when RB 0x77 initial read returns a non-zero/non-BD marker,
+       Reached via goto from the dispatch block when INQUIRY date >= 22/12/27,
        indicating a post-cutoff Pioneer firmware where the MODE SELECT microcode
        path is blocked.  Confirmed from Wireshark capture of MakeMKV activating
        BDR-XD07U fw 1.06 (kernel ID05).

@@ -12,6 +12,9 @@ New to DriveKit? See **[USERGUIDE.md](USERGUIDE.md)** for step-by-step flashing 
 
 ---
 
+**December 2026 milestones:**
+- Added **`ripuhd`**, a full UHD Blu-ray ripper. Implements a UDF 2.5 Metadata Partition walker (Extended File Entry / Type 2 partition maps), reads `AACS/Unit_Key_RO.inf`, looks up the VUK in `keydb.cfg`, and rips the disc as a decrypted ISO. Confirmed working on BDR-XD06U (SAT 8B30/ID69, FW 1.11) with full AACS decryption (`Mode: DECRYPTED`). Progress display shows MB/s and ETA, updating every 2 seconds.
+
 **November 2026 milestones:**
 - DriveKit successfully performed a **pre-cutoff → post-cutoff upgrade** on a **Pioneer BDR-XD07U (SAT 8D31 / ID05)**: 1.04 → 1.06, using the new 4-transfer kernel layout. Commit returned SCSI GOOD; post-reflash INQUIRY confirmed firmware 1.06.
 - DriveKit successfully performed a **post-cutoff → pre-cutoff downgrade**: post-cutoff firmware → 1.04 (patched kernel, `--patch`). Commit returned SCSI GOOD; post-reflash INQUIRY confirmed firmware 1.04.
@@ -215,6 +218,13 @@ Note: WRITE BUFFER offsets ≠ file offsets; they are not proven physical NAND a
 
 ## ✅ CONFIRMED WORKING
 
+**UHD Blu-ray decrypted rip — BDR-XD06U (December 2026, DriveKit verified):**
+- Drive: BDR-XD06U (SAT 8B30/ID69, firmware 1.11, pre-cutoff / LibreDrive-capable)
+- Confirmed: `ripuhd` ripped a UHD Blu-ray as a fully decrypted ISO
+- UDF walk: AACS directory located at LBA 1421 (vblock 1101 via Metadata Partition); `Unit_Key_RO.inf` read successfully
+- keydb: VUK found; unit keys derived; `Mode: DECRYPTED (1 unit keys)`
+- Output ISO verified playable with correct decryption
+
 **POST→PRE downgrade — BDR-XD06U (November 2026, DriveKit verified):**
 - Drive: BDR-XD06U (SAT 8B30/ID69, serial NKDL005825JP), firmware **1.12** (post-cutoff, date `23/03/03`)
 - Confirmed: **1.12 → 1.11** using `drivekit flash D --file S8B30690.111 --file2 S8B30691.111 --patch`
@@ -355,6 +365,8 @@ drivekit <command> <drive_letter> [options]
 | `--key 0x6123789A` | Override unlock key |
 | `--bufid 0xF4` | Buffer ID for rawdump |
 | `--patch` | Apply generation marker patch (`decryptkernel`) |
+| `--keydb <path>` | Path to `keydb.cfg` for UHD ripping (auto-discovered in cwd if omitted) |
+| `--out <file>` | Output ISO path for `ripuhd` (default: `output.iso`) |
 
 ### Commands
 
@@ -380,6 +392,7 @@ drivekit <command> <drive_letter> [options]
 | **`b0dumpfw`** | **Live firmware extractor — streams 0xB0 and carves out Kernel and Normal into named `.bin` files** |
 | **`disasm`** | **H8S/2600 disassembler — disassemble firmware extracted from 0xB0 or decryptkernel output** |
 | **`asmedit`** | **H8S/2600 ASM text editor — interactive text-mode assembly viewer and editor** |
+| **`ripuhd`** | **UHD Blu-ray ripper — walks UDF 2.5 Metadata Partition, reads AACS keys, rips decrypted ISO** |
 | `xordiff` | XOR two encrypted firmware files to find version bytes |
 | `patchfw` | Patch firmware ASCII header to spoof version |
 | `decryptkernel` | Decode KernelFront XOR/rotate cipher on a Pioneer H8S kernel file; outputs raw plaintext body for IDA analysis. `--patch` additionally flips the generation marker (`0xFF→0x01`) and recomputes the body checksum |
@@ -493,6 +506,57 @@ drivekit decodenormal --file S8D31051.104 --file2 decoded_body.bin
 - `--file` — Input Normal firmware file.
 - `--file2` — Optional output filename for the decoded body.
 - No drive required.
+
+---
+
+### ripuhd command
+
+Rips a UHD Blu-ray disc to a decrypted ISO image. Requires a LibreDrive-capable drive (e.g. BDR-XD06U/XD07U flashed to a pre-cutoff UHD firmware) and a `keydb.cfg` with the disc's Volume Unique Key.
+
+```
+drivekit ripuhd E
+drivekit ripuhd E --out movie.iso
+drivekit ripuhd E --keydb /path/to/keydb.cfg --out movie.iso
+```
+
+**Pipeline:**
+
+1. **LibreDrive activation** — sends the two-stage Renesas unlock sequence to put the drive in raw sector read mode (bypasses the drive's own AACS layer).
+2. **UDF 2.5 walk** — parses the UDF 2.5 Metadata Partition (Type 2 partition map, `*UDF Metadata Partition`). Reads the Metadata File's Extended File Entry (tag 266) to build the virtual-block → physical-LBA map, then walks Root FE → AACS directory ICB → `AACS/` File Entry.
+3. **Unit key extraction** — reads `AACS/Unit_Key_RO.inf` from the disc, computes its SHA-1 hash, and looks it up in `keydb.cfg` to find the Volume Unique Key (VUK).
+4. **Decrypted rip** — reads the full disc sector-by-sector, decrypts each AACS-protected unit using the derived unit keys, and writes the result to the output ISO.
+
+**keydb.cfg discovery order:**
+
+1. `--keydb <path>` flag (explicit)
+2. `keydb.cfg` in the current working directory (auto-discovered)
+3. If not found, falls back to RAW (encrypted) rip with a warning
+
+Place `keydb.cfg` next to `drivekit.exe` or run from the directory that contains it. No `--keydb` flag is needed in that case.
+
+**Progress output:**
+
+```
+  LibreDrive   activated
+  UDF walk     AACS dir at LBA 1421
+  Unit_Key_RO.inf  SHA-1 0xa450baa0...
+  keydb        VUK found
+  Mode:        DECRYPTED (1 unit keys)
+
+  Ripping   47%  LBA 0x001A3C00  18.3 MB/s  ETA 1:24  errors: 0
+```
+
+Progress updates every 2 seconds showing percentage, current LBA, read speed (MB/s), estimated time remaining, and running error count. Final summary shows total time and average throughput.
+
+**Requirements:**
+
+- Drive must be in LibreDrive / raw-read mode — flash to a pre-cutoff UHD-capable firmware first (see `flash` / `crossflash` commands above)
+- `keydb.cfg` with an entry matching your disc's `Unit_Key_RO.inf` SHA-1 hash — the [MakeMKV forum](https://forum.makemkv.com) maintains community-sourced key databases
+- Run as Administrator on Windows (raw SCSI access required)
+- Sufficient free disk space — a full UHD disc is up to ~100 GB
+
+**Confirmed working (December 2026):**
+- Drive: BDR-XD06U (SAT 8B30/ID69, firmware 1.11, pre-cutoff) — full decrypted rip, `Mode: DECRYPTED (1 unit keys)`, VUK found in keydb
 
 ---
 

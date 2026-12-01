@@ -4474,7 +4474,14 @@ static int libredrive_activate(void) {
                     int ptrs_changed = (memcmp(post_ms_buf, slot_buf, 16) != 0);
                     printf("[LD]   RB 0xB0+0x0E20 post-MS: [%02X%02X%02X%02X] ptrs %s\n",
                            post_ms_buf[0],post_ms_buf[1],post_ms_buf[2],post_ms_buf[3],
-                           ptrs_changed ? "CHANGED ✓" : "unchanged (info only)");
+                           ptrs_changed ? "CHANGED ✓" : "unchanged");
+                    if (!ptrs_changed) {
+                        /* Microcode did not load — WB patch would jump CPU to empty RAM
+                           and crash the drive. Skip WB and go to failure handler, which
+                           for ID05 will fall through to LOG SELECT. */
+                        printf("[LD]   Microcode not loaded — skipping WB to protect drive.\n");
+                        goto pre_cutoff_failed;
+                    }
                 }
             }
         }

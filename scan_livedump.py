@@ -10,128 +10,234 @@ Where:
     dump_base_addr  CPU address of the first byte in the dump
                     (default: 0x5B0000)
 
-The script searches for the READ BUFFER 'prepare callback' signature:
-    18 88 54 70   (MOV.L @(0x20,ER0),ER0 + RTS)
-which the cold firmware analysis found at 6 locations in the COMP region.
+XD06U fw1.11 COMP region decompresses to CPU 0x5BFBB4 at boot.
+The dump covers CPU 0x5B0000-0x5E0000 (192 KB).
 
-For each hit it also checks the nearby 'check callback' pattern:
-    54 70         (bare RTS)
-
-Output is a table of object_address / table_address values suitable for
-direct use in a freemkv-style WRITE BUFFER trampoline.
+Searches for:
+ 1. CMP.B dispatch chain (H8S mode switch on CDB[1])
+ 2. Function pointers within the dump range (COMP RAM self-references)
+ 3. SCSI opcode 0x3C (READ BUFFER) as first byte of a command object
+ 4. Known RTS instruction (54 70) clusters near potential callbacks
 """
 
 import sys
 import struct
 
-PREPARE_SIG  = bytes([0x18, 0x88, 0x54, 0x70])  # prepare callback
-CHECK_SIG    = bytes([0x54, 0x70])               # check callback (bare RTS)
+DUMP_BASE_DEFAULT = 0x5B0000
 
-# H8S RB mode 0x0B CMP.B #0x0B immediate from cold firmware
-# (confirms we're near the right handler)
-MODE0B_SIG   = bytes([0x0B])                     # too short to be unique alone
+def offset_to_cpu(off, base): return base + off
+def cpu_to_offset(cpu, base): return cpu - base
 
-def cpu_to_offset(cpu_addr, base):
-    return cpu_addr - base
+def read_be32(data, off):
+    if off + 4 > len(data): return None
+    return struct.unpack_from('>I', data, off)[0]
 
-def offset_to_cpu(offset, base):
-    return base + offset
+def hexdump(data, offset, base, n=32):
+    chunk = data[offset:offset+n]
+    hex_str = ' '.join(f'{b:02X}' for b in chunk)
+    asc = ''.join(chr(b) if 0x20<=b<0x7F else '.' for b in chunk)
+    return f"  CPU 0x{offset_to_cpu(offset,base):06X}  {hex_str}  {asc}"
 
-def read_be32(data, offset):
-    if offset + 4 > len(data):
-        return None
-    return struct.unpack_from('>I', data, offset)[0]
-
-def scan(data, base):
+# ---------------------------------------------------------------------------
+# Scan 1: CMP.B mode-dispatch chain
+# H8S: CMP.B #imm8, Rn = 5n imm8   (n = 0..7, Rn = R0L..R7L)
+# Branch: BEQ disp8 = 47 xx,  BNE disp8 = 46 xx
+# We look for two or more consecutive CMP.B/branch pairs as a switch on CDB[1].
+# ---------------------------------------------------------------------------
+def scan_cmpb_chain(data, base):
+    print("\n[1] CMP.B mode-dispatch chains (H8S switch on CDB[1]):")
     hits = []
-    offset = 0
-    while True:
-        idx = data.find(PREPARE_SIG, offset)
-        if idx == -1:
-            break
-        cpu = offset_to_cpu(idx, base)
-        hits.append((idx, cpu))
-        offset = idx + 1
-
-    print(f"Found {len(hits)} 'prepare callback' hit(s) [18 88 54 70]:\n")
-
-    results = []
-    for i, (off, cpu) in enumerate(hits):
-        print(f"  [{i}]  offset=0x{off:08X}  cpu=0x{cpu:06X}")
-
-        # Look backwards up to 0x40 bytes for a pointer table entry
-        # H8S dispatch tables are typically arrays of 3 pointers:
-        #   [prepare_ptr, check_ptr, execute_ptr]
-        # find the pointer that equals this cpu address
-        for back in range(4, 0x80, 4):
-            ptr_off = off - back
-            if ptr_off < 0:
+    for i in range(len(data) - 6):
+        b = data[i]
+        if not (0x50 <= b <= 0x57):   # CMP.B #imm,Rn
+            continue
+        imm = data[i+1]
+        if imm not in (0x00, 0x01, 0x02, 0x03, 0x05, 0x0B, 0x0E, 0x0F,
+                       0xC0, 0xE0, 0xE1, 0xF0, 0xF1, 0xF2):
+            continue
+        nxt = data[i+2]
+        if nxt not in (0x46, 0x47, 0x40, 0x48, 0x49):   # Bcc short
+            continue
+        # Confirm: another CMP.B follows within 6 bytes
+        for j in (i+4, i+6):
+            if j+2 > len(data): break
+            b2 = data[j]
+            if 0x50 <= b2 <= 0x57 and data[j+2] in (0x46, 0x47, 0x40, 0x48, 0x49):
+                hits.append(i)
+                cpu = offset_to_cpu(i, base)
+                print(f"  offset 0x{i:06X}  CPU 0x{cpu:06X}")
+                for k in range(i, min(i+48, len(data)-1)):
+                    b3 = data[k]
+                    if 0x50 <= b3 <= 0x57:
+                        print(f"    +{k-i:02X}  CMP.B #0x{data[k+1]:02X},R{b3&7}L")
+                    elif b3 in (0x46,0x47) and k>i:
+                        disp = data[k+1]
+                        if disp >= 0x80: disp -= 0x100
+                        tgt = cpu + (k-i) + 2 + disp
+                        print(f"    +{k-i:02X}  {'BEQ' if b3==0x47 else 'BNE'} → CPU 0x{tgt:06X}")
                 break
-            val = read_be32(data, ptr_off)
-            if val is None:
-                continue
-            if val == cpu:
-                print(f"       *** pointer to this fn at offset=0x{ptr_off:08X}  cpu=0x{offset_to_cpu(ptr_off,base):06X}")
-                # The object (table entry) starts at this pointer
-                obj_off = ptr_off
-                obj_cpu = offset_to_cpu(ptr_off, base)
-                # table_address would be a pointer-to-pointer; look one more level back
-                for back2 in range(4, 0x40, 4):
-                    tbl_off = obj_off - back2
-                    if tbl_off < 0:
-                        break
-                    tbl_val = read_be32(data, tbl_off)
-                    if tbl_val == obj_cpu:
-                        tbl_cpu = offset_to_cpu(tbl_off, base)
-                        print(f"       *** table pointer at  offset=0x{tbl_off:08X}  cpu=0x{tbl_cpu:06X}")
-                        results.append({
-                            'prepare_cpu':     cpu,
-                            'object_cpu':      obj_cpu,
-                            'table_ptr_cpu':   tbl_cpu,
-                        })
-                        break
-                break
+    if not hits:
+        print("  (none found)")
+    return hits
 
-        # Also check for check-callback (54 70) immediately following
-        if off + 4 < len(data) and data[off+4:off+6] == CHECK_SIG:
-            print(f"       check-callback RTS follows at cpu=0x{cpu+4:06X}")
+# ---------------------------------------------------------------------------
+# Scan 2: Self-referential 32-bit pointers (RAM → RAM)
+# Any 32-bit big-endian value that falls within the dump's CPU range.
+# A dense cluster of such pointers is likely a dispatch/vtable.
+# ---------------------------------------------------------------------------
+def scan_ram_pointers(data, base):
+    end = base + len(data)
+    print(f"\n[2] 32-bit pointers into dump range (CPU 0x{base:06X}-0x{end:06X}):")
 
-        print()
+    # Collect all offsets where data[i:i+4] is a pointer into our range
+    ptr_offsets = []
+    for i in range(0, len(data)-3, 4):
+        v = read_be32(data, i)
+        if v is not None and base <= v < end:
+            ptr_offsets.append((i, v))
 
-    if results:
-        print("=" * 60)
-        print("PATCHING TARGETS (freemkv-style):")
-        print("=" * 60)
-        for r in results:
-            print(f"  object_address  = 0x{r['object_cpu']:06X}")
-            print(f"  table_address   = 0x{r['table_ptr_cpu']:06X}")
-            print(f"  prepare_fn      = 0x{r['prepare_cpu']:06X}")
-            print()
+    # Find clusters (3+ pointers within 32 bytes of each other)
+    clusters = []
+    i = 0
+    while i < len(ptr_offsets):
+        cluster = [ptr_offsets[i]]
+        j = i + 1
+        while j < len(ptr_offsets) and ptr_offsets[j][0] - ptr_offsets[i][0] <= 32:
+            cluster.append(ptr_offsets[j])
+            j += 1
+        if len(cluster) >= 3:
+            clusters.append(cluster)
+            i = j
+        else:
+            i += 1
+
+    if not clusters:
+        print("  (no dense pointer clusters found)")
     else:
-        print("No pointer tables resolved automatically.")
-        print("Review the raw hits above and inspect surrounding bytes.")
+        print(f"  Found {len(clusters)} cluster(s):")
+        for c in clusters[:10]:
+            start_off = c[0][0]
+            cpu = offset_to_cpu(start_off, base)
+            print(f"  Cluster @ offset 0x{start_off:05X}  CPU 0x{cpu:06X}  ({len(c)} pointers):")
+            for off, val in c[:8]:
+                print(f"    [+{off-start_off:02X}] → CPU 0x{val:06X}")
+    return clusters
 
-    return results
+# ---------------------------------------------------------------------------
+# Scan 3: Command objects with SCSI opcode 0x3C (READ BUFFER)
+# freemkv object layout (H8S, big-endian):
+#   byte[0]  = SCSI opcode
+#   byte[1]  = flags / CDB length
+#   byte[2:] = function pointers (prepare, check, execute — each 4 bytes)
+# We look for 0x3C as first byte followed by pointer-shaped values.
+# ---------------------------------------------------------------------------
+def scan_command_objects(data, base):
+    print("\n[3] SCSI command objects (opcode 0x3C = READ BUFFER):")
+    hits = []
+    for i in range(len(data) - 12):
+        if data[i] != 0x3C:
+            continue
+        # Next 4 bytes: either a flash pointer or a COMP-RAM pointer
+        for ptr_off in (4, 8, 2):
+            if i + ptr_off + 4 > len(data): continue
+            v = read_be32(data, i + ptr_off)
+            if v is None: continue
+            is_flash = 0x00400000 <= v <= 0x0048FFFF
+            is_ram   = (base <= v < base + len(data))
+            if is_flash or is_ram:
+                cpu = offset_to_cpu(i, base)
+                hits.append(i)
+                print(f"  offset 0x{i:05X}  CPU 0x{cpu:06X}  ptr@+{ptr_off}=0x{v:08X}"
+                      f"  ({'flash' if is_flash else 'COMP-RAM'})")
+                print(hexdump(data, i, base, 24))
+                break
+    if not hits:
+        print("  (none found)")
+    return hits
 
+# ---------------------------------------------------------------------------
+# Scan 4: RTS (54 70) followed by or near a function pointer
+# Every callback ends in RTS. A table of [ptr→RTS fn] is our target.
+# ---------------------------------------------------------------------------
+def scan_rts_tables(data, base):
+    end = base + len(data)
+    print("\n[4] RTS (54 70) clusters — potential callback functions:")
+    rts_offsets = []
+    for i in range(len(data)-1):
+        if data[i] == 0x54 and data[i+1] == 0x70:
+            rts_offsets.append(i)
+
+    print(f"  Total RTS occurrences: {len(rts_offsets)}")
+
+    # Find RTS addresses that are pointed to by other locations in dump
+    rts_cpu = {offset_to_cpu(r, base) for r in rts_offsets}
+    pointed = []
+    for i in range(0, len(data)-3, 2):
+        v = read_be32(data, i)
+        if v in rts_cpu:
+            pointed.append((i, v))
+
+    if pointed:
+        print(f"  RTS functions pointed to by entries in dump ({len(pointed)} refs):")
+        for off, target in pointed[:20]:
+            cpu = offset_to_cpu(off, base)
+            print(f"    ptr @ offset 0x{off:05X} (CPU 0x{cpu:06X}) → RTS @ CPU 0x{target:06X}")
+    else:
+        print("  No RTS functions are pointed to from within the dump.")
+
+    return rts_offsets
+
+# ---------------------------------------------------------------------------
+# Scan 5: Look specifically at expected COMP offsets from cold-dump analysis
+# COMP+0x0C70 → CPU 0x5C0824  (prepare callback area in cold COMP data)
+# COMP+0x76F4 → CPU 0x5C72A8  (CMP.B #0x0E mode dispatch)
+# COMP+0x12378 → CPU 0x5D1F2C (CMP.B #0x0B)
+# COMP+0x100CC → CPU 0x5CF080  (LOG SELECT dispatch)
+# ---------------------------------------------------------------------------
+def scan_known_offsets(data, base):
+    print("\n[5] Known COMP offsets from cold-dump analysis:")
+    known = [
+        (0x5C0824, "prepare-callback area (COMP+0x0C70)"),
+        (0x5C72A8, "CMP.B #0x0E mode dispatch (COMP+0x76F4)"),
+        (0x5D1F2C, "CMP.B #0x0B (COMP+0x12378)"),
+        (0x5CF080, "LOG SELECT dispatch (COMP+0x100CC)"),
+        (0x5BFBB4, "COMP load base"),
+    ]
+    for cpu, desc in known:
+        off = cpu_to_offset(cpu, base)
+        if 0 <= off < len(data):
+            chunk = data[off:off+32]
+            hex_str = ' '.join(f'{b:02X}' for b in chunk)
+            print(f"  CPU 0x{cpu:06X} (offset 0x{off:05X}) — {desc}:")
+            print(f"    {hex_str}")
+        else:
+            print(f"  CPU 0x{cpu:06X} — {desc}: OUT OF DUMP RANGE")
+
+# ---------------------------------------------------------------------------
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
         sys.exit(1)
 
     fname = sys.argv[1]
-    base  = int(sys.argv[2], 16) if len(sys.argv) >= 3 else 0x5B0000
+    base  = int(sys.argv[2], 16) if len(sys.argv) >= 3 else DUMP_BASE_DEFAULT
 
     print(f"scan_livedump.py")
     print(f"  file : {fname}")
-    print(f"  base : 0x{base:06X}\n")
+    print(f"  base : 0x{base:06X}")
 
     with open(fname, 'rb') as f:
         data = f.read()
 
-    print(f"  size : 0x{len(data):X} bytes  ({len(data)} bytes)\n")
-    print("-" * 60)
+    print(f"  size : 0x{len(data):X} ({len(data):,} bytes)")
+    print(f"  covers CPU 0x{base:06X} - 0x{base+len(data):06X}")
+    print("-" * 70)
 
-    scan(data, base)
+    scan_known_offsets(data, base)
+    scan_cmpb_chain(data, base)
+    scan_ram_pointers(data, base)
+    scan_command_objects(data, base)
+    scan_rts_tables(data, base)
 
 if __name__ == '__main__':
     main()

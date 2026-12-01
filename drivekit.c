@@ -4442,6 +4442,33 @@ static int libredrive_activate(void) {
            and continues to the WB handler-patch unconditionally. The blob still triggers
            the microcode load internally even though the SCSI status says error. */
         {
+            /* pcapng cmd [32]: INQUIRY (standard, 0x60 bytes) before second RB 0xF1 + MODE SELECT.
+               MakeMKV sends this between the first handler-ptr read and the second Renesas probe. */
+            {
+                UCHAR inq_cdb[12] = {0x12,0x00,0x00,0x00,0x60,0x00,0x00,0x00,0x00,0x00,0x00,0x00};
+                UCHAR inq_buf[0x60] = {0};
+                UCHAR inq_sense[SENSE_SIZE] = {0};
+                int   inq_st = 0;
+                send_scsi(g_hDrive, inq_cdb, 12, inq_buf, 0x60,
+                          SCSI_IOCTL_DATA_IN, inq_sense, &inq_st);
+                printf("[LD]   INQUIRY (pre-MS, pcapng cmd[32]): %s\n",
+                       inq_st == 0 ? "GOOD" : "FAIL");
+            }
+
+            /* pcapng cmd [33]: second RB 0xF1 (Renesas ID) immediately before MODE SELECT.
+               MakeMKV re-probes the drive right before sending the microcode blob — this may
+               be what arms the firmware's microcode loader. */
+            {
+                UCHAR f1_cdb[12] = {0x3C,0x02,0xF1,0x00,0x00,0x00,0x00,0x00,0x30,0x00,0x00,0x00};
+                UCHAR f1_buf[0x30] = {0};
+                UCHAR f1_sense[SENSE_SIZE] = {0};
+                int   f1_st = 0;
+                send_scsi(g_hDrive, f1_cdb, 12, f1_buf, 0x30,
+                          SCSI_IOCTL_DATA_IN, f1_sense, &f1_st);
+                printf("[LD]   RB 0xF1 (pre-MS re-probe, pcapng cmd[33]): %s\n",
+                       f1_st == 0 ? "GOOD" : "FAIL");
+            }
+
             int ms_st = -1;
             UCHAR ms_sense[SENSE_SIZE] = {0};
             /* Attempt 1: PF=1 (exact MakeMKV CDB) */

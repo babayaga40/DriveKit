@@ -4468,7 +4468,22 @@ static int libredrive_activate(void) {
             }
             Sleep(100);
 
-            /* Diagnostic: re-read handler ptrs at 0x0E20 after MODE SELECT (info only).
+            /* REQ SENSE: exact MakeMKV sequence (pcapng cmd [35], CDB 03 00 00 00 40 00...)
+               Sent between MODE SELECT and WB in the capture. MakeMKV always sends this after
+               a failed command. It may be what causes the microcode to finalise loading —
+               the ptr check that follows should show CHANGED if microcode loaded correctly. */
+            {
+                UCHAR rs_cdb[12] = {0x03,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00};
+                UCHAR rs_buf[0x40] = {0};
+                UCHAR rs_sense[SENSE_SIZE] = {0};
+                int   rs_st = 0;
+                send_scsi(g_hDrive, rs_cdb, 12, rs_buf, 0x40,
+                          SCSI_IOCTL_DATA_IN, rs_sense, &rs_st);
+                printf("[LD]   REQ SENSE (post-MS, pcapng cmd[35]): SK=%02X ASC=%02X ASCQ=%02X\n",
+                       rs_buf[2]&0x0F, rs_buf[12], rs_buf[13]);
+            }
+
+            /* Diagnostic: re-read handler ptrs at 0x0E20 after MODE SELECT+SENSE (info only).
                On a genuine pre-cutoff drive the blob rewrites these; log but don't bail. */
             {
                 UCHAR post_ms_cdb[12] = {0x3C,0x02,0xB0,0x00,0x0E,0x20,0x00,0x00,0x10,0x00,0x00,0x00};

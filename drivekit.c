@@ -4505,10 +4505,11 @@ static int libredrive_activate(void) {
                 wb_data[12]=slot_buf[12]; wb_data[13]=slot_buf[13];
                 wb_data[14]=slot_buf[14]; wb_data[15]=slot_buf[15];
             } else {
-                /* fallback to captured values */
-                wb_data[4]=0x00; wb_data[5]=0x5B; wb_data[6]=0x63; wb_data[7]=0x0A;
-                wb_data[8]=0x00; wb_data[9]=0x5B; wb_data[10]=0x63; wb_data[11]=0x32;
-                wb_data[12]=0x00; wb_data[13]=0x5B; wb_data[14]=0x62; wb_data[15]=0xBA;
+                /* fallback to captured values from XD07U downgraded pcapng WB payload:
+                   00 A1 03 CE  00 5B 72 F0  00 5B 73 18  00 5B 72 A0 */
+                wb_data[4]=0x00; wb_data[5]=0x5B; wb_data[6]=0x72; wb_data[7]=0xF0;
+                wb_data[8]=0x00; wb_data[9]=0x5B; wb_data[10]=0x73; wb_data[11]=0x18;
+                wb_data[12]=0x00; wb_data[13]=0x5B; wb_data[14]=0x72; wb_data[15]=0xA0;
             }
             UCHAR wb_cdb[12] = {0x3B,0x02,0xB0,0x00,0x0E,0x20,0x00,0x00,0x10,0x00,0x00,0x00};
             UCHAR wb_sense[SENSE_SIZE] = {0};

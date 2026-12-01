@@ -4252,8 +4252,10 @@ static int libredrive_activate(void) {
 
         /* Step 3: MODE SELECT(10) with 0x4E0-byte microcode blob.
            CDB: 55 10 00 00 00 00 00 04 E0 00  (PF=1, param_list_length=0x04E0)
-           Try PF=1 first (MakeMKV's exact CDB), then fall back to PF=0 if rejected
-           with ASC=26 (invalid field in parameter list — may be header validation). */
+           IMPORTANT: The drive ALWAYS rejects this with SK=05 ASC=26 on pre-cutoff builds.
+           That is EXPECTED. MakeMKV's capture confirms it sends only PF=1, sees the error,
+           and continues to the WB handler-patch unconditionally. The blob still triggers
+           the microcode load internally even though the SCSI status says error. */
         {
             int ms_st = -1;
             UCHAR ms_sense[SENSE_SIZE] = {0};
@@ -4270,24 +4272,14 @@ static int libredrive_activate(void) {
                                   ms_sense[2]&0x0F, ms_sense[12], ms_sense[13]);
                 printf("\n");
             }
-            /* Attempt 2: PF=0 (vendor-specific format, skips standard header check) */
-            if (ms_st != 0 && (ms_sense[2]&0x0F)==0x05 && ms_sense[12]==0x26) {
-                Sleep(50);
-                UCHAR ms_cdb2[10] = {0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xE0, 0x00};
-                memset(ms_sense, 0, SENSE_SIZE); ms_st = 0;
-                send_scsi(g_hDrive, ms_cdb2, 10,
-                          (UCHAR *)ms_id69_blob, sizeof(ms_id69_blob),
-                          SCSI_IOCTL_DATA_OUT, ms_sense, &ms_st);
-                printf("[LD]   MODE SELECT(10) PF=0 retry: %s",
-                       ms_st == 0 ? "GOOD" : "FAIL");
-                if (ms_st) printf(" (SK=%02X ASC=%02X ASCQ=%02X)",
-                                  ms_sense[2]&0x0F, ms_sense[12], ms_sense[13]);
-                printf("\n");
-            }
+            /* No PF=0 retry: MakeMKV capture shows only a single PF=1 attempt.
+               Failure is tolerated — WB write proceeds unconditionally. */
             if (ms_st != 0) {
-                printf("[LD]   MODE SELECT rejected — blob may not match this fw build.\n");
-                printf("[LD]   Try power-cycling the drive (full power-off, not USB reconnect).\n\n");
-                goto id69_ms_failed;
+                /* MODE SELECT failure is EXPECTED on pre-cutoff drives (SK=05 ASC=26).
+                   MakeMKV capture confirms: it proceeds to the WB handler-patch regardless.
+                   The blob triggers the microcode load even when the drive rejects the
+                   SCSI status; the WB write is what actually activates LibreDrive. */
+                printf("[LD]   MODE SELECT returned error (expected on pre-cutoff drives) — continuing to WB patch.\n");
             }
             Sleep(100);
         }

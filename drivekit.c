@@ -4047,6 +4047,13 @@ static int libredrive_activate(void) {
         return 0;
     }
 
+    /* Flag set by dispatch block when RB 0x77 initial read was rejected (all zeros).
+       Used in pre-cutoff path to skip the WB handler-patch on drives that have
+       post-cutoff protection — patching ptr[0] to 0x00A103CE on such drives
+       causes an immediate firmware crash/reset because the microcode was never
+       loaded into RAM (MODE SELECT was truly rejected, not just SCSI-status-rejected). */
+    int rb77_was_rejected = 0;
+
     /* ---- Dispatch: pre-cutoff vs post-cutoff ----
 
        PRIMARY signal: INQUIRY firmware date at byte [0x25].
@@ -4090,10 +4097,14 @@ static int libredrive_activate(void) {
         UCHAR rb77_cdb[12] = {0x3C,0x02,0x77,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00,0x00};
         send_scsi(g_hDrive, rb77_cdb, 12, rb77_dispatch, 32,
                   SCSI_IOCTL_DATA_IN, rb77_sense, &rb77_st);
+        /* command rejected = st!=0 OR all-zero payload (drive zeroes buf on reject) */
+        rb77_was_rejected = (rb77_st != 0 ||
+                             (rb77_dispatch[0]==0 && rb77_dispatch[1]==0 &&
+                              rb77_dispatch[2]==0 && rb77_dispatch[3]==0));
         printf("[LD]   RB 0x77 initial: %02X %02X %02X %02X%s\n",
                rb77_dispatch[0], rb77_dispatch[1],
                rb77_dispatch[2], rb77_dispatch[3],
-               rb77_st ? " (command rejected)" : "");
+               rb77_was_rejected ? " (command rejected)" : "");
 
         /* Decision */
         int is_pre_cutoff;
@@ -4417,7 +4428,16 @@ static int libredrive_activate(void) {
         /* Step 4: WB mode=0x02 buf=0xB0 offset=0x0E20 — write patched handler pointers.
            ptr[0] = 0x00A103CE  (microcode entry point, replaces whatever was at slot[0])
            ptr[1..3] = unchanged (copy from slot_buf read in step 2)
-           Captured WB data: 00 A1 03 CE  00 5B 63 0A  00 5B 63 32  00 5B 62 BA */
+           Captured WB data: 00 A1 03 CE  00 5B 63 0A  00 5B 63 32  00 5B 62 BA
+           SAFETY: skip entirely if RB 0x77 initial read was rejected — the drive has
+           post-cutoff protection and the MODE SELECT blob was not actually loaded into
+           RAM.  Patching ptr[0] to 0x00A103CE on such a drive causes an immediate
+           firmware crash because the CPU jumps to an uninitialised RAM address. */
+        if (rb77_was_rejected) {
+            printf("[LD]   WB handler-patch SKIPPED — RB 0x77 was rejected pre-MODE SELECT.\n");
+            printf("[LD]   Drive has post-cutoff protection; patching handler would crash firmware.\n");
+            goto pre_cutoff_failed;
+        }
         {
             UCHAR wb_data[16];
             /* ptr[0]: microcode entry point (fixed from capture) */

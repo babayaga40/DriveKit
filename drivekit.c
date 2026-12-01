@@ -4519,11 +4519,12 @@ static int libredrive_activate(void) {
         }
 
 pre_cutoff_failed:
-        printf("[LD]   Pre-cutoff activation failed.\n");
-        printf("[LD]   Supported pre-cutoff kernels: ID69 (XD06U), ID05 (XD07U).\n");
-        printf("[LD]   If this drive reports kernel %s, a MakeMKV USB capture\n", g_kernelID);
-        printf("[LD]   is needed to extract the correct blob for that family.\n\n");
-        return 1;
+        printf("[LD]   Pre-cutoff MODE SELECT activation failed.\n");
+        printf("[LD]   Drive date says pre-cutoff but microcode did not activate.\n");
+        printf("[LD]   This can happen when the drive has post-cutoff protection despite\n");
+        printf("[LD]   reporting a pre-cutoff firmware date (mixed firmware / silently updated).\n");
+        printf("[LD]   Falling through to post-cutoff LOG SELECT path as fallback...\n\n");
+        goto fw106_logselect;
     } /* end pre-cutoff MODE SELECT path */
 
 fw106_logselect:

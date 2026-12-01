@@ -4368,10 +4368,10 @@ static int libredrive_activate(void) {
         printf("[LD] Trying MODE SELECT microcode (pre-cutoff path)...\n");
         fflush(stdout);
 
-        /* Step 2a (ID69 / XD06U only): knock + state reset.
-           BDR-XD06U fw1.11 (kernel ID69) requires a WB knock before the MODE SELECT
-           to arm the drive's microcode-load path.  The XD07U (ID05) downgraded capture
-           shows NO knock — so this block is strictly gated on g_kernelID == "ID69". */
+        /* Step 2a: knock (ID69 only) + state reset (all pre-cutoff drives).
+           ID69 (XD06U fw1.11) needs knock to arm microcode-load path.
+           ID05 (XD07U downgraded): no knock in capture, but state @ 0x0d3c = 07
+           may be blocking the MODE SELECT microcode load — reset it for both. */
         if (strncmp(g_kernelID, "ID69", 4) == 0) {
             printf("[LD]   ID69 (XD06U) — sending knock (3B 02 41 A5 AA AA)...\n");
             {
@@ -4387,24 +4387,31 @@ static int libredrive_activate(void) {
                 printf("\n");
             }
             Sleep(50);
-            /* State reset: WB 0x92 @ 0x0d3c = 0x00 (clears loaded/checked/result flags).
-               Drive may protect this register on some builds — treat write failure as
-               non-fatal and continue regardless. */
-            {
-                UCHAR rst_cdb[12] = {0x3B,0x02,0x92,0x00,0x0D,0x3C,
-                                     0x00,0x00,0x01,0x00,0x00,0x00};
-                UCHAR rst_data[1] = {0x00};
-                UCHAR rst_sense[SENSE_SIZE] = {0};
-                int   rst_st = 0;
-                send_scsi(g_hDrive, rst_cdb, 12, rst_data, 1,
-                          SCSI_IOCTL_DATA_OUT, rst_sense, &rst_st);
-                printf("[LD]   State reset (WB 0x92 @ 0x0d3c = 0x00): %s",
-                       rst_st == 0 ? "GOOD" : "FAIL");
-                if (rst_st) printf(" (SK=%02X ASC=%02X — non-fatal)",
-                                   rst_sense[2]&0x0F, rst_sense[12]);
-                printf("\n");
-            }
+        }
+        /* State reset for all pre-cutoff drives: WB 0x92 @ 0x0d3c = 0x00.
+           Clears loaded/checked/result flags (07 00 00 00 → 00 00 00 00).
+           Drive may protect this register — treat failure as non-fatal. */
+        {
+            UCHAR rst_cdb[12] = {0x3B,0x02,0x92,0x00,0x0D,0x3C,
+                                 0x00,0x00,0x01,0x00,0x00,0x00};
+            UCHAR rst_data[1] = {0x00};
+            UCHAR rst_sense[SENSE_SIZE] = {0};
+            int   rst_st = 0;
+            send_scsi(g_hDrive, rst_cdb, 12, rst_data, 1,
+                      SCSI_IOCTL_DATA_OUT, rst_sense, &rst_st);
+            printf("[LD]   State reset (WB 0x92 @ 0x0d3c = 0x00): %s",
+                   rst_st == 0 ? "GOOD" : "FAIL");
+            if (rst_st) printf(" (SK=%02X ASC=%02X — non-fatal)",
+                               rst_sense[2]&0x0F, rst_sense[12]);
+            printf("\n");
             Sleep(50);
+            /* Read back to confirm */
+            {
+                UCHAR sv_buf[4] = {0};
+                if (!diag_read(0x92, 0x0d3c, sv_buf, 4))
+                    printf("[LD]   State @ 0x0d3c after reset: %02X %02X %02X %02X\n",
+                           sv_buf[0], sv_buf[1], sv_buf[2], sv_buf[3]);
+            }
         }
 
         /* Step 2: RB mode=0x02 buf=0xB0 offset=0x0E20 — read 4 handler pointers */

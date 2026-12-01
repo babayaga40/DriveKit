@@ -4047,56 +4047,70 @@ static int libredrive_activate(void) {
         return 0;
     }
 
-    /* ---- Pioneer/Renesas MODE SELECT trigger (fw 1.11+) ----
-       From USBPcap capture of BDR-XD06U fw 1.11:
-       Drive already holds page 0x01 = {A4 03 00...} at power-on.
-       Sending MODE SELECT(10) with this page triggers internal hook install.
+    /* ---- Dispatch: pre-cutoff vs post-cutoff based on RB 0x77 initial state ----
 
-       Critical: bCDBLength in CBW MUST be 0x0A (10), not 0x0C (12).
-       fw 1.11 strictly validates CDB length per opcode and returns
-       ILLEGAL REQUEST / Invalid field in CDB (SK=05 ASC=24) for 0x0C.
+       We detect the firmware generation from RB 0x77 (32 bytes), NOT from the
+       kernel ID string.  Kernel IDs are fragile — Pioneer uses many variants and
+       new ones appear with each firmware release.  The RB 0x77 marker is the
+       authoritative signal:
 
-       After the trigger, check FreeMKV hook via READ BUFFER mode=0x0E:
-         3C 0E C0 DE 00 00 00 00 40 00
-       If mode=0x0E handler is live (≠ default reject), hook is installed.
-       Then send SET encryption=OFF: 3C 0E C0 DE 01 00 00 00 40 00 */
-    /* ---- fw 1.06 path: LOG SELECT + 4-byte WRITE BUFFER trigger ----
-       MakeMKV's sequence for BDR-XD07U fw 1.06 (kernel ID05) has NO knock
-       and NO MODE SELECT — just READ BUFFER 0xF1 (probe, done above) then
-       directly LOG SELECT then WRITE BUFFER trigger.
-       The knock+MODE SELECT path below is for fw 1.11 only. */
-    if (strncmp(g_kernelID, "ID05", 4) == 0) {
-        goto fw106_logselect;
+         buf77[0] == 0x00  → pre-cutoff (clean/unactivated state)
+                             Use MODE SELECT microcode + WB handler-patch path.
+                             Confirmed from MakeMKV USB capture of XD06U fw1.11.
+
+         buf77[0] == 0xBD  → pre-cutoff, microcode already partially loaded
+                             (bd 6a 9d 9a marker from a previous partial run).
+                             Also take the MODE SELECT path — it is idempotent.
+
+         buf77[0] == 0xAA  → already fully active (AA 0B E0 FF); handled above.
+
+         anything else     → post-cutoff (Pioneer patched firmware; MODE SELECT
+         or cmd rejected     microcode load is blocked).  Use LOG SELECT path.
+
+       This replaces the old ID05/ID69 string checks. */
+    {
+        UCHAR rb77_dispatch[32] = {0};
+        UCHAR rb77_sense[SENSE_SIZE] = {0};
+        int   rb77_st = 0;
+        UCHAR rb77_cdb[12] = {0x3C,0x02,0x77,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00,0x00};
+        send_scsi(g_hDrive, rb77_cdb, 12, rb77_dispatch, 32,
+                  SCSI_IOCTL_DATA_IN, rb77_sense, &rb77_st);
+        printf("[LD]   RB 0x77 initial: %02X %02X %02X %02X%s\n",
+               rb77_dispatch[0], rb77_dispatch[1],
+               rb77_dispatch[2], rb77_dispatch[3],
+               rb77_st ? " (command rejected)" : "");
+
+        int is_pre_cutoff = (rb77_st == 0 &&
+                             (rb77_dispatch[0] == 0x00 ||
+                              rb77_dispatch[0] == 0xBD));
+        printf("[LD]   Firmware generation: %s\n",
+               is_pre_cutoff ? "pre-cutoff (MODE SELECT path)" : "post-cutoff (LOG SELECT path)");
+        fflush(stdout);
+
+        if (!is_pre_cutoff) {
+            goto fw106_logselect;
+        }
     }
 
-    /* ---- fw 1.11 / ID69 path: MODE SELECT microcode + WB dispatch patch ----
-       Confirmed from Wireshark USBPcap capture of MakeMKV against XD06U fw1.11.
+    /* ---- Pre-cutoff path: MODE SELECT microcode + WB dispatch patch ----
+       Confirmed from full USB capture (makemkv_XD06U.pcapng) of MakeMKV
+       against BDR-XD06U fw1.11 (kernel ID69, pre-cutoff build).
 
-       Sequence (all CDBs 12-byte):
+       Sequence (CDBs are 12-byte WRITE/READ BUFFER):
          1. RB  mode=0x02 buf=0xB0 offset=0x0004 len=0xA4  — read dispatch table (done above)
          2. RB  mode=0x02 buf=0xB0 offset=0x0E20 len=0x10  — read 4 handler pointers
          3. MODE SELECT(10) with 0x4E0-byte microcode blob  — install H8S code into 0x00A1xxxx RAM
+              NOTE: drive ALWAYS rejects with SK=05 ASC=26. This is expected and tolerated.
+              The blob triggers internal microcode load despite the SCSI error status.
          4. WB  mode=0x02 buf=0xB0 offset=0x0E20 len=0x10  — write patched handler pointers:
-              [0x00A103CE, 0x005B630A, 0x005B6332, 0x005B62BA]
-              (first pointer replaced with microcode entry point; others left as-is from step 2)
-         5. RB  mode=0x02 buf=0x77 offset=0x0000 len=0x20  — verify: expect BD 6A 9D 9A ... MMkv LbDr
+              ptr[0] = 0x00A103CE (microcode entry point)
+              ptr[1..3] = live values from step 2
+         5. RB  mode=0x02 buf=0x77 offset=0x0000 len=0x20  — verify:
+              BD 6A 9D 9A 00 00 00 04 00 00 00 00 4D 4D 6B 76 [LbDr×4]
+              "MMkv" at bytes[12:16] = active.
 
-       buf=0xB0 is a window into Renesas on-chip RAM. The offset within buf=0xB0
-       is a byte offset from the start of that window, NOT an absolute CPU address.
-       Offset 0x0E20 maps to the SCSI command dispatch table slot area.
-
-       The MODE SELECT payload is MakeMKV's proprietary encrypted H8S microcode
-       (736 bytes of encrypted code at blob[0xD0:0x3B0] + relocation table at
-       blob[0x3B0:0x410]) loaded into on-chip RAM at addresses 0x00A100FE..0x00A1040C.
-       The microcode entry point (patched into slot[0]) is 0x00A103CE.
-
-       The verify response for fw1.11/ID69 is NOT "AA 0B E0 FF":
-       RB buf=0x77 returns: BD 6A 9D 9A 00 00 00 04 00 00 00 00 4D 4D 6B 76
-                             [BD6A9D9A...][00000004][000000000][MMkv=4D4D6B76]
-                             [LbDr=4C624472 × 4]
-       "MMkv" (0x4D4D6B76) at bytes[12:16] = stub active marker.
-    */
-    if (strncmp(g_kernelID, "ID69", 4) == 0) {
+       No knock required. No state reset. MakeMKV capture confirms this. */
+    {
         /* MakeMKV fw1.11 / ID69 MODE SELECT microcode blob (1248 = 0x4E0 bytes).
            Captured from MakeMKV USB traffic against BDR-XD06U fw 1.11 (kernel ID69).
            © MakeMKV team, all rights reserved. For use by LGPL LibDriveIo only. */
@@ -4181,53 +4195,11 @@ static int libredrive_activate(void) {
             0x20, 0x6F, 0x6E, 0x6C, 0x79, 0x2E, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A,  /* 0x4D0 */
         };
 
-        printf("[LD] Trying MODE SELECT microcode (Pioneer fw 1.11 / ID69 path)...\n");
+        printf("[LD] Trying MODE SELECT microcode (pre-cutoff path)...\n");
         fflush(stdout);
 
-        /* Step 0: Knock — required to reset drive state machine before MODE SELECT.
-           State @ 0x0d3c = 0x07 (loaded|checked|result all set) means a previous
-           activation attempt left the drive in a "failed" state. The knock resets
-           the state machine back to 0x00 so MODE SELECT is accepted.
-           CDB: 3B 02 41 A5 AA AA 00 00 00 00  (no data phase) */
-        {
-            UCHAR knock_cdb[10] = {0x3B,0x02,0x41,0xA5,0xAA,0xAA,0x00,0x00,0x00,0x00};
-            UCHAR knock_sense[SENSE_SIZE] = {0};
-            int   knock_st = 0;
-            send_scsi(g_hDrive, knock_cdb, 10, NULL, 0,
-                      SCSI_IOCTL_DATA_OUT, knock_sense, &knock_st);
-            printf("[LD]   Knock (3B 02 41 A5 AA AA): %s",
-                   knock_st == 0 ? "GOOD" : "FAIL");
-            if (knock_st) printf(" (SK=%02X ASC=%02X)", knock_sense[2]&0x0F, knock_sense[12]);
-            printf("\n");
-            Sleep(100);
-
-            /* Re-read state to see if knock cleared it */
-            UCHAR sv2[4] = {0};
-            if (diag_read(0x92, 0x0d3c, sv2, 4) == 0) {
-                printf("[LD]   State after knock: %02X %02X %02X %02X "
-                       "(loaded=%u checked=%u result=%u)\n",
-                       sv2[0],sv2[1],sv2[2],sv2[3],
-                       sv2[0]&1,(sv2[0]>>1)&1,(sv2[0]>>2)&1);
-                /* If state is still non-zero, try writing 0x00 directly to clear it.
-                   The state machine at 0x0d3c is in CPU high-RAM (selector 0x92).
-                   Direct write may allow MODE SELECT to proceed. */
-                if (sv2[0] != 0x00) {
-                    UCHAR zero4[4] = {0,0,0,0};
-                    int wr_st = diag_write(0x92, 0x0d3c, zero4, 4);
-                    printf("[LD]   Direct state reset (WB 0x92 @ 0x0d3c = 0x00): %s\n",
-                           wr_st == 0 ? "GOOD" : "FAIL (may need power-cycle)");
-                    if (wr_st == 0) {
-                        Sleep(50);
-                        UCHAR sv3[4] = {0};
-                        diag_read(0x92, 0x0d3c, sv3, 4);
-                        printf("[LD]   State after direct reset: %02X %02X %02X %02X\n",
-                               sv3[0],sv3[1],sv3[2],sv3[3]);
-                    }
-                }
-            }
-        }
-
-        /* Step 1 (probe RB 0xB0 offset 0x0004) already done above in the common preamble. */
+        /* Step 1 (probe RB 0xB0 offset 0x0004) already done above in the common preamble.
+           No knock needed: MakeMKV USB capture confirms no knock is sent on pre-cutoff drives. */
 
         /* Step 2: RB mode=0x02 buf=0xB0 offset=0x0E20 — read 4 handler pointers */
         UCHAR slot_buf[16] = {0};
@@ -4318,7 +4290,7 @@ static int libredrive_activate(void) {
             printf("\n");
             if (wb_st != 0) {
                 printf("[LD]   Handler patch rejected — microcode may not have loaded.\n\n");
-                goto id69_ms_failed;
+                goto pre_cutoff_failed;
             }
             Sleep(50);
         }
@@ -4348,14 +4320,17 @@ static int libredrive_activate(void) {
             printf("[LD]   Drive may need a moment — try running libredrive again.\n\n");
         }
 
-id69_ms_failed:;
-    } /* end ID69 MODE SELECT path */
+pre_cutoff_failed:;
+    } /* end pre-cutoff MODE SELECT path */
 
 fw106_logselect:
-    /* ---- LOG SELECT: inject LibreDrive RAM patch (fw 1.06 / kernel ID05) ----
-       From Wireshark capture of MakeMKV activating BDR-XD07U fw 1.06:
+    /* ---- LOG SELECT: inject LibreDrive RAM patch (post-cutoff drives) ----
+       Reached when RB 0x77 initial read returns a non-zero/non-BD marker,
+       indicating a post-cutoff Pioneer firmware where the MODE SELECT microcode
+       path is blocked.  Confirmed from Wireshark capture of MakeMKV activating
+       BDR-XD07U fw 1.06 (kernel ID05).
 
-       Pre-LOG SELECT sequence (confirmed from capture):
+       Pre-LOG SELECT sequence:
          1. READ BUFFER 0xB0 @ offset 4, len 0xA4  (firmware dump)
          2. REQUEST SENSE                            (clear pending sense)
          3. WRITE BUFFER knock 3B 02 41 A5 AA AA    (arms drive for patch accept)
@@ -4364,12 +4339,9 @@ fw106_logselect:
          6. READ BUFFER 0xF1 again
          7. LOG SELECT #1 (0x500 bytes)
 
-       The knock (step 3) is required — without it LOG SELECT is accepted as a
-       command but the drive discards the payload silently.
-
-       Kernel gate removed: allow any kernel ID to attempt this path.
-       The guard check at step 4 (expects CD DC EF DE) provides natural
-       rejection if the blobs do not match the running firmware. */
+       The knock (step 3) is required on post-cutoff drives — without it LOG
+       SELECT is accepted as a command but the drive discards the payload silently.
+       The guard check at step 4 provides natural rejection if blobs do not match. */
     {
 
         /* ---- Step 1: READ BUFFER 0xB0 @ offset 4 (fw dump, ignored) ---- */

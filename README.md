@@ -399,6 +399,8 @@ drivekit <command> <drive_letter> [options]
 | **`b0scankey`** | **Live unlock key extraction — streams Normal firmware from 0xB0 and runs `scankey` without a firmware file** |
 | **`b0key`** | **Live key extractor — opens 0xB0 window and scans key-handler region in real time; auto-detects pre/post-cutoff; cross-checks against key table** |
 | **`b0dumpfw`** | **Live firmware extractor — streams 0xB0 and carves out Kernel and Normal into named `.bin` files** |
+| **`diagdump`** | **Dump Renesas H8S/2600 diagnostic RAM region (default 0x0D00–0x0DFF); `--key N` sets start address. Useful for inspecting LibreDrive state bytes live.** |
+| **`livedump`** | **Stream live H8S/2600 on-chip RAM via READ BUFFER; `--file` sets output filename.** |
 | **`disasm`** | **H8S/2600 disassembler — disassemble firmware extracted from 0xB0 or decryptkernel output** |
 | **`asmedit`** | **H8S/2600 ASM text editor — interactive text-mode assembly viewer and editor** |
 | **`ripuhd`** | **UHD Blu-ray ripper — walks UDF 2.5 Metadata Partition, reads AACS keys, rips decrypted ISO** |

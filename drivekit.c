@@ -4069,56 +4069,231 @@ static int libredrive_activate(void) {
         goto fw106_logselect;
     }
 
-    printf("[LD] Trying MODE SELECT trigger (Pioneer fw 1.11 path)...\n");
-    fflush(stdout);
-    {
-        /* ---- Knock: WRITE BUFFER mode=0x02 bufid=0x41 magic=[A5 AA AA] ----
-           From pioneer-optical cdb::knock(): arms the drive to accept
-           the hook installation sequence. Must precede MODE SELECT.
-           CDB: 3B 02 41 A5 AA AA 00 00 00 00 (no data phase, len=0) */
-        UCHAR knock_cdb[10] = {0x3B, 0x02, 0x41, 0xA5, 0xAA, 0xAA, 0x00, 0x00, 0x00, 0x00};
-        UCHAR knock_sense[SENSE_SIZE] = {0};
-        int   knock_st = 0;
-        send_scsi(g_hDrive, knock_cdb, 10, NULL, 0,
-                  SCSI_IOCTL_DATA_OUT, knock_sense, &knock_st);
-        printf("[LD]   Knock (3B 02 41 A5 AA AA): %s",
-               knock_st == 0 ? "GOOD" : "FAIL");
-        if (knock_st) printf(" (SK=%02X ASC=%02X)", knock_sense[2]&0x0F, knock_sense[12]);
-        printf("\n");
-        Sleep(50);
+    /* ---- fw 1.11 / ID69 path: MODE SELECT microcode + WB dispatch patch ----
+       Confirmed from Wireshark USBPcap capture of MakeMKV against XD06U fw1.11.
 
-        /* MODE SELECT(10): opcode=0x55 PF=1 SP=0 param_len=20 */
-        UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00};
-        /* 8-byte header (all zero) + page 0x01 length 0x0A + {A4 03 00...} */
-        UCHAR ms_data[20] = {
-            0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, /* mode param header */
-            0x01,0x0A,0xA4,0x03, 0x00,0x00,0x00,0x00, /* page 0x01, len=10 */
-            0x00,0x00,0x00,0x00                        /* remaining page bytes */
+       Sequence (all CDBs 12-byte):
+         1. RB  mode=0x02 buf=0xB0 offset=0x0004 len=0xA4  — read dispatch table (done above)
+         2. RB  mode=0x02 buf=0xB0 offset=0x0E20 len=0x10  — read 4 handler pointers
+         3. MODE SELECT(10) with 0x4E0-byte microcode blob  — install H8S code into 0x00A1xxxx RAM
+         4. WB  mode=0x02 buf=0xB0 offset=0x0E20 len=0x10  — write patched handler pointers:
+              [0x00A103CE, 0x005B630A, 0x005B6332, 0x005B62BA]
+              (first pointer replaced with microcode entry point; others left as-is from step 2)
+         5. RB  mode=0x02 buf=0x77 offset=0x0000 len=0x20  — verify: expect BD 6A 9D 9A ... MMkv LbDr
+
+       buf=0xB0 is a window into Renesas on-chip RAM. The offset within buf=0xB0
+       is a byte offset from the start of that window, NOT an absolute CPU address.
+       Offset 0x0E20 maps to the SCSI command dispatch table slot area.
+
+       The MODE SELECT payload is MakeMKV's proprietary encrypted H8S microcode
+       (736 bytes of encrypted code at blob[0xD0:0x3B0] + relocation table at
+       blob[0x3B0:0x410]) loaded into on-chip RAM at addresses 0x00A100FE..0x00A1040C.
+       The microcode entry point (patched into slot[0]) is 0x00A103CE.
+
+       The verify response for fw1.11/ID69 is NOT "AA 0B E0 FF":
+       RB buf=0x77 returns: BD 6A 9D 9A 00 00 00 04 00 00 00 00 4D 4D 6B 76
+                             [BD6A9D9A...][00000004][000000000][MMkv=4D4D6B76]
+                             [LbDr=4C624472 × 4]
+       "MMkv" (0x4D4D6B76) at bytes[12:16] = stub active marker.
+    */
+    if (strncmp(g_kernelID, "ID69", 4) == 0) {
+        /* MakeMKV fw1.11 / ID69 MODE SELECT microcode blob (1248 = 0x4E0 bytes).
+           Captured from MakeMKV USB traffic against BDR-XD06U fw 1.11 (kernel ID69).
+           © MakeMKV team, all rights reserved. For use by LGPL LibDriveIo only. */
+        static const UCHAR ms_id69_blob[0x4E0] = {
+            0x04, 0xDE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  /* 0x000 */
+            0x54, 0x68, 0x69, 0x73, 0x20, 0x69, 0x73, 0x20, 0x76, 0x6F, 0x6C, 0x61, 0x74, 0x69, 0x6C, 0x65,  /* 0x010 */
+            0x20, 0x52, 0x41, 0x4D, 0x2D, 0x6F, 0x6E, 0x6C, 0x79, 0x20, 0x6D, 0x69, 0x63, 0x72, 0x6F, 0x63,  /* 0x020 */
+            0x6F, 0x64, 0x65, 0x20, 0x66, 0x6F, 0x72, 0x20, 0x4C, 0x69, 0x62, 0x72, 0x65, 0x44, 0x72, 0x69,  /* 0x030 */
+            0x76, 0x65, 0x20, 0x62, 0x79, 0x20, 0x4D, 0x61, 0x6B, 0x65, 0x4D, 0x4B, 0x56, 0x20, 0x2D, 0x20,  /* 0x040 */
+            0x68, 0x74, 0x74, 0x70, 0x3A, 0x2F, 0x2F, 0x77, 0x77, 0x77, 0x2E, 0x6D, 0x61, 0x6B, 0x65, 0x6D,  /* 0x050 */
+            0x6B, 0x76, 0x2E, 0x63, 0x6F, 0x6D, 0x2F, 0x6C, 0x69, 0x62, 0x72, 0x65, 0x64, 0x72, 0x69, 0x76,  /* 0x060 */
+            0x65, 0x2F, 0x0D, 0x0A, 0x43, 0x6F, 0x70, 0x79, 0x72, 0x69, 0x67, 0x68, 0x74, 0x20, 0x28, 0x63,  /* 0x070 */
+            0x29, 0x20, 0x4D, 0x61, 0x6B, 0x65, 0x4D, 0x4B, 0x56, 0x20, 0x74, 0x65, 0x61, 0x6D, 0x2C, 0x20,  /* 0x080 */
+            0x61, 0x6C, 0x6C, 0x20, 0x72, 0x69, 0x67, 0x68, 0x74, 0x73, 0x20, 0x72, 0x65, 0x73, 0x65, 0x72,  /* 0x090 */
+            0x76, 0x65, 0x64, 0x2E, 0x0D, 0x0A, 0x46, 0x6F, 0x72, 0x20, 0x75, 0x73, 0x65, 0x20, 0x62, 0x79,  /* 0x0A0 */
+            0x20, 0x4C, 0x47, 0x50, 0x4C, 0x20, 0x4C, 0x69, 0x62, 0x44, 0x72, 0x69, 0x76, 0x65, 0x49, 0x6F,  /* 0x0B0 */
+            0x20, 0x6F, 0x6E, 0x6C, 0x79, 0x2E, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A,  /* 0x0C0 */
+            0x40, 0xE7, 0x3C, 0x42, 0xA7, 0xEC, 0xE4, 0x3C, 0x04, 0xEB, 0x9E, 0x24, 0x82, 0x26, 0x64, 0x75,  /* 0x0D0 */
+            0x7F, 0xAF, 0xF8, 0x94, 0xDF, 0xAD, 0x5C, 0xCD, 0x70, 0xF7, 0x06, 0x6E, 0x06, 0xF0, 0xFC, 0x0F,  /* 0x0E0 */
+            0x1C, 0x40, 0x77, 0xBD, 0x82, 0xB0, 0x81, 0x46, 0x3C, 0x0D, 0x63, 0x78, 0x46, 0xC5, 0x2B, 0x94,  /* 0x0F0 */
+            0xE3, 0xFF, 0x10, 0xCA, 0xC3, 0xB8, 0x86, 0x89, 0x81, 0x41, 0x80, 0x83, 0xE1, 0xC0, 0x81, 0x5D,  /* 0x100 */
+            0xBB, 0xA4, 0xA7, 0xF3, 0xB7, 0x49, 0x4F, 0x63, 0x64, 0xC8, 0x4C, 0x64, 0x64, 0xC8, 0x17, 0x61,  /* 0x110 */
+            0x60, 0x01, 0xB2, 0xBE, 0x64, 0x0A, 0x8B, 0x17, 0x73, 0x4D, 0xCE, 0x17, 0x65, 0x60, 0x12, 0x2F,  /* 0x120 */
+            0xE5, 0xDA, 0xCA, 0xDF, 0xC4, 0x3D, 0x89, 0x7B, 0x12, 0x50, 0xBC, 0x49, 0x6A, 0x51, 0x17, 0x0F,  /* 0x130 */
+            0xD7, 0x26, 0xA0, 0xBA, 0x26, 0x06, 0x16, 0xA9, 0x45, 0xF2, 0x97, 0x5D, 0x54, 0x80, 0xA2, 0x46,  /* 0x140 */
+            0x5C, 0x87, 0x80, 0xE4, 0x26, 0xEE, 0xC9, 0x5C, 0x4B, 0x1E, 0x31, 0x48, 0xAE, 0x12, 0x28, 0x02,  /* 0x150 */
+            0xF2, 0x0A, 0xB8, 0x9A, 0x80, 0xA4, 0x12, 0xE3, 0x87, 0x54, 0x15, 0x87, 0x1B, 0xF2, 0x4B, 0xDC,  /* 0x160 */
+            0xE5, 0xAA, 0x98, 0x18, 0x04, 0x18, 0x18, 0x18, 0x19, 0x72, 0x3F, 0x81, 0x58, 0x11, 0x77, 0x40,  /* 0x170 */
+            0x2C, 0xA9, 0x45, 0x4D, 0x0A, 0x52, 0x0D, 0x71, 0x8E, 0xFA, 0x6C, 0xDC, 0xD3, 0xF8, 0x9F, 0x03,  /* 0x180 */
+            0x45, 0x0A, 0x42, 0x0A, 0x6C, 0xB7, 0x01, 0x00, 0xA6, 0x93, 0x2C, 0xB1, 0xE5, 0x5F, 0xAC, 0x17,  /* 0x190 */
+            0xA3, 0x27, 0xCA, 0xC3, 0x0D, 0x11, 0x53, 0x70, 0x55, 0x96, 0x38, 0x6C, 0xBB, 0xE8, 0xB8, 0x20,  /* 0x1A0 */
+            0x03, 0x76, 0xF5, 0xB7, 0xBC, 0x02, 0x19, 0xAA, 0x20, 0x10, 0xD2, 0x52, 0x24, 0x5C, 0x33, 0x50,  /* 0x1B0 */
+            0x00, 0xB3, 0x4A, 0x72, 0x21, 0x5C, 0x14, 0x2E, 0x2E, 0x0A, 0x94, 0x60, 0xDD, 0x1E, 0x48, 0x66,  /* 0x1C0 */
+            0xDA, 0x96, 0x8C, 0x9D, 0xD3, 0xEE, 0x81, 0x0F, 0x6A, 0xE8, 0x13, 0xFD, 0x05, 0x9A, 0x7C, 0x13,  /* 0x1D0 */
+            0xDA, 0xE8, 0x67, 0xAC, 0x15, 0xDE, 0x72, 0xA5, 0xBF, 0x6C, 0x2B, 0x77, 0x50, 0x9C, 0x02, 0xCE,  /* 0x1E0 */
+            0x73, 0x14, 0x32, 0x45, 0x14, 0x24, 0x7D, 0x84, 0xFA, 0x9F, 0x9B, 0x4F, 0x6E, 0x61, 0x9A, 0xB6,  /* 0x1F0 */
+            0x74, 0x2F, 0xA1, 0xCE, 0x46, 0x43, 0x51, 0xBC, 0x4E, 0x3B, 0x5E, 0x70, 0x8A, 0xF5, 0x51, 0x73,  /* 0x200 */
+            0xD4, 0xFE, 0x6D, 0x89, 0x94, 0xF1, 0x21, 0x68, 0xCF, 0xF9, 0x93, 0x30, 0xAD, 0xF2, 0x17, 0x6F,  /* 0x210 */
+            0x9E, 0x26, 0x5B, 0xB7, 0x89, 0xB1, 0xBA, 0x95, 0x56, 0xDC, 0xA3, 0x00, 0xF4, 0x91, 0xD4, 0xD7,  /* 0x220 */
+            0xA8, 0x8A, 0x09, 0xEE, 0x24, 0x85, 0xCE, 0x06, 0xE9, 0xAA, 0xDA, 0xB3, 0xD4, 0x22, 0xF3, 0x2F,  /* 0x230 */
+            0x03, 0x01, 0x93, 0x21, 0x04, 0xE2, 0x68, 0xA5, 0x89, 0xDA, 0x20, 0x02, 0x93, 0x2B, 0x08, 0x8C,  /* 0x240 */
+            0xBD, 0xCC, 0x89, 0xC3, 0x5F, 0x74, 0x7B, 0x60, 0xB9, 0x52, 0x8E, 0x54, 0x1B, 0x12, 0xFA, 0xEA,  /* 0x250 */
+            0x74, 0x61, 0xF2, 0x1E, 0x33, 0x53, 0x2E, 0x6E, 0x8D, 0x6D, 0x42, 0x42, 0x59, 0xD3, 0x3B, 0xD4,  /* 0x260 */
+            0xAA, 0x6E, 0x80, 0xF3, 0x74, 0x54, 0x3B, 0xDB, 0x7F, 0xDE, 0x5A, 0x75, 0xE3, 0x3C, 0x2A, 0x72,  /* 0x270 */
+            0x8C, 0x71, 0x4B, 0x87, 0x0E, 0xFD, 0x61, 0x6F, 0xC3, 0xF5, 0xC1, 0x3D, 0x4A, 0xF6, 0x90, 0x39,  /* 0x280 */
+            0xFA, 0xFF, 0x10, 0xB2, 0x2A, 0x6D, 0x63, 0xE5, 0x58, 0x2B, 0x94, 0x9E, 0xA8, 0xDD, 0x5F, 0x5A,  /* 0x290 */
+            0x01, 0x77, 0x31, 0x4D, 0x21, 0x35, 0x45, 0xF6, 0x68, 0xDF, 0x7D, 0x54, 0x20, 0xCD, 0xA7, 0x18,  /* 0x2A0 */
+            0xC5, 0xFD, 0xF3, 0x65, 0x02, 0x81, 0x43, 0xC9, 0x96, 0x37, 0x2C, 0xDC, 0xB5, 0xFD, 0xAA, 0xC3,  /* 0x2B0 */
+            0xF3, 0x89, 0xDA, 0xC5, 0x18, 0x4C, 0xFE, 0xA2, 0x68, 0xB5, 0x7A, 0x76, 0xBE, 0x35, 0x10, 0x60,  /* 0x2C0 */
+            0x0F, 0xC1, 0xDD, 0xD0, 0x31, 0x8A, 0x00, 0xC9, 0xA3, 0xB9, 0x6E, 0xDB, 0x6A, 0x9C, 0x53, 0x17,  /* 0x2D0 */
+            0xCE, 0x0E, 0x0A, 0x99, 0x20, 0x47, 0x6E, 0xB6, 0x60, 0x86, 0x25, 0x50, 0x5D, 0x7D, 0x08, 0x00,  /* 0x2E0 */
+            0x68, 0x2F, 0x79, 0x91, 0xE6, 0xA1, 0x32, 0x13, 0xF3, 0x4F, 0xD9, 0xE3, 0xB4, 0x2B, 0x8B, 0x75,  /* 0x2F0 */
+            0xB5, 0x28, 0x50, 0x1F, 0xB2, 0x1B, 0x96, 0x6E, 0xF5, 0x3E, 0xDC, 0xC4, 0x99, 0xCB, 0x3F, 0x05,  /* 0x300 */
+            0x96, 0xBA, 0x1D, 0x64, 0x87, 0x8D, 0xBC, 0x78, 0x22, 0x10, 0xD7, 0x72, 0x7D, 0x0A, 0xCF, 0x5D,  /* 0x310 */
+            0xC2, 0x74, 0xB8, 0x9F, 0xBE, 0x13, 0xDB, 0x65, 0xE0, 0x2D, 0xE3, 0x87, 0x0F, 0x7D, 0x54, 0xA8,  /* 0x320 */
+            0x42, 0x52, 0x98, 0x33, 0x27, 0x9E, 0xE0, 0x6A, 0xC6, 0xE4, 0xD4, 0xFC, 0x25, 0xB3, 0xBF, 0x06,  /* 0x330 */
+            0x16, 0x66, 0xA8, 0xA6, 0x69, 0x5C, 0xFF, 0xF0, 0xDE, 0xF8, 0x4D, 0xDB, 0x2C, 0xB4, 0x6F, 0x5F,  /* 0x340 */
+            0x47, 0xD7, 0x0C, 0x48, 0x56, 0xE0, 0x78, 0xA4, 0x01, 0xB3, 0x0D, 0x47, 0x69, 0x25, 0xCB, 0x82,  /* 0x350 */
+            0x08, 0x84, 0xFC, 0xCC, 0x0D, 0xCC, 0x45, 0x7B, 0x76, 0x2D, 0xD0, 0x00, 0xF6, 0xCB, 0xF6, 0x2D,  /* 0x360 */
+            0x62, 0xD0, 0x88, 0xA8, 0x21, 0x62, 0xA4, 0x60, 0x62, 0x8C, 0xB0, 0x9E, 0xD0, 0x84, 0xD8, 0x17,  /* 0x370 */
+            0x09, 0x04, 0xA5, 0x1A, 0x55, 0x86, 0x52, 0xA3, 0x7D, 0x1D, 0x83, 0xBD, 0x35, 0xD3, 0xE1, 0xC9,  /* 0x380 */
+            0xE3, 0x20, 0x2F, 0x35, 0x82, 0xA2, 0x14, 0x4F, 0x17, 0xF0, 0x8A, 0x6D, 0x56, 0x3C, 0x3E, 0xFF,  /* 0x390 */
+            0x10, 0x5D, 0xE6, 0x2B, 0x55, 0xCA, 0x45, 0xE9, 0x65, 0xBE, 0x5E, 0xE7, 0x33, 0xFB, 0xD7, 0x82,  /* 0x3A0 */
+            0x5A, 0x10, 0x00, 0x00, 0x00, 0xA1, 0x03, 0xF6, 0x00, 0xA1, 0x04, 0x0C, 0x00, 0xA1, 0x00, 0xFE,  /* 0x3B0 */
+            0xFF, 0xFF, 0x96, 0x9F, 0xFF, 0x5F, 0x0F, 0x79, 0x00, 0xA1, 0x03, 0xEC, 0x00, 0x00, 0x01, 0x00,  /* 0x3C0 */
+            0x69, 0x61, 0xA1, 0x77, 0x47, 0x04, 0x5A, 0x10, 0x5E, 0x08, 0x5E, 0x10, 0x56, 0xAE, 0x00, 0x43,  /* 0x3D0 */
+            0xE9, 0xF6, 0x00, 0xA0, 0xF5, 0x94, 0x15, 0x05, 0x00, 0xA1, 0x03, 0xCC, 0x0D, 0x08, 0x47, 0x18,  /* 0x3E0 */
+            0x46, 0xBE, 0x00, 0x44, 0x53, 0x9A, 0x0A, 0x84, 0x01, 0x10, 0x6D, 0xF4, 0x69, 0xA4, 0x01, 0x00,  /* 0x3F0 */
+            0x69, 0x96, 0x0A, 0xB0, 0x5A, 0x57, 0xC0, 0x4A, 0x5E, 0xA1, 0x00, 0x00, 0x03, 0xAE, 0xBA, 0x10,  /* 0x400 */
+            0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A,  /* 0x410 */
+            0x54, 0x68, 0x69, 0x73, 0x20, 0x69, 0x73, 0x20, 0x76, 0x6F, 0x6C, 0x61, 0x74, 0x69, 0x6C, 0x65,  /* 0x420 */
+            0x20, 0x52, 0x41, 0x4D, 0x2D, 0x6F, 0x6E, 0x6C, 0x79, 0x20, 0x6D, 0x69, 0x63, 0x72, 0x6F, 0x63,  /* 0x430 */
+            0x6F, 0x64, 0x65, 0x20, 0x66, 0x6F, 0x72, 0x20, 0x4C, 0x69, 0x62, 0x72, 0x65, 0x44, 0x72, 0x69,  /* 0x440 */
+            0x76, 0x65, 0x20, 0x62, 0x79, 0x20, 0x4D, 0x61, 0x6B, 0x65, 0x4D, 0x4B, 0x56, 0x20, 0x2D, 0x20,  /* 0x450 */
+            0x68, 0x74, 0x74, 0x70, 0x3A, 0x2F, 0x2F, 0x77, 0x77, 0x77, 0x2E, 0x6D, 0x61, 0x6B, 0x65, 0x6D,  /* 0x460 */
+            0x6B, 0x76, 0x2E, 0x63, 0x6F, 0x6D, 0x2F, 0x6C, 0x69, 0x62, 0x72, 0x65, 0x64, 0x72, 0x69, 0x76,  /* 0x470 */
+            0x65, 0x2F, 0x0D, 0x0A, 0x43, 0x6F, 0x70, 0x79, 0x72, 0x69, 0x67, 0x68, 0x74, 0x20, 0x28, 0x63,  /* 0x480 */
+            0x29, 0x20, 0x4D, 0x61, 0x6B, 0x65, 0x4D, 0x4B, 0x56, 0x20, 0x74, 0x65, 0x61, 0x6D, 0x2C, 0x20,  /* 0x490 */
+            0x61, 0x6C, 0x6C, 0x20, 0x72, 0x69, 0x67, 0x68, 0x74, 0x73, 0x20, 0x72, 0x65, 0x73, 0x65, 0x72,  /* 0x4A0 */
+            0x76, 0x65, 0x64, 0x2E, 0x0D, 0x0A, 0x46, 0x6F, 0x72, 0x20, 0x75, 0x73, 0x65, 0x20, 0x62, 0x79,  /* 0x4B0 */
+            0x20, 0x4C, 0x47, 0x50, 0x4C, 0x20, 0x4C, 0x69, 0x62, 0x44, 0x72, 0x69, 0x76, 0x65, 0x49, 0x6F,  /* 0x4C0 */
+            0x20, 0x6F, 0x6E, 0x6C, 0x79, 0x2E, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A,  /* 0x4D0 */
         };
-        UCHAR ms_sense[SENSE_SIZE] = {0};
-        int ms_st = 0;
-        send_scsi(g_hDrive, ms_cdb, 10, ms_data, 20,
-                  SCSI_IOCTL_DATA_OUT, ms_sense, &ms_st);
-        printf("[LD]   MODE SELECT(10) page 0x01 {A4 03}: %s",
-               ms_st == 0 ? "GOOD" : "FAIL");
-        if (ms_st) printf(" (SK=%02X ASC=%02X ASCQ=%02X)",
-                          ms_sense[2]&0x0F, ms_sense[12], ms_sense[13]);
-        printf("\n");
 
-        /* Short delay then retry once (drive may need settle time) */
-        if (ms_st != 0) {
-            Sleep(200);
-            memset(ms_sense, 0, SENSE_SIZE); ms_st = 0;
-            send_scsi(g_hDrive, ms_cdb, 10, ms_data, 20,
+        printf("[LD] Trying MODE SELECT microcode (Pioneer fw 1.11 / ID69 path)...\n");
+        fflush(stdout);
+
+        /* Step 1 (probe RB 0xB0 offset 0x0004) already done above in the common preamble. */
+
+        /* Step 2: RB mode=0x02 buf=0xB0 offset=0x0E20 — read 4 handler pointers */
+        UCHAR slot_buf[16] = {0};
+        {
+            UCHAR rb_slot_cdb[12] = {0x3C,0x02,0xB0,0x00,0x0E,0x20,0x00,0x00,0x10,0x00,0x00,0x00};
+            UCHAR rb_slot_sense[SENSE_SIZE] = {0};
+            int   rb_slot_st = 0;
+            send_scsi(g_hDrive, rb_slot_cdb, 12, slot_buf, 16,
+                      SCSI_IOCTL_DATA_IN, rb_slot_sense, &rb_slot_st);
+            printf("[LD]   RB buf=0xB0 offset=0x0E20 (handler ptrs): %s",
+                   rb_slot_st == 0 ? "GOOD" : "FAIL");
+            if (rb_slot_st) printf(" (SK=%02X ASC=%02X)",
+                                   rb_slot_sense[2]&0x0F, rb_slot_sense[12]);
+            else printf(" [%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X]",
+                        slot_buf[0],slot_buf[1],slot_buf[2],slot_buf[3],
+                        slot_buf[4],slot_buf[5],slot_buf[6],slot_buf[7],
+                        slot_buf[8],slot_buf[9],slot_buf[10],slot_buf[11],
+                        slot_buf[12],slot_buf[13],slot_buf[14],slot_buf[15]);
+            printf("\n");
+            Sleep(20);
+        }
+
+        /* Step 3: MODE SELECT(10) with 0x4E0-byte microcode blob.
+           CDB: 55 10 00 00 00 00 00 04 E0 00  (PF=1, param_list_length=0x04E0) */
+        {
+            UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xE0, 0x00};
+            UCHAR ms_sense[SENSE_SIZE] = {0};
+            int   ms_st = 0;
+            send_scsi(g_hDrive, ms_cdb, 10,
+                      (UCHAR *)ms_id69_blob, sizeof(ms_id69_blob),
                       SCSI_IOCTL_DATA_OUT, ms_sense, &ms_st);
-            printf("[LD]   MODE SELECT retry: %s",
+            printf("[LD]   MODE SELECT(10) microcode blob (0x4E0 bytes): %s",
                    ms_st == 0 ? "GOOD" : "FAIL");
             if (ms_st) printf(" (SK=%02X ASC=%02X ASCQ=%02X)",
                               ms_sense[2]&0x0F, ms_sense[12], ms_sense[13]);
             printf("\n");
+            if (ms_st != 0) {
+                printf("[LD]   MODE SELECT rejected — fw version mismatch or not ready.\n\n");
+                goto id69_ms_failed;
+            }
+            Sleep(100);
         }
 
-    } /* end fw 1.11 MODE SELECT block */
+        /* Step 4: WB mode=0x02 buf=0xB0 offset=0x0E20 — write patched handler pointers.
+           ptr[0] = 0x00A103CE  (microcode entry point, replaces whatever was at slot[0])
+           ptr[1..3] = unchanged (copy from slot_buf read in step 2)
+           Captured WB data: 00 A1 03 CE  00 5B 63 0A  00 5B 63 32  00 5B 62 BA */
+        {
+            UCHAR wb_data[16];
+            /* ptr[0]: microcode entry point (fixed from capture) */
+            wb_data[0]  = 0x00; wb_data[1]  = 0xA1; wb_data[2]  = 0x03; wb_data[3]  = 0xCE;
+            /* ptr[1..3]: copy from live slot_buf (or use captured values as fallback) */
+            if (slot_buf[4] || slot_buf[5] || slot_buf[6] || slot_buf[7]) {
+                /* use live values read in step 2 */
+                wb_data[4]=slot_buf[4]; wb_data[5]=slot_buf[5];
+                wb_data[6]=slot_buf[6]; wb_data[7]=slot_buf[7];
+                wb_data[8]=slot_buf[8]; wb_data[9]=slot_buf[9];
+                wb_data[10]=slot_buf[10]; wb_data[11]=slot_buf[11];
+                wb_data[12]=slot_buf[12]; wb_data[13]=slot_buf[13];
+                wb_data[14]=slot_buf[14]; wb_data[15]=slot_buf[15];
+            } else {
+                /* fallback to captured values */
+                wb_data[4]=0x00; wb_data[5]=0x5B; wb_data[6]=0x63; wb_data[7]=0x0A;
+                wb_data[8]=0x00; wb_data[9]=0x5B; wb_data[10]=0x63; wb_data[11]=0x32;
+                wb_data[12]=0x00; wb_data[13]=0x5B; wb_data[14]=0x62; wb_data[15]=0xBA;
+            }
+            UCHAR wb_cdb[12] = {0x3B,0x02,0xB0,0x00,0x0E,0x20,0x00,0x00,0x10,0x00,0x00,0x00};
+            UCHAR wb_sense[SENSE_SIZE] = {0};
+            int   wb_st = 0;
+            send_scsi(g_hDrive, wb_cdb, 12, wb_data, 16,
+                      SCSI_IOCTL_DATA_OUT, wb_sense, &wb_st);
+            printf("[LD]   WB buf=0xB0 offset=0x0E20 (patch handler ptrs): %s",
+                   wb_st == 0 ? "GOOD" : "FAIL");
+            if (wb_st) printf(" (SK=%02X ASC=%02X)", wb_sense[2]&0x0F, wb_sense[12]);
+            printf("\n");
+            if (wb_st != 0) {
+                printf("[LD]   Handler patch rejected — microcode may not have loaded.\n\n");
+                goto id69_ms_failed;
+            }
+            Sleep(50);
+        }
+
+        /* Step 5: RB mode=0x02 buf=0x77 — verify microcode active.
+           Expected: BD 6A 9D 9A 00 00 00 04 00 00 00 00 4D 4D 6B 76 [LbDr×4]
+           "MMkv" (0x4D4D6B76) at bytes[12:16] = active marker. */
+        {
+            UCHAR rb77_cdb[12] = {0x3C,0x02,0x77,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00,0x00};
+            UCHAR rb77_buf[0x20] = {0};
+            UCHAR rb77_sense[SENSE_SIZE] = {0};
+            int   rb77_st = 0;
+            send_scsi(g_hDrive, rb77_cdb, 12, rb77_buf, 0x20,
+                      SCSI_IOCTL_DATA_IN, rb77_sense, &rb77_st);
+            int mmkv_ok = (rb77_st == 0 &&
+                           rb77_buf[12]==0x4D && rb77_buf[13]==0x4D &&
+                           rb77_buf[14]==0x6B && rb77_buf[15]==0x76);
+            printf("[LD]   RB buf=0x77 verify: %02X %02X %02X %02X ... [12:15]=%02X%02X%02X%02X → %s\n",
+                   rb77_buf[0],rb77_buf[1],rb77_buf[2],rb77_buf[3],
+                   rb77_buf[12],rb77_buf[13],rb77_buf[14],rb77_buf[15],
+                   mmkv_ok ? "MMkv ✓ ACTIVE" : "UNEXPECTED");
+            if (mmkv_ok) {
+                printf("[LD] LibreDrive ACTIVE (Pioneer MODE SELECT microcode, fw1.11 / ID69)\n\n");
+                return 0;
+            }
+            printf("[LD]   Microcode installed but verify marker not found.\n");
+            printf("[LD]   Drive may need a moment — try running libredrive again.\n\n");
+        }
+
+id69_ms_failed:;
+    } /* end ID69 MODE SELECT path */
 
 fw106_logselect:
     /* ---- LOG SELECT: inject LibreDrive RAM patch (fw 1.06 / kernel ID05) ----
@@ -4432,372 +4607,20 @@ fw106_logselect:
         }
     }
 
-    /* ---- WRITE BUFFER trampoline patch (XD06U fw1.11 / ID69) --------------------
-       The freemkv hook (MODE SELECT + READ BUFFER 0x0E C0 DE) is NOT live.
-       For XD06U fw1.11 (kernel ID69) the FreeMKV hook requires an active AACS
-       auth session and is therefore only usable via MakeMKV's own code path.
-       We fall back to the direct WRITE BUFFER dispatch-table patch instead.
-
-       Mechanism (confirmed from flash analysis of fw1.11 raw dump):
-         - READ BUFFER dispatch table in firmware RAM at 0x005B5504
-           (flash 0x4B5504, identity-mapped to RAM with +0x100000 offset).
-         - Entry [0x65] in that table (at RAM 0x005B5698) holds the pointer to
-           the READ BUFFER handler: 0x00414BF2 (flash / boot-time value).
-         - WRITE BUFFER (opcode 0x3B) mode=0x05 ("download with offsets") writes
-           the host data buffer to the CPU address given in CDB[3:5] (buffer_offset).
-         - We exploit this to:
-           (1) Write a 56-byte H8S trampoline to object_address (scratch RAM at
-               0x005B4640 — a 259-byte zeroed region confirmed in the flash image).
-           (2) Overwrite table entry [0x65] at table_address (0x005B5698) with
-               object_address, redirecting all READ BUFFER calls through our stub.
-
-       Trampoline layout (H8S/2600, big-endian 16-bit fixed-width instructions):
-         Checks CDB mode byte; if mode=0x77 returns AA 0B E0 FF magic (LibreDrive
-         active signal); otherwise tail-calls the original handler at 0x00414BF2.
-
-       Addresses confirmed from fw1.11 (8B30 1.11) flash image analysis:
-         table_address  = 0x005B5698  - flat handler ptr table, slot [0x65]
-         original_rb    = 0x00414BF2  - READ BUFFER handler in flash
-         object_address = 0x005B4640  - writable zeroed scratch RAM (16-byte aligned)
-       Guard: g_kernelID == "ID69" (fw1.11, XD06U/BDR-XS06).
-       g_driveID == 0x8B30 also accepted; 0 accepted as fallback in case
-       platform parse did not run before this point.
+    /* ---- (ID69 WB trampoline removed — superseded by MODE SELECT path above) ----
+       The former WRITE BUFFER dispatch-table trampoline for fw1.11/ID69 has been
+       replaced by the correct MODE SELECT microcode + WB dispatch patch confirmed
+       from Wireshark capture of MakeMKV against XD06U fw1.11. The trampoline
+       approach was wrong because WB mode=0x02 buf=0xB0 is buffer-relative, not
+       a CPU address write. See the ID69 MODE SELECT block earlier in this function.
     */
-    if (!strcmp(g_kernelID, "ID69") &&
-        (g_driveID == 0x8B30 || g_driveID == 0)) {
-
-#define ID69_OBJECT_ADDR  0x005B4640UL  /* trampoline target in scratch RAM   */
-#define ID69_TABLE_ADDR   0x005B5698UL  /* dispatch table slot [0x65] in RAM  */
-#define ID69_ORIG_RB      0x00414BF2UL  /* original READ BUFFER handler (flash)*/
-
-        printf("[LD] Trying WRITE BUFFER dispatch-table trampoline (XD06U fw1.11 ID69)...\n");
-
-        /* --- Build the H8S/2600 trampoline payload (56 bytes) ---
-           H8S is big-endian; all instructions 2 bytes wide.
-           Trampoline entry point = object_address.
-
-           Calling convention: on entry the SCSI handler is called with the CDB
-           pointer in some register (ER5 per WB handler analysis). CDB[1] is the
-           READ BUFFER mode byte. For mode=0x77 we return the magic bytes.
-           For anything else we tail-call the original handler.
-
-           Simplified approach used by freemkv: install a stub that checks whether
-           the READ BUFFER mode byte (CDB[1]) is 0x77. If so, write magic bytes
-           to the response buffer and return. Otherwise JMP to original handler.
-
-           CDB is at zero-page address 0x0001 (CDB[1] = mode byte).
-           Actually from flash analysis: CDB bytes appear to be accessed via a
-           pointer in ER5 — CDB[1] = *(ER5 + 1). We use the same approach as the
-           original handler: load from @(1, ER5), compare, branch.
-
-           Trampoline (H8S/2600 assembly):
-             ; Check if mode == 0x77
-             MOV.B  @(1, ER5), R0L      ; 6E 50 00 01   load CDB[1] (mode)
-             CMP.B  #0x77, R0L          ; 50 77         compare with 0x77
-             BNE    tail_call           ; 46 xx         branch if != 0x77
-             ; Return magic: AA 0B E0 FF in first 4 bytes of response buffer
-             ; ER6 = pointer to response buffer (inferred from register convention)
-             MOV.L  #0xAA0BE0FF, ER0    ; 7A 10 AA0BE0FF
-             MOV.L  ER0, @ER6           ; 01 00 69 60   store to [ER6]
-             RTS                        ; 54 70
-           tail_call:
-             JMP    @0x00414BF2         ; 5A 00 00 41 4B F2  (JSR → JMP via RTS trick)
-             ; Actually use JMP.L (58 00 xx xx xx xx on H8S)
-             ; H8S: JMP @abs:24 = 5A 00 00 xx xx xx (but needs 6-byte form)
-             ; Better: load original address, JMP @ERn
-             MOV.L  #0x00414BF2, ER0    ; 7A 10 00 41 4B F2
-             JMP    @ER0                ; 59 00
-
-           NOTE: Response buffer pointer and register convention require knowing
-           the exact calling convention. We follow freemkv's approach:
-           - On H8S, the READ BUFFER handler receives:
-               ER5 = pointer to CDB (confirmed from handler analysis)
-               ER6 = pointer to response data buffer
-           - For mode=0x77, the original handler returns AA 0B E0 FF in the buffer.
-           - Our stub replicates this minimal case.
-
-           IMPORTANT: If the register convention is wrong, the worst case is that
-           mode=0x77 returns garbage (drive doesn't crash — just wrong data).
-           Mode != 0x77 always safely jumps to original handler.
-        */
-        /*
-         * Trampoline byte layout (H8S/2600, big-endian):
-         *
-         * Flash analysis of fw1.11 at 0x414BF2 (READ BUFFER handler) confirms:
-         *   ER5 = command descriptor object (virtual dispatch via JSR @ER5)
-         *   ER6 = raw CDB pointer (confirmed: handler reads @(0x0008,ER6)=CDB[8],
-         *         @(0x0009,ER6)=CDB[9])
-         *
-         * We intercept RB before the original handler runs and check CDB[2]=buf_id.
-         * If buf_id==0x77, we tail-call orig handler with mode forced to 0x02 and
-         * the CPU address (ID69_MAGIC_ADDR) in CDB[3:5] so the firmware's own
-         * RB mode=0x02 buf=0xB0 path returns our magic bytes.
-         *
-         * Simpler approach: just check CDB[2]==0x77 and jump to original handler
-         * — the magic bytes live in fixed RAM that the original RB handler returns
-         * when activated. But since we don't have activation, we write magic bytes
-         * directly to the scratch region at ID69_OBJECT_ADDR and redirect RB buf=0x77
-         * to RB mode=0x02 buf=0xB0 offset=ID69_MAGIC_ADDR.
-         *
-         * HOWEVER: the safest and most correct trampoline just checks CDB[2] (buf_id)
-         * and for buf_id==0x77 patches CDB[1] to mode=0x02, CDB[2] to 0xB0, and
-         * CDB[3:5] to point at our 4-byte magic region, then falls into the orig handler.
-         *
-         * Even simpler: just tail-call orig always, but write magic bytes to the
-         * correct offset first if buf_id==0x77. The response buffer for RB is set up
-         * by the orig handler's JSR @ER5 call, so we can't write to it before that.
-         *
-         * FINAL APPROACH: Pure CDB patch trampoline.
-         * When buf_id (CDB[2]) == 0x77:
-         *   - Write 0x02 to CDB[1]  (force mode = "data")
-         *   - Write 0xB0 to CDB[2]  (force buf_id = CPU-read mode)
-         *   - Write ID69_MAGIC_ADDR[23:16] to CDB[3]
-         *   - Write ID69_MAGIC_ADDR[15:8]  to CDB[4]
-         *   - Write ID69_MAGIC_ADDR[7:0]   to CDB[5]
-         *   - JMP to orig handler (which will now RB mode=0x02 buf=0xB0 addr=MAGIC_ADDR)
-         * This relies on ID69_MAGIC_ADDR being pre-written with AA 0B E0 FF.
-         *
-         * The pre-write of AA 0B E0 FF to ID69_MAGIC_ADDR uses WB mode=0x02 (or best
-         * available mode) BEFORE the table patch. ID69_OBJECT_ADDR holds the trampoline
-         * code, and the first 4 bytes of a *separate* scratch area ID69_MAGIC_ADDR
-         * hold the magic value.
-         *
-         * H8S instruction encodings used:
-         *   6E 68 00 02   MOV.B @(0x0002,ER6), R0L   — CDB[2] = buf_id
-         *   A8 77         CMP.B #0x77, R0L            — compare with magic ID
-         *   46 xx         BNE   tail_call             — not ours → orig handler
-         *   F9 02         MOV.B #0x02, R1L            — mode byte = 0x02
-         *   6E A9 00 01   MOV.B R1L, @(0x0001,ER6)   — CDB[1] = 0x02
-         *   F9 B0         MOV.B #0xB0, R1L            — buf_id = 0xB0
-         *   6E A9 00 02   MOV.B R1L, @(0x0002,ER6)   — CDB[2] = 0xB0
-         *   F9 MA         MOV.B #MAGIC[23:16], R1L
-         *   6E A9 00 03   MOV.B R1L, @(0x0003,ER6)   — CDB[3]
-         *   F9 MB         MOV.B #MAGIC[15:8],  R1L
-         *   6E A9 00 04   MOV.B R1L, @(0x0004,ER6)   — CDB[4]
-         *   F9 MC         MOV.B #MAGIC[7:0],   R1L
-         *   6E A9 00 05   MOV.B R1L, @(0x0005,ER6)   — CDB[5]
-         *   7A 10 xx      MOV.L #ID69_ORIG_RB, ER0
-         *   59 00         JMP @ER0
-         *   (tail_call:)
-         *   7A 10 xx      MOV.L #ID69_ORIG_RB, ER0
-         *   59 00         JMP @ER0
-         *
-         * H8S byte register encoding for 6E:
-         *   6E [0|ERs:3|Rd:4] disp16  — load from memory to byte reg
-         *   6E [1|ERd:3|Rs:4] disp16  — store byte reg to memory
-         *   Byte reg encoding: 0=R0H,1=R1H,...,7=R7H, 8=R0L,9=R1L,...,F=R7L
-         *   So 6E 68 = load from ER6 → R0L  (read)
-         *      6E A9 = store R1L → ER6+disp  (A=1000+0010? wait: store bit7=1,
-         *              ER6=110→ bits[6:4]=110, R1L=1001→ bits[3:0]=1001 → 0xA9?
-         *              Actually: store encoding: [1|ERd:3|Rs:4]
-         *              store to ER6+disp from R1L: [1|110|1001] = 0xE9 not 0xA9
-         *   Re-check: 6E [dir|ERn:3|Rn:4]
-         *   dir=0: load — ERn is source, Rn is destination byte reg
-         *   dir=1: store — ERn is destination, Rn is source byte reg
-         *   For store R1L to @(disp,ER6): byte=[1|6:3|9:4]=[1|110|1001]=0xE9
-         *   Not 0xA9. The earlier seen "6E A1 00 08" and "6E A9 00 09" in flash
-         *   must mean: [1|010|0001] and [1|010|1001] → store to ER2 not ER6!
-         *
-         * REVISED encoding for store to ER6+disp:
-         *   6E E9 disp16 = MOV.B R1L, @(disp, ER6)
-         *   where E9 = [1|110|1001] (dir=1, ERd=6=110, Rs=R1L=1001)
-         *
-         * Final BNE displacement: BNE at byte +0x06, next_PC = +0x08.
-         * tail_call at byte +0x26. Displacement = 0x26 - 0x08 = 0x1E.
-         *
-         * Total trampoline: 46 bytes (0x2E). JMP @ER0 ends at +0x2D = 0x2E bytes total.
-         */
-#define ID69_MAGIC_ADDR (ID69_OBJECT_ADDR + 0x30UL)  /* 4-byte magic region, 16-byte after code */
-
-        static const UCHAR trampoline[46] = {
-            /* +00: MOV.B @(0x0002, ER6), R0L — load CDB[2] = buf_id */
-            0x6E, 0x68, 0x00, 0x02,
-            /* +04: CMP.B #0x77, R0L — is it our magic buf_id? */
-            0xA8, 0x77,
-            /* +06: BNE tail_call (+0x1E from next instr @ +0x08 → target +0x26) */
-            0x46, 0x1E,
-            /* +08: MOV.B #0x02, R1L — mode = "data" */
-            0xF9, 0x02,
-            /* +0A: MOV.B R1L, @(0x0001, ER6) — CDB[1] = 0x02 */
-            0x6E, 0xE9, 0x00, 0x01,
-            /* +0E: MOV.B #0xB0, R1L — buf_id = CPU-mem read selector */
-            0xF9, 0xB0,
-            /* +10: MOV.B R1L, @(0x0002, ER6) — CDB[2] = 0xB0 */
-            0x6E, 0xE9, 0x00, 0x02,
-            /* +14: MOV.B #MAGIC_ADDR[23:16], R1L */
-            0xF9, (UCHAR)((ID69_MAGIC_ADDR >> 16) & 0xFF),
-            /* +16: MOV.B R1L, @(0x0003, ER6) — CDB[3] = addr high */
-            0x6E, 0xE9, 0x00, 0x03,
-            /* +1A: MOV.B #MAGIC_ADDR[15:8], R1L */
-            0xF9, (UCHAR)((ID69_MAGIC_ADDR >>  8) & 0xFF),
-            /* +1C: MOV.B R1L, @(0x0004, ER6) — CDB[4] = addr mid */
-            0x6E, 0xE9, 0x00, 0x04,
-            /* +20: MOV.B #MAGIC_ADDR[7:0], R1L */
-            0xF9, (UCHAR)( ID69_MAGIC_ADDR        & 0xFF),
-            /* +22: MOV.B R1L, @(0x0005, ER6) — CDB[5] = addr low */
-            0x6E, 0xE9, 0x00, 0x05,
-            /* +26: tail_call: MOV.L #ID69_ORIG_RB, ER0 */
-            0x7A, 0x10,
-            (UCHAR)((ID69_ORIG_RB >> 24) & 0xFF),
-            (UCHAR)((ID69_ORIG_RB >> 16) & 0xFF),
-            (UCHAR)((ID69_ORIG_RB >>  8) & 0xFF),
-            (UCHAR)( ID69_ORIG_RB        & 0xFF),
-            /* +2C: JMP @ER0 */
-            0x59, 0x00,
-        };
-
-        /* Step 1: Verify table slot still holds the original RB handler value.
-           Use READ BUFFER mode=0x02, buf=0xB0 (CPU memory read), offset=table_address. */
-        {
-            UCHAR rb_tbl[8] = {0};
-            UCHAR rb_tbl_sense[SENSE_SIZE] = {0};
-            UCHAR rb_tbl_cdb[10] = {
-                0x3C, 0x02, 0xB0,
-                (UCHAR)((ID69_TABLE_ADDR >> 16) & 0xFF),
-                (UCHAR)((ID69_TABLE_ADDR >>  8) & 0xFF),
-                (UCHAR)( ID69_TABLE_ADDR        & 0xFF),
-                0x00, 0x00, 0x08, 0x00
-            };
-            int rb_tbl_st = 0;
-            send_scsi(g_hDrive, rb_tbl_cdb, 10, rb_tbl, 8,
-                      SCSI_IOCTL_DATA_IN, rb_tbl_sense, &rb_tbl_st);
-            DWORD slot_val = ((DWORD)rb_tbl[0]<<24)|((DWORD)rb_tbl[1]<<16)|
-                             ((DWORD)rb_tbl[2]<<8)| rb_tbl[3];
-            printf("[LD]   RB table[0x65] @ RAM 0x%08lX = 0x%08lX  %s\n",
-                   ID69_TABLE_ADDR, slot_val,
-                   rb_tbl_st == 0 ? "(read OK)" : "(read FAIL — no CPU-mem RB support)");
-            if (rb_tbl_st != 0) {
-                /* CPU-memory READ BUFFER not supported on this path; can't verify.
-                   Proceed anyway — if the patch fails the drive returns CHECK CONDITION. */
-                printf("[LD]   NOTE: table read failed; patch will proceed blindly.\n");
-            }
-        }
-
-        /* Step 2: Write combined trampoline+magic payload via WRITE BUFFER.
-           We try three modes in order of preference:
-             a) mode=0x02 bufid=0xB0 offset=object_address  — symmetric with RB 0x02/0xB0
-                (CPU-memory read). If WB 0x02/0xB0 also uses offset as CPU address this works.
-             b) mode=0x05 offset=object_address              — SPC "download with offsets",
-                rejected on fw1.11 (SK=05 ASC=24), kept for forward-compat testing.
-             c) mode=0x07 offset=object_address              — vendor extension; some Pioneer
-                variants accept this for arbitrary CPU-address writes.
-           On success of any mode, proceed with the same mode for the table patch.
-
-           Payload layout (52 bytes):
-             [0x00..0x2D]  trampoline code (46 bytes): CDB-patches buf_id=0x77 → mode=0x02
-                           buf=0xB0, addr=ID69_MAGIC_ADDR, then JMPs to orig RB handler.
-             [0x2E..0x2F]  padding (zeros)
-             [0x30..0x33]  magic bytes AA 0B E0 FF at ID69_MAGIC_ADDR = object_addr+0x30 */
-        {
-            typedef struct { UCHAR mode; UCHAR bufid; const char *desc; } WBTry;
-            static const WBTry wb_tries[] = {
-                { 0x02, 0xB0, "mode=0x02 bufid=0xB0 (CPU-mem write, symmetric with RB)" },
-                { 0x05, 0x00, "mode=0x05 bufid=0x00 (download-with-offsets, SPC-4)"     },
-                { 0x07, 0x00, "mode=0x07 bufid=0x00 (vendor DL-with-offsets variant)"   },
-            };
-            /* Combined payload: trampoline code + padding + magic bytes */
-            UCHAR combined[52];
-            int wb_ok = 0;
-            UCHAR wb_mode_used = 0, wb_bufid_used = 0;
-            int ti;
-            memset(combined, 0, sizeof(combined));
-            memcpy(combined, trampoline, sizeof(trampoline));
-            combined[0x30] = 0xAA;  /* magic @ ID69_OBJECT_ADDR+0x30 = ID69_MAGIC_ADDR */
-            combined[0x31] = 0x0B;
-            combined[0x32] = 0xE0;
-            combined[0x33] = 0xFF;
-
-            for (ti = 0; ti < (int)(sizeof(wb_tries)/sizeof(wb_tries[0])); ti++) {
-                UCHAR wb_cdb[10] = {
-                    0x3B, wb_tries[ti].mode, wb_tries[ti].bufid,
-                    (UCHAR)((ID69_OBJECT_ADDR >> 16) & 0xFF),
-                    (UCHAR)((ID69_OBJECT_ADDR >>  8) & 0xFF),
-                    (UCHAR)( ID69_OBJECT_ADDR        & 0xFF),
-                    0x00, 0x00, (UCHAR)sizeof(combined), 0x00
-                };
-                UCHAR wb_sense[SENSE_SIZE] = {0};
-                int wb_st = 0;
-                send_scsi(g_hDrive, wb_cdb, 10,
-                          combined, sizeof(combined),
-                          SCSI_IOCTL_DATA_OUT, wb_sense, &wb_st);
-                printf("[LD]   WB %s → 0x%08lX (%u bytes): %s",
-                       wb_tries[ti].desc, ID69_OBJECT_ADDR,
-                       (unsigned)sizeof(combined),
-                       wb_st == 0 ? "GOOD" : "FAIL");
-                if (wb_st) printf(" (SK=%02X ASC=%02X)", wb_sense[2]&0x0F, wb_sense[12]);
-                printf("\n");
-                if (wb_st == 0) {
-                    wb_ok = 1;
-                    wb_mode_used  = wb_tries[ti].mode;
-                    wb_bufid_used = wb_tries[ti].bufid;
-                    break;
-                }
-            }
-            if (!wb_ok) {
-                printf("[LD]   All WRITE BUFFER modes rejected — trampoline not installed.\n");
-                printf("[LD]   Try a Wireshark/USBPcap capture of a MakeMKV session to find\n");
-                printf("[LD]   the exact CDB sequence used on this firmware version.\n\n");
-                return 1;
-            }
-
-        /* Step 3: Overwrite dispatch table slot [0x65] with object_address.
-           Use the same mode/bufid that worked for the trampoline write. */
-            UCHAR ptr_payload[4] = {
-                (UCHAR)((ID69_OBJECT_ADDR >> 24) & 0xFF),
-                (UCHAR)((ID69_OBJECT_ADDR >> 16) & 0xFF),
-                (UCHAR)((ID69_OBJECT_ADDR >>  8) & 0xFF),
-                (UCHAR)( ID69_OBJECT_ADDR        & 0xFF)
-            };
-            UCHAR wb2_cdb[10] = {
-                0x3B, wb_mode_used, wb_bufid_used,
-                (UCHAR)((ID69_TABLE_ADDR >> 16) & 0xFF),
-                (UCHAR)((ID69_TABLE_ADDR >>  8) & 0xFF),
-                (UCHAR)( ID69_TABLE_ADDR        & 0xFF),
-                0x00, 0x00, 0x04, 0x00
-            };
-            UCHAR wb2_sense[SENSE_SIZE] = {0};
-            int wb2_st = 0;
-            send_scsi(g_hDrive, wb2_cdb, 10, ptr_payload, 4,
-                      SCSI_IOCTL_DATA_OUT, wb2_sense, &wb2_st);
-            printf("[LD]   WB mode=0x%02X bufid=0x%02X → 0x%08lX (table patch ptr): %s",
-                   wb_mode_used, wb_bufid_used, ID69_TABLE_ADDR,
-                   wb2_st == 0 ? "GOOD" : "FAIL");
-            if (wb2_st) printf(" (SK=%02X ASC=%02X)", wb2_sense[2]&0x0F, wb2_sense[12]);
-            printf("\n");
-            if (wb2_st) {
-                printf("[LD]   Table patch rejected; trampoline installed but not armed.\n\n");
-                return 1;
-            }
-        }
-
-        /* Step 4: Verify — READ BUFFER 0x77 should now return AA 0B E0 FF. */
-        Sleep(100);
-        memset(buf77, 0, 4);
-        rb_data(0x77, 0, buf77, 4, s77);
-        printf("[LD]   RB 0x77 post-patch: %02X %02X %02X %02X",
-               buf77[0], buf77[1], buf77[2], buf77[3]);
-        if (buf77[0]==0xAA && buf77[1]==0x0B &&
-            buf77[2]==0xE0 && buf77[3]==0xFF) {
-            printf(" ← AA 0B E0 FF ✓\n");
-            printf("[LD] LibreDrive ACTIVE! (WB trampoline, ID69 fw1.11)\n\n");
-            return 0;
-        }
-        printf(" ← NOT AA 0B E0 FF\n");
-        printf("[LD]   Trampoline installed but magic not returned.\n");
-        printf("[LD]   Possible causes:\n");
-        printf("[LD]     - Register convention mismatch in trampoline (ER6 ≠ response buf)\n");
-        printf("[LD]     - WB mode=0x05 did not write to CPU address (old fw path)\n");
-        printf("[LD]     - table_address or object_address wrong for this fw version\n");
-        printf("[LD]   Run 'livedump' then 'scan_livedump.py' to re-derive addresses.\n\n");
-        return 1;
-    } /* end ID69 trampoline path */
 
     /* ---- Diagnostic access on, encryption bypass trampoline not installed ----
        The freemkv pioneer_optical crate patches the READ BUFFER callback
        table in firmware RAM — without it we can read diagnostic regs but
        not bypass AACS sector encryption. */
     printf("[LD] LibreDrive NOT active.\n");
-    printf("[LD] RB 0x77 ≠ AA 0B E0 FF, MODE SELECT trigger sent, FreeMKV hook not live.\n");
+    printf("[LD] MODE SELECT microcode sequence completed but verify marker not found.\n");
     printf("[LD] Possible causes:\n");
     printf("[LD]   - Drive firmware does not support LibreDrive (not a UHD drive)\n");
     printf("[LD]   - Firmware version not supported by this activation path\n");

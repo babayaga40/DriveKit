@@ -4448,8 +4448,11 @@ static int libredrive_activate(void) {
             Sleep(20);
         }
 
-        /* Step 3: MODE SELECT(10) with 0x4E0-byte microcode blob.
-           CDB: 55 10 00 00 00 00 00 04 E0 00  (PF=1, param_list_length=0x04E0)
+        /* Step 3: MODE SELECT(10) with microcode blob.
+           ID05 (XD07U): CDB 55 10 00 00 00 00 00 07 20 00 — 0x720-byte blob (ms_id05_blob2).
+           ID69 (XD06U): CDB 55 10 00 00 00 00 00 04 E0 00 — 0x4E0-byte blob (ms_id69_blob).
+           New capture confirms XD07U sends the 0x720 blob for BOTH the first and second
+           MODE SELECT — both CDBs and payloads are identical.
            IMPORTANT: The drive ALWAYS rejects this with SK=05 ASC=26 on pre-cutoff builds.
            That is EXPECTED. MakeMKV's capture confirms it sends only PF=1, sees the error,
            and continues to the WB handler-patch unconditionally. The blob still triggers
@@ -4484,14 +4487,29 @@ static int libredrive_activate(void) {
 
             int ms_st = -1;
             UCHAR ms_sense[SENSE_SIZE] = {0};
-            /* Attempt 1: PF=1 (exact MakeMKV CDB) */
+            /* Attempt 1: PF=1 (exact MakeMKV CDB).
+               ID05 (XD07U): 0x720-byte blob, CDB param_len=0x0720.
+               ID69 (XD06U): 0x4E0-byte blob, CDB param_len=0x04E0.
+               New XD07U capture confirms both MODE SELECTs send the same 0x720 blob. */
             {
-                UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xE0, 0x00};
+                int is_id05 = (strncmp(g_kernelID, "ID05", 4) == 0);
+                UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+                const UCHAR *ms_blob;
+                size_t ms_blob_len;
+                if (is_id05) {
+                    ms_cdb[7] = 0x07; ms_cdb[8] = 0x20;
+                    ms_blob = ms_id05_blob2; ms_blob_len = sizeof(ms_id05_blob2);
+                } else {
+                    ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
+                    ms_blob = ms_id69_blob; ms_blob_len = sizeof(ms_id69_blob);
+                }
                 memset(ms_sense, 0, SENSE_SIZE); ms_st = 0;
                 send_scsi(g_hDrive, ms_cdb, 10,
-                          (UCHAR *)ms_id69_blob, sizeof(ms_id69_blob),
+                          (UCHAR *)ms_blob, (DWORD)ms_blob_len,
                           SCSI_IOCTL_DATA_OUT, ms_sense, &ms_st);
-                printf("[LD]   MODE SELECT(10) PF=1 (0x4E0 bytes): %s",
+                printf("[LD]   MODE SELECT(10) PF=1 (%s bytes, %s): %s",
+                       is_id05 ? "0x720" : "0x4E0",
+                       is_id05 ? "ID05 blob" : "ID69 blob",
                        ms_st == 0 ? "GOOD" : "FAIL");
                 if (ms_st) printf(" (SK=%02X ASC=%02X ASCQ=%02X)",
                                   ms_sense[2]&0x0F, ms_sense[12], ms_sense[13]);

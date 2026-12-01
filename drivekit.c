@@ -4840,8 +4840,12 @@ static int cmd_ripuhd(void) {
 
     /* keyDB lookup for decryption */
     {
-        const char *kdb = g_keydb_path[0] ? g_keydb_path :
-                          (g_outFile[0]   ? g_outFile   : NULL);
+        /* keydb search order: --keydb flag → "keydb.cfg" in cwd → skip */
+        const char *kdb = g_keydb_path[0] ? g_keydb_path : NULL;
+        if (!kdb) {
+            FILE *_t = fopen("keydb.cfg", "r");
+            if (_t) { fclose(_t); kdb = "keydb.cfg"; }
+        }
     if (kdb && !g_raw_rip) {
         /* Try to find AACS metadata and look up VUK */
         printf("\n[KEY] Loading keyDB: %s\n", kdb);

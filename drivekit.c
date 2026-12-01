@@ -4790,7 +4790,8 @@ fw106_logselect:
 
         if (hook_live) {
             /* ---- SET encryption=OFF: READ BUFFER mode=0x0E subcmd=0x01 param=0x00 ----
-               CDB: 3C 0E C0 DE 01 00 00 00 40 00 */
+               CDB: 3C 0E C0 DE 01 00 00 00 40 00
+               Response buf[0..3] logged for diagnostics — drive may reset internally. */
             UCHAR set_cdb[10]  = {0x3C, 0x0E, 0xC0, 0xDE, 0x01, 0x00, 0x00, 0x00, 0x40, 0x00};
             UCHAR set_buf[64]  = {0};
             UCHAR set_sense[SENSE_SIZE] = {0};
@@ -4801,7 +4802,26 @@ fw106_logselect:
                    set_st == 0 ? "GOOD" : "FAIL");
             if (set_st) printf(" (SK=%02X ASC=%02X)",
                                set_sense[2]&0x0F, set_sense[12]);
-            printf("\n");
+            printf(" [resp: %02X %02X %02X %02X]\n",
+                   set_buf[0], set_buf[1], set_buf[2], set_buf[3]);
+
+            /* Drive may need up to 3s to reinitialize after encryption engine reset.
+               Poll TUR so we know if it's coming back or staying dead. */
+            {
+                int si;
+                printf("[LD]   Post-SET drain: ");
+                fflush(stdout);
+                for (si = 0; si < 6; si++) {
+                    UCHAR tur[6]={0}; UCHAR ts[64]={0}; int tst=0;
+                    int trc = send_scsi(g_hDrive, tur, 6, NULL, 0, SCSI_IOCTL_DATA_IN, ts, &tst);
+                    printf("%s ", (trc==0 && tst==0) ? "RDY" : "wait");
+                    fflush(stdout);
+                    if (trc==0 && tst==0) break;
+                    Sleep(500);
+                }
+                printf("\n");
+            }
+
             printf("[LD] LibreDrive activated! (Pioneer MODE SELECT / FreeMKV hook)\n\n");
             return 0;
         }

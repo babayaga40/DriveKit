@@ -4780,7 +4780,8 @@ fw106_logselect:
                        ls_st == 0 ? "GOOD" : "FAIL");
                 if (ls_st) printf(" (SK=%02X ASC=%02X)", ls_sense[2]&0x0F, ls_sense[12]);
                 printf("\n");
-                Sleep(100);
+                printf("[LD]   Waiting 8s for microcode to initialize...\n");
+                Sleep(8000);  /* drive needs time to initialize the loaded microcode */
             }
 
             /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → 00A103E4 ----
@@ -4797,7 +4798,7 @@ fw106_logselect:
                        trig_st == 0 ? "GOOD" : "FAIL");
                 if (trig_st) printf(" (SK=%02X ASC=%02X)", trig_sense[2]&0x0F, trig_sense[12]);
                 printf("\n");
-                Sleep(500);  /* give microcode time to install */
+                Sleep(100);
             }
 
             /* ---- Post-trigger verify: RB 0xE3, guard × 2 ----

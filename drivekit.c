@@ -4586,7 +4586,14 @@ static int libredrive_activate(void) {
         }
 
 pre_cutoff_failed:
-        printf("[LD]   Pre-cutoff activation failed.\n\n");
+        printf("[LD]   Pre-cutoff MODE SELECT activation failed.\n");
+        /* ID05 (XD07U): has post-cutoff protection despite pre-cutoff date.
+           Fall through to LOG SELECT path which bypasses the protection. */
+        if (strncmp(g_kernelID, "ID05", 4) == 0) {
+            printf("[LD]   ID05 detected — trying LOG SELECT path as fallback...\n\n");
+            goto fw106_logselect;
+        }
+        printf("[LD]   Activation failed.\n\n");
         return 1;
     } /* end pre-cutoff MODE SELECT path */
 

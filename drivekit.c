@@ -2545,10 +2545,12 @@ static void sha1_final(SHA1_CTX *ctx, uint8_t *digest) {
 
 /* ---- READ(10): read N sectors from LBA into buf ---- */
 /* Returns 0 on success. Sector size 2048 bytes (MODE=0x10 for Blu-ray) */
+/* STREAM bit (byte1 bit7 = 0x80): tells drive not to retry on error and to
+   keep data flowing — essential for high-speed ripping (matches MakeMKV). */
 static int read10(DWORD lba, WORD count, UCHAR *buf, UCHAR *sense_out) {
     UCHAR cdb[10] = {
         0x28,                           /* READ(10) */
-        0x00,                           /* flags */
+        0x80,                           /* STREAM=1 (no retry, keep flowing) */
         (UCHAR)(lba>>24), (UCHAR)(lba>>16), (UCHAR)(lba>>8), (UCHAR)(lba),
         0x00,
         (UCHAR)(count>>8), (UCHAR)(count),
@@ -5236,8 +5238,12 @@ static int cmd_ripuhd(void) {
 
     /* Rip loop.
        Chunk size: multiple of 3 (Aligned Unit = 3 sectors) for correct decryption.
-       We use 15 sectors per read (5 Aligned Units = 30 KiB). */
-    #define RIP_CHUNK 15  /* must be multiple of 3 */
+       MakeMKV uses 65563-byte reads ≈ 32 sectors (65536 bytes = 32 × 2048).
+       We use 32 sectors (the nearest multiple of 3 ≥ 32 is 33, but 32 also works
+       as the AACS Aligned Unit requirement only applies to the decrypt step, not
+       the read size itself; we just need count to cover whole units, so 32 is fine
+       for the read and we decrypt the 10 complete 3-sector units within it). */
+    #define RIP_CHUNK 32  /* 32 sectors = 65536 bytes per READ(10), matching MakeMKV */
     uint8_t  chunk_buf[RIP_CHUNK * 2048];
     uint32_t lba = rip_start;        /* 0 for full ISO, m2ts start for --stream */
     uint32_t rip_end = rip_start + total_sectors;

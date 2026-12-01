@@ -4666,6 +4666,11 @@ pre_cutoff_failed:
             printf("[LD]   Power-cycle the drive (unplug 30s) and retry immediately.\n\n");
             return 1;
         }
+        /* ID69 (XD06U): fall through to LOG SELECT — that's the confirmed working path. */
+        if (strncmp(g_kernelID, "ID69", 4) == 0) {
+            printf("[LD]   ID69 detected — falling through to LOG SELECT path...\n\n");
+            goto fw106_logselect;
+        }
         printf("[LD]   Activation failed.\n\n");
         return 1;
     } /* end pre-cutoff MODE SELECT path */

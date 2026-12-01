@@ -5077,6 +5077,18 @@ static int cmd_ripuhd(void) {
         printf("    Continuing with --force.\n\n");
     }
 
+    /* SET CD SPEED — request maximum read speed (replicates MakeMKV sequence).
+       Byte 10 = 0x83 is a Pioneer vendor-specific flag to unlock full speed. */
+    {
+        UCHAR spd[12] = {0xBB,0x00,0xFF,0xFF,0xFF,0xFF,0x00,0x00,0x00,0x00,0x83,0x00};
+        UCHAR spd_sense[64]={0}; int spd_st=0;
+        int spd_rc = send_scsi(g_hDrive, spd, 12, NULL, 0, SCSI_IOCTL_DATA_IN, spd_sense, &spd_st);
+        if (spd_rc == 0 && spd_st == 0)
+            printf("  Speed     : SET CD SPEED max OK\n");
+        else
+            printf("  Speed     : SET CD SPEED failed (st=%d) — continuing\n", spd_st);
+    }
+
     /* Disc capacity */
     uint32_t total_sectors = 0;
     {

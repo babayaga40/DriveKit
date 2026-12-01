@@ -4700,23 +4700,25 @@ fw106_logselect:
        path is blocked.  Confirmed from Wireshark capture of MakeMKV activating
        BDR-XD07U fw 1.06 (kernel ID05).
 
-       Pre-LOG SELECT sequence:
-         1. READ BUFFER 0xB0 @ offset 4, len 0xA4  (firmware dump)
-         2. REQUEST SENSE                            (clear pending sense)
-         3. WRITE BUFFER knock 3B 02 41 A5 AA AA    (arms drive for patch accept)
-         4. READ BUFFER 0x93 @ 0x3C481C             (guard: expect CD DC EF DE)
-         5. INQUIRY
-         6. READ BUFFER 0xF1 again
-         7. LOG SELECT #1 (0x500 bytes)
+       Sequence (confirmed from Wireshark capture of XD07U fw 1.06 / ID69):
+         1. READ BUFFER 0xB0 @ offset 0x500000, len 0xA4  (fw dump, ignored)
+         2. WRITE BUFFER knock 3B 02 41 A5 AA AA           (arms drive for patch)
+         3. READ BUFFER 0x93 @ 0x3C4EEC                   (guard: expect CC D4 CC CC)
+         4. LOG SELECT (0x500 bytes)                        (inject microcode)
+         5. WRITE BUFFER 3B 02 93 @ 0x00AA82 → 00A103E4   (trigger hook install)
+         6. READ BUFFER 0xE3 @ 0x000000                    (FreeMKV hook probe)
+         7. READ BUFFER 0x93 @ 0x3C4EEC × 2               (guard now = 4D 4D 6B 76)
 
-       The knock (step 3) is required on post-cutoff drives — without it LOG
-       SELECT is accepted as a command but the drive discards the payload silently.
-       The guard check at step 4 provides natural rejection if blobs do not match. */
+       Single-stage activation — no LOG SELECT #2, no RB 0x77 for ID69.
+       The knock is required — without it LOG SELECT payload is discarded silently. */
     {
 
-        /* ---- Step 1: READ BUFFER 0xB0 @ offset 4 (fw dump, ignored) ---- */
+        /* ---- Step 1: READ BUFFER 0xB0 @ offset 0x500000 (fw dump, ignored) ----
+           Capture shows: 3C 02 B0 50 00 00 00 00 A4 00 00 00
+           Offset bytes [3..5] = 0x50 0x00 0x00 → offset 0x500000.
+           Earlier code incorrectly used offset 0x000004. */
         {
-            UCHAR b0_cdb[12] = {0x3C,0x02,0xB0,0x00,0x00,0x04,0x00,0x00,0xA4,0x00,0x00,0x00};
+            UCHAR b0_cdb[12] = {0x3C,0x02,0xB0,0x50,0x00,0x00,0x00,0x00,0xA4,0x00,0x00,0x00};
             UCHAR b0_buf[0xA4] = {0};
             UCHAR b0_sense[SENSE_SIZE] = {0};
             int   b0_st = 0;
@@ -4726,20 +4728,7 @@ fw106_logselect:
             Sleep(20);
         }
 
-        /* ---- Step 2: REQUEST SENSE (clear any pending sense) ---- */
-        {
-            UCHAR rs_cdb[6] = {0x03,0x00,0x00,0x00,0x40,0x00};
-            UCHAR rs_buf[0x40] = {0};
-            UCHAR rs_sense[SENSE_SIZE] = {0};
-            int   rs_st = 0;
-            send_scsi(g_hDrive, rs_cdb, 6, rs_buf, 0x40,
-                      SCSI_IOCTL_DATA_IN, rs_sense, &rs_st);
-            printf("[LD]   REQUEST SENSE (clear): SK=%02X ASC=%02X\n",
-                   rs_buf[2]&0x0F, rs_buf[12]);
-            Sleep(20);
-        }
-
-        /* ---- Step 3: WRITE BUFFER knock (arms drive to accept LOG SELECT payload) ----
+        /* ---- Step 2: WRITE BUFFER knock (arms drive to accept LOG SELECT payload) ----
            CDB: 3B 02 41 A5 AA AA 00 00 00 00 00 00  (no data, len=0)
            This is the same knock used by the fw 1.11 path. */
         {
@@ -4755,52 +4744,28 @@ fw106_logselect:
             Sleep(50);
         }
 
-        /* ---- Step 4: READ BUFFER 0x93 @ 0x3C481C — guard check ----
-           MakeMKV reads 4 bytes and expects CD DC EF DE.
-           This confirms the drive is in the right state to accept the patch. */
+        /* ---- Step 3: READ BUFFER 0x93 @ 0x3C4EEC — guard check ----
+           Capture: 3C 02 93 3C 4E EC 00 00 04 00 00 00
+           Returns CC D4 CC CC before LOG SELECT (drive ready to accept patch).
+           After WB trigger returns 4D 4D 6B 76 ("MMkv") = activation confirmed.
+           Earlier code had wrong address 0x3C481C and wrong expected value CD DC EF DE. */
         {
-            UCHAR guard_cdb[12] = {0x3C,0x02,0x93,0x3C,0x48,0x1C,0x00,0x00,0x04,0x00,0x00,0x00};
+            UCHAR guard_cdb[12] = {0x3C,0x02,0x93,0x3C,0x4E,0xEC,0x00,0x00,0x04,0x00,0x00,0x00};
             UCHAR guard_buf[4] = {0};
             UCHAR guard_sense[SENSE_SIZE] = {0};
             int   guard_st = 0;
             send_scsi(g_hDrive, guard_cdb, 12, guard_buf, 4,
                       SCSI_IOCTL_DATA_IN, guard_sense, &guard_st);
             int guard_ok = (guard_st == 0 &&
-                            guard_buf[0]==0xCD && guard_buf[1]==0xDC &&
-                            guard_buf[2]==0xEF && guard_buf[3]==0xDE);
-            printf("[LD]   Guard @ 0x3C481C: %02X %02X %02X %02X → %s\n",
+                            guard_buf[0]==0xCC && guard_buf[1]==0xD4 &&
+                            guard_buf[2]==0xCC && guard_buf[3]==0xCC);
+            printf("[LD]   Guard @ 0x3C4EEC: %02X %02X %02X %02X → %s\n",
                    guard_buf[0], guard_buf[1], guard_buf[2], guard_buf[3],
-                   guard_ok ? "CD DC EF DE ✓" : "UNEXPECTED (continuing anyway)");
+                   guard_ok ? "CC D4 CC CC ✓" : "UNEXPECTED (continuing anyway)");
             Sleep(20);
         }
 
-        /* ---- Step 5: INQUIRY (MakeMKV re-confirms drive model before patching) ---- */
-        {
-            UCHAR inq_cdb[6] = {0x12,0x00,0x00,0x00,0x60,0x00};
-            UCHAR inq_buf[0x60] = {0};
-            UCHAR inq_sense[SENSE_SIZE] = {0};
-            int   inq_st = 0;
-            send_scsi(g_hDrive, inq_cdb, 6, inq_buf, 0x60,
-                      SCSI_IOCTL_DATA_IN, inq_sense, &inq_st);
-            Sleep(20);
-        }
-
-        /* ---- Step 6: READ BUFFER 0xF1 again (re-confirm kernel ID) ---- */
-        {
-            UCHAR f1b_cdb[12] = {0x3C,0x02,0xF1,0x00,0x00,0x00,0x00,0x00,0x30,0x00,0x00,0x00};
-            UCHAR f1b_buf[0x30] = {0};
-            UCHAR f1b_sense[SENSE_SIZE] = {0};
-            int   f1b_st = 0;
-            send_scsi(g_hDrive, f1b_cdb, 12, f1b_buf, 0x30,
-                      SCSI_IOCTL_DATA_IN, f1b_sense, &f1b_st);
-            /* MakeMKV waits ~8 seconds between this 0xF1 read and LOG SELECT #1.
-               This delay appears deliberate — likely waiting for the drive's
-               Renesas state machine to settle after the knock. */
-            printf("[LD]   Waiting 8s for drive to settle after knock...\n");
-            fflush(stdout);
-            Sleep(8000);
-        }
-            /* Full LOG SELECT data for BDR-XD07U fw 1.06, kernel ID05.
+            /* Full LOG SELECT data for BDR-XD07U fw 1.06, kernel ID69.
                0x500 bytes exactly as captured from MakeMKV USB traffic. */
 
             /* LOG SELECT CDB: opcode=0x4C, param_list_length=0x0500 (bytes 7-8) */
@@ -4810,37 +4775,39 @@ fw106_logselect:
             send_scsi(g_hDrive, ls_cdb, 12,
                       (UCHAR *)logsel_xd07u_1_06, sizeof(logsel_xd07u_1_06),
                       SCSI_IOCTL_DATA_OUT, ls_sense, &ls_st);
-            printf("[LD]   LOG SELECT (patch payload, kernel ID05): %s",
+            printf("[LD]   LOG SELECT (patch payload, kernel ID69): %s",
                    ls_st == 0 ? "GOOD" : "FAIL");
             if (ls_st) printf(" (SK=%02X ASC=%02X)", ls_sense[2]&0x0F, ls_sense[12]);
             printf("\n");
             Sleep(100);
 
-            /* ---- WRITE BUFFER mode=0x02, bufID=0x93, offset=0xAA7A, data=00A103E4 ----
+            /* ---- WRITE BUFFER mode=0x02, bufID=0x93, offset=0x00AA82, data=00A103E4 ----
+               Capture: 3B 02 93 00 AA 82 00 00 04 00 00 00 → 00 A1 03 E4
                This 4-byte write to Renesas RAM triggers the hook installation
                after the LOG SELECT has loaded the patch code. Address 0x00A103E4
-               is a function pointer in the firmware dispatch table. */
+               is a function pointer in the firmware dispatch table.
+               Earlier code had wrong offset 0x00AA7A — corrected to 0x00AA82. */
             UCHAR trig_data[4] = {0x00, 0xA1, 0x03, 0xE4};
-            UCHAR trig_cdb[10] = {0x3B, 0x02, 0x93, 0x00, 0xAA, 0x7A, 0x00, 0x00, 0x04, 0x00};
+            UCHAR trig_cdb[12] = {0x3B, 0x02, 0x93, 0x00, 0xAA, 0x82, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00};
             UCHAR trig_sense[SENSE_SIZE] = {0};
             int   trig_st = 0;
-            send_scsi(g_hDrive, trig_cdb, 10,
+            send_scsi(g_hDrive, trig_cdb, 12,
                       trig_data, 4,
                       SCSI_IOCTL_DATA_OUT, trig_sense, &trig_st);
-            printf("[LD]   WRITE BUFFER trigger (3B 02 93 00 AA 7A → 00A103E4): %s",
+            printf("[LD]   WRITE BUFFER trigger (3B 02 93 00 AA 82 → 00A103E4): %s",
                    trig_st == 0 ? "GOOD" : "FAIL");
             if (trig_st) printf(" (SK=%02X ASC=%02X)", trig_sense[2]&0x0F, trig_sense[12]);
             printf("\n");
             Sleep(100);
 
-            /* ---- Post-trigger verify: MakeMKV reads RB 0xE3 then 0x93 @ 0x3C481C ----
-               From Wireshark capture, after the WRITE BUFFER trigger MakeMKV does:
-                 1. RB 0xE3 @ 0x000000, len 0x20  (stub output / status region)
-                 2. RB 0x93 @ 0x3C481C, len 4     (guard addr — stub writes "MMkv" = 4D 4D 6B 76 here)
-                 3. RB 0x93 @ 0x3C481C, len 4     (again, confirm)
-               The stub is confirmed active when 0x3C481C reads 4D 4D 6B 76 ("MMkv"). */
+            /* ---- Post-trigger verify: MakeMKV reads RB 0xE3 then 0x93 @ 0x3C4EEC ----
+               From Wireshark capture of XD07U fw 1.06 / ID69, after WB trigger:
+                 1. RB 0xE3 @ 0x000000, len 0x20  (FreeMKV hook probe — MMkv at offset 0x0C)
+                 2. RB 0x93 @ 0x3C4EEC, len 4     (guard: now 4D 4D 6B 76 = "MMkv")
+                 3. RB 0x93 @ 0x3C4EEC, len 4     (second confirm)
+               No LOG SELECT #2, no RB 0x77 — single-stage activation for ID69. */
             {
-                /* Step A: RB 0xE3 @ 0x000000 */
+                /* Step A: RB 0xE3 @ 0x000000 (FreeMKV hook probe) */
                 UCHAR rbe3_cdb[12] = {0x3C,0x02,0xE3,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00,0x00};
                 UCHAR rbe3_buf[0x20] = {0};
                 UCHAR rbe3_sense[SENSE_SIZE] = {0};
@@ -4852,73 +4819,37 @@ fw106_logselect:
                        rbe3_buf[4],rbe3_buf[5],rbe3_buf[6],rbe3_buf[7]);
                 Sleep(20);
 
-                /* Step B: RB 0x93 @ 0x3C481C — stub writes "MMkv" here when active */
-                UCHAR rb93_cdb[12] = {0x3C,0x02,0x93,0x3C,0x48,0x1C,0x00,0x00,0x04,0x00,0x00,0x00};
+                /* Step B: RB 0x93 @ 0x3C4EEC — guard now "MMkv" when active */
+                UCHAR rb93_cdb[12] = {0x3C,0x02,0x93,0x3C,0x4E,0xEC,0x00,0x00,0x04,0x00,0x00,0x00};
                 UCHAR rb93_buf[4]  = {0};
                 UCHAR rb93_sense[SENSE_SIZE] = {0};
                 int   rb93_st = 0;
                 send_scsi(g_hDrive, rb93_cdb, 12, rb93_buf, 4,
                           SCSI_IOCTL_DATA_IN, rb93_sense, &rb93_st);
-                printf("[LD]   RB 0x93 @ 0x3C481C (stub marker): %02X %02X %02X %02X\n",
+                printf("[LD]   RB 0x93 @ 0x3C4EEC (stub marker): %02X %02X %02X %02X\n",
                        rb93_buf[0],rb93_buf[1],rb93_buf[2],rb93_buf[3]);
                 Sleep(20);
 
-                /* Step C: second read of 0x93 @ 0x3C481C (MakeMKV reads twice) */
+                /* Step C: second read of 0x93 @ 0x3C4EEC (MakeMKV reads twice) */
                 memset(rb93_buf, 0, 4); memset(rb93_sense, 0, SENSE_SIZE); rb93_st = 0;
                 send_scsi(g_hDrive, rb93_cdb, 12, rb93_buf, 4,
                           SCSI_IOCTL_DATA_IN, rb93_sense, &rb93_st);
-                printf("[LD]   RB 0x93 @ 0x3C481C (confirm):      %02X %02X %02X %02X\n",
+                printf("[LD]   RB 0x93 @ 0x3C4EEC (confirm):      %02X %02X %02X %02X\n",
                        rb93_buf[0],rb93_buf[1],rb93_buf[2],rb93_buf[3]);
 
-                /* Stage-1 active = "MMkv" (4D 4D 6B 76) at guard address */
+                /* Active = "MMkv" (4D 4D 6B 76) at guard address — single-stage for ID69 */
                 int stage1_ok = (rb93_st == 0 &&
                                  rb93_buf[0]==0x4D && rb93_buf[1]==0x4D &&
                                  rb93_buf[2]==0x6B && rb93_buf[3]==0x76);
-                printf("[LD]   Stage-1 stub: %s\n",
+                printf("[LD]   LibreDrive stub: %s\n",
                        stage1_ok ? "ACTIVE (MMkv ✓)" : "NOT active");
-                Sleep(50);
                 Sleep(50);
 
                 if (stage1_ok) {
-                    /* ---- LOG SELECT #2: full LibreDrive microcode (fw 1.06 / kernel ID05) ----
-                       CDB: 4C 00 00 00 00 00 00 07 30 00 00 00  (param len = 0x0730 = 1840 bytes)
-                       This is the second-stage full H8S microcode patch.
-                       Stage 1 loaded the stub; this loads the actual LibreDrive engine. */
-
-                    UCHAR ls2_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x07,0x30,0x00,0x00,0x00};
-                    UCHAR ls2_sense[SENSE_SIZE] = {0};
-                    int   ls2_st = 0;
-                    send_scsi(g_hDrive, ls2_cdb, 12,
-                              (UCHAR *)logsel2_xd07u_1_06, sizeof(logsel2_xd07u_1_06),
-                              SCSI_IOCTL_DATA_OUT, ls2_sense, &ls2_st);
-                    printf("[LD]   LOG SELECT #2 (full microcode, 0x730 bytes): %s",
-                           ls2_st == 0 ? "GOOD" : "FAIL");
-                    if (ls2_st) printf(" (SK=%02X ASC=%02X)", ls2_sense[2]&0x0F, ls2_sense[12]);
-                    printf("\n");
-                    Sleep(100);
-
-                    /* ---- READ BUFFER 0x77 @ 0x120200: verify stage-2 patch active ---- */
-                    UCHAR rb2_cdb[12] = {0x3C,0x02,0x77,0x12,0x02,0x00,0x00,0x00,0x04,0x00,0x00,0x00};
-                    UCHAR rb2_buf[4]  = {0};
-                    UCHAR rb2_sense[SENSE_SIZE] = {0};
-                    int   rb2_st = 0;
-                    send_scsi(g_hDrive, rb2_cdb, 12, rb2_buf, 4,
-                              SCSI_IOCTL_DATA_IN, rb2_sense, &rb2_st);
-                    int stage2_ok = (rb2_st == 0 &&
-                                     rb2_buf[0]==0xAA && rb2_buf[1]==0x0B &&
-                                     rb2_buf[2]==0xE0 && rb2_buf[3]==0xFF);
-                    printf("[LD]   RB 0x77 @ 0x120200 (stage-2 verify): %02X %02X %02X %02X → %s\n",
-                           rb2_buf[0], rb2_buf[1], rb2_buf[2], rb2_buf[3],
-                           stage2_ok ? "AA 0B E0 FF ✓" : "FAIL (stage-2 not active)");
-                    Sleep(50);
-
-                    if (stage2_ok) {
-                        /* MakeMKV protocol ends here: RB 0x77 == AA 0B E0 FF means
-                           the H8S microcode is loaded and sector decryption is active.
-                           No further trigger needed for this kernel. */
-                        printf("[LD] LibreDrive ACTIVE (Renesas two-stage, kernel %s)\n\n", g_kernelID);
-                        return 0;
-                    }
+                    /* ID69 fw 1.06: single-stage activation — MMkv at guard = fully active.
+                       No LOG SELECT #2 or RB 0x77 verify needed for this kernel. */
+                    printf("[LD] LibreDrive ACTIVE (single-stage LOG SELECT, kernel %s)\n\n", g_kernelID);
+                    return 0;
                 } /* end if stage1_ok */
             } /* end RB verify block */
         } /* end LOG SELECT block */

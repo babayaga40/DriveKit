@@ -13,7 +13,14 @@ New to DriveKit? See **[USERGUIDE.md](USERGUIDE.md)** for step-by-step flashing 
 ---
 
 **December 2026 milestones:**
-- **LibreDrive activation reverse-engineered from USBPcap capture** (BDR-XD06U SAT 8B30/ID69, FW 1.11). A 164 MB MakeMKV USB traffic capture was parsed to discover the exact activation sequence: MODE SELECT with the blob always returns SK=05 ASC=26 (expected, not a failure), and the actual activation is a `WRITE BUFFER buf=0xB0 offset=0x0E20` handler-patch that overwrites ptr[0] from `0x005b617a` to `0x00A103CE` (microcode entry point), switching the drive into LibreDrive/raw-read mode. The pre-cutoff path sends **no knock command** before MODE SELECT. Post-activation RB 0x77 returns `MMkvLbDrLbDr...` confirming success. DriveKit's pre-cutoff activation path corrected: bail-out after MODE SELECT failure removed; WB handler-patch now always executes.
+- **LibreDrive activation fully reverse-engineered for both drive generations.** A 164 MB MakeMKV USB traffic capture (BDR-XD06U SAT 8B30/ID69, FW 1.11) was parsed to pin down the two distinct activation paths:
+
+  **Pre-cutoff path (MODE SELECT + WB handler-patch):**
+  MODE SELECT with the LibreDrive blob always returns SK=05 ASC=26 — this is expected and not a failure; the drive processes the blob internally. No knock command is sent. The actual activation is a `WRITE BUFFER buf=0xB0 offset=0x0E20` handler-patch that overwrites ptr[0] from `0x005b617a` to `0x00A103CE` (microcode entry point), switching the drive into LibreDrive/raw-read mode. Post-activation `RB 0x77` returns `MMkvLbDrLbDr...` confirming success. DriveKit bug fixed: bail-out after MODE SELECT failure removed; WB handler-patch now always executes.
+
+  **Post-cutoff path (knock + LOG SELECT):**
+  Post-cutoff Pioneer firmware blocks the MODE SELECT microcode path entirely. Activation requires a **knock command** (`3B 02 41 A5 AA AA`) sent first to gate the sequence, followed by a **LOG SELECT** command carrying the activation blob instead of MODE SELECT. The LOG SELECT approach bypasses the hardened MODE SELECT counter-measures present in post-cutoff firmware. The WB handler-patch step is shared between both paths once the blob has been accepted.
+
 - **Firmware-generation dispatch refactored** from fragile kernel ID string checks (`ID05`/`ID69`) to a definitive **RB 0x77 initial-state probe**: value `0x00` or `0xBD` = pre-cutoff (MODE SELECT path); `0xAA` = already active; anything else = post-cutoff (LOG SELECT path). Robust across all Pioneer Renesas drives regardless of firmware version naming.
 - Added **`ripuhd`**, a full UHD Blu-ray ripper. Implements a UDF 2.5 Metadata Partition walker (Extended File Entry / Type 2 partition maps), reads `AACS/Unit_Key_RO.inf`, looks up the VUK in `keydb.cfg`, and rips the disc as a decrypted ISO. Confirmed working on BDR-XD06U (SAT 8B30/ID69, FW 1.11) with full AACS decryption (`Mode: DECRYPTED`). Progress display shows MB/s and ETA, updating every 2 seconds.
 

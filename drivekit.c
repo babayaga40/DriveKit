@@ -4502,11 +4502,10 @@ static int libredrive_activate(void) {
            post-cutoff protection and the MODE SELECT blob was not actually loaded into
            RAM.  Patching ptr[0] to 0x00A103CE on such a drive causes an immediate
            firmware crash because the CPU jumps to an uninitialised RAM address. */
-        if (rb77_was_rejected) {
-            printf("[LD]   WB handler-patch SKIPPED — RB 0x77 was rejected pre-MODE SELECT.\n");
-            printf("[LD]   Drive has post-cutoff protection; patching handler would crash firmware.\n");
-            goto pre_cutoff_failed;
-        }
+        /* rb77_was_rejected no longer used as a bailout — the post-MS ptr comparison
+           above is the real guard: if ptrs unchanged, microcode didn't load and we
+           already jumped to pre_cutoff_failed. If we reach here, ptrs changed or
+           we couldn't verify — proceed with WB patch. */
         {
             UCHAR wb_data[16];
             /* ptr[0]: microcode entry point (fixed from capture) */

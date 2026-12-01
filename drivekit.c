@@ -4368,44 +4368,43 @@ static int libredrive_activate(void) {
         printf("[LD] Trying MODE SELECT microcode (pre-cutoff path)...\n");
         fflush(stdout);
 
-        /* Step 1a: Knock — arms the drive to accept the MODE SELECT microcode.
-           Required on both ID69 (XD06U fw1.11) and ID05 (XD07U pre-cutoff).
-           CDB: 3B 02 41 A5 AA AA 00 00 00 00 00 00 (WRITE BUFFER, vendor-specific) */
-        {
-            UCHAR knock_cdb[12] = {0x3B,0x02,0x41,0xA5,0xAA,0xAA,0x00,0x00,0x00,0x00,0x00,0x00};
-            UCHAR knock_sense[SENSE_SIZE] = {0};
-            int   knock_st = 0;
-            send_scsi(g_hDrive, knock_cdb, 12, NULL, 0,
-                      SCSI_IOCTL_DATA_OUT, knock_sense, &knock_st);
-            printf("[LD]   Knock (3B 02 41 A5 AA AA): %s",
-                   knock_st == 0 ? "GOOD" : "FAIL");
-            if (knock_st) printf(" (SK=%02X ASC=%02X)", knock_sense[2]&0x0F, knock_sense[12]);
-            printf("\n");
-            Sleep(50);
-        }
-
-        /* Step 1b: Direct state reset — write 0x00 to selector 0x92 addr 0x0d3c.
-           Clears the Renesas activation state flags so the drive will accept
-           the microcode patch cleanly. */
-        {
-            UCHAR rst_buf[4] = {0x00, 0x00, 0x00, 0x00};
-            UCHAR rst_cdb[12] = {0x3B,0x02,0x92,0x00,0x0D,0x3C,0x00,0x00,0x04,0x00,0x00,0x00};
-            UCHAR rst_sense[SENSE_SIZE] = {0};
-            int   rst_st = 0;
-            send_scsi(g_hDrive, rst_cdb, 12, rst_buf, 4,
-                      SCSI_IOCTL_DATA_OUT, rst_sense, &rst_st);
-            printf("[LD]   Direct state reset (WB 0x92 @ 0x0d3c = 0x00): %s",
-                   rst_st == 0 ? "GOOD" : "FAIL");
-            if (rst_st) printf(" (SK=%02X ASC=%02X)", rst_sense[2]&0x0F, rst_sense[12]);
-            printf("\n");
-            Sleep(50);
-            /* Confirm state */
+        /* Step 2a (ID69 / XD06U only): knock + state reset.
+           BDR-XD06U fw1.11 (kernel ID69) requires a WB knock before the MODE SELECT
+           to arm the drive's microcode-load path.  The XD07U (ID05) downgraded capture
+           shows NO knock — so this block is strictly gated on g_kernelID == "ID69". */
+        if (strncmp(g_kernelID, "ID69", 4) == 0) {
+            printf("[LD]   ID69 (XD06U) — sending knock (3B 02 41 A5 AA AA)...\n");
             {
-                UCHAR sv_buf[4] = {0};
-                int svst = diag_read(0x92, 0x0d3c, sv_buf, 4);
-                printf("[LD]   State after reset: %02X %02X %02X %02X\n",
-                       sv_buf[0],sv_buf[1],sv_buf[2],sv_buf[3]);
+                UCHAR knock_cdb[12] = {0x3B,0x02,0x41,0xA5,0xAA,0xAA,
+                                       0x00,0x00,0x00,0x00,0x00,0x00};
+                UCHAR knock_sense[SENSE_SIZE] = {0};
+                int   knock_st = 0;
+                send_scsi(g_hDrive, knock_cdb, 12, NULL, 0,
+                          SCSI_IOCTL_DATA_OUT, knock_sense, &knock_st);
+                printf("[LD]   Knock: %s", knock_st == 0 ? "GOOD" : "FAIL");
+                if (knock_st) printf(" (SK=%02X ASC=%02X)",
+                                     knock_sense[2]&0x0F, knock_sense[12]);
+                printf("\n");
             }
+            Sleep(50);
+            /* State reset: WB 0x92 @ 0x0d3c = 0x00 (clears loaded/checked/result flags).
+               Drive may protect this register on some builds — treat write failure as
+               non-fatal and continue regardless. */
+            {
+                UCHAR rst_cdb[12] = {0x3B,0x02,0x92,0x00,0x0D,0x3C,
+                                     0x00,0x00,0x01,0x00,0x00,0x00};
+                UCHAR rst_data[1] = {0x00};
+                UCHAR rst_sense[SENSE_SIZE] = {0};
+                int   rst_st = 0;
+                send_scsi(g_hDrive, rst_cdb, 12, rst_data, 1,
+                          SCSI_IOCTL_DATA_OUT, rst_sense, &rst_st);
+                printf("[LD]   State reset (WB 0x92 @ 0x0d3c = 0x00): %s",
+                       rst_st == 0 ? "GOOD" : "FAIL");
+                if (rst_st) printf(" (SK=%02X ASC=%02X — non-fatal)",
+                                   rst_sense[2]&0x0F, rst_sense[12]);
+                printf("\n");
+            }
+            Sleep(50);
         }
 
         /* Step 2: RB mode=0x02 buf=0xB0 offset=0x0E20 — read 4 handler pointers */
@@ -4462,10 +4461,8 @@ static int libredrive_activate(void) {
             }
             Sleep(100);
 
-            /* Diagnostic: re-read handler ptrs at 0x0E20 after MODE SELECT.
-               On a genuine pre-cutoff drive the blob rewrites these ptrs as part
-               of its init — they will differ from the values read in step 2.
-               If they are unchanged the microcode did not load; skip WB patch. */
+            /* Diagnostic: re-read handler ptrs at 0x0E20 after MODE SELECT (info only).
+               On a genuine pre-cutoff drive the blob rewrites these; log but don't bail. */
             {
                 UCHAR post_ms_cdb[12] = {0x3C,0x02,0xB0,0x00,0x0E,0x20,0x00,0x00,0x10,0x00,0x00,0x00};
                 UCHAR post_ms_buf[16] = {0};
@@ -4474,22 +4471,10 @@ static int libredrive_activate(void) {
                 send_scsi(g_hDrive, post_ms_cdb, 12, post_ms_buf, 16,
                           SCSI_IOCTL_DATA_IN, post_ms_sense, &post_ms_st);
                 if (post_ms_st == 0) {
-                    printf("[LD]   RB 0xB0+0x0E20 post-MS: [%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X]\n",
-                           post_ms_buf[0],post_ms_buf[1],post_ms_buf[2],post_ms_buf[3],
-                           post_ms_buf[4],post_ms_buf[5],post_ms_buf[6],post_ms_buf[7],
-                           post_ms_buf[8],post_ms_buf[9],post_ms_buf[10],post_ms_buf[11],
-                           post_ms_buf[12],post_ms_buf[13],post_ms_buf[14],post_ms_buf[15]);
-                    /* Compare with pre-MS values in slot_buf */
                     int ptrs_changed = (memcmp(post_ms_buf, slot_buf, 16) != 0);
-                    printf("[LD]   Handler ptrs %s after MODE SELECT.\n",
-                           ptrs_changed ? "CHANGED ✓ — microcode loaded" : "UNCHANGED — microcode did not load");
-                    if (!ptrs_changed) {
-                        printf("[LD]   Skipping WB patch — no microcode in RAM, would crash drive.\n");
-                        goto pre_cutoff_failed;
-                    }
-                } else {
-                    printf("[LD]   RB 0xB0+0x0E20 post-MS: FAIL (SK=%02X ASC=%02X) — cannot verify, proceeding\n",
-                           post_ms_sense[2]&0x0F, post_ms_sense[12]);
+                    printf("[LD]   RB 0xB0+0x0E20 post-MS: [%02X%02X%02X%02X] ptrs %s\n",
+                           post_ms_buf[0],post_ms_buf[1],post_ms_buf[2],post_ms_buf[3],
+                           ptrs_changed ? "CHANGED ✓" : "unchanged");
                 }
             }
         }
@@ -4607,12 +4592,8 @@ static int libredrive_activate(void) {
         }
 
 pre_cutoff_failed:
-        printf("[LD]   Pre-cutoff MODE SELECT activation failed.\n");
-        printf("[LD]   Drive date says pre-cutoff but microcode did not activate.\n");
-        printf("[LD]   This can happen when the drive has post-cutoff protection despite\n");
-        printf("[LD]   reporting a pre-cutoff firmware date (mixed firmware / silently updated).\n");
-        printf("[LD]   Falling through to post-cutoff LOG SELECT path as fallback...\n\n");
-        goto fw106_logselect;
+        printf("[LD]   Pre-cutoff activation failed.\n\n");
+        return 1;
     } /* end pre-cutoff MODE SELECT path */
 
 fw106_logselect:

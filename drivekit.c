@@ -4202,13 +4202,28 @@ static int libredrive_activate(void) {
             Sleep(100);
 
             /* Re-read state to see if knock cleared it */
-            {
-                UCHAR sv2[4] = {0};
-                if (diag_read(0x92, 0x0d3c, sv2, 4) == 0)
-                    printf("[LD]   State after knock: %02X %02X %02X %02X "
-                           "(loaded=%u checked=%u result=%u)\n",
-                           sv2[0],sv2[1],sv2[2],sv2[3],
-                           sv2[0]&1,(sv2[0]>>1)&1,(sv2[0]>>2)&1);
+            UCHAR sv2[4] = {0};
+            if (diag_read(0x92, 0x0d3c, sv2, 4) == 0) {
+                printf("[LD]   State after knock: %02X %02X %02X %02X "
+                       "(loaded=%u checked=%u result=%u)\n",
+                       sv2[0],sv2[1],sv2[2],sv2[3],
+                       sv2[0]&1,(sv2[0]>>1)&1,(sv2[0]>>2)&1);
+                /* If state is still non-zero, try writing 0x00 directly to clear it.
+                   The state machine at 0x0d3c is in CPU high-RAM (selector 0x92).
+                   Direct write may allow MODE SELECT to proceed. */
+                if (sv2[0] != 0x00) {
+                    UCHAR zero4[4] = {0,0,0,0};
+                    int wr_st = diag_write(0x92, 0x0d3c, zero4, 4);
+                    printf("[LD]   Direct state reset (WB 0x92 @ 0x0d3c = 0x00): %s\n",
+                           wr_st == 0 ? "GOOD" : "FAIL (may need power-cycle)");
+                    if (wr_st == 0) {
+                        Sleep(50);
+                        UCHAR sv3[4] = {0};
+                        diag_read(0x92, 0x0d3c, sv3, 4);
+                        printf("[LD]   State after direct reset: %02X %02X %02X %02X\n",
+                               sv3[0],sv3[1],sv3[2],sv3[3]);
+                    }
+                }
             }
         }
 
@@ -4236,21 +4251,42 @@ static int libredrive_activate(void) {
         }
 
         /* Step 3: MODE SELECT(10) with 0x4E0-byte microcode blob.
-           CDB: 55 10 00 00 00 00 00 04 E0 00  (PF=1, param_list_length=0x04E0) */
+           CDB: 55 10 00 00 00 00 00 04 E0 00  (PF=1, param_list_length=0x04E0)
+           Try PF=1 first (MakeMKV's exact CDB), then fall back to PF=0 if rejected
+           with ASC=26 (invalid field in parameter list — may be header validation). */
         {
-            UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xE0, 0x00};
+            int ms_st = -1;
             UCHAR ms_sense[SENSE_SIZE] = {0};
-            int   ms_st = 0;
-            send_scsi(g_hDrive, ms_cdb, 10,
-                      (UCHAR *)ms_id69_blob, sizeof(ms_id69_blob),
-                      SCSI_IOCTL_DATA_OUT, ms_sense, &ms_st);
-            printf("[LD]   MODE SELECT(10) microcode blob (0x4E0 bytes): %s",
-                   ms_st == 0 ? "GOOD" : "FAIL");
-            if (ms_st) printf(" (SK=%02X ASC=%02X ASCQ=%02X)",
-                              ms_sense[2]&0x0F, ms_sense[12], ms_sense[13]);
-            printf("\n");
+            /* Attempt 1: PF=1 (exact MakeMKV CDB) */
+            {
+                UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xE0, 0x00};
+                memset(ms_sense, 0, SENSE_SIZE); ms_st = 0;
+                send_scsi(g_hDrive, ms_cdb, 10,
+                          (UCHAR *)ms_id69_blob, sizeof(ms_id69_blob),
+                          SCSI_IOCTL_DATA_OUT, ms_sense, &ms_st);
+                printf("[LD]   MODE SELECT(10) PF=1 (0x4E0 bytes): %s",
+                       ms_st == 0 ? "GOOD" : "FAIL");
+                if (ms_st) printf(" (SK=%02X ASC=%02X ASCQ=%02X)",
+                                  ms_sense[2]&0x0F, ms_sense[12], ms_sense[13]);
+                printf("\n");
+            }
+            /* Attempt 2: PF=0 (vendor-specific format, skips standard header check) */
+            if (ms_st != 0 && (ms_sense[2]&0x0F)==0x05 && ms_sense[12]==0x26) {
+                Sleep(50);
+                UCHAR ms_cdb2[10] = {0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xE0, 0x00};
+                memset(ms_sense, 0, SENSE_SIZE); ms_st = 0;
+                send_scsi(g_hDrive, ms_cdb2, 10,
+                          (UCHAR *)ms_id69_blob, sizeof(ms_id69_blob),
+                          SCSI_IOCTL_DATA_OUT, ms_sense, &ms_st);
+                printf("[LD]   MODE SELECT(10) PF=0 retry: %s",
+                       ms_st == 0 ? "GOOD" : "FAIL");
+                if (ms_st) printf(" (SK=%02X ASC=%02X ASCQ=%02X)",
+                                  ms_sense[2]&0x0F, ms_sense[12], ms_sense[13]);
+                printf("\n");
+            }
             if (ms_st != 0) {
-                printf("[LD]   MODE SELECT rejected — fw version mismatch or not ready.\n\n");
+                printf("[LD]   MODE SELECT rejected — blob may not match this fw build.\n");
+                printf("[LD]   Try power-cycling the drive (full power-off, not USB reconnect).\n\n");
                 goto id69_ms_failed;
             }
             Sleep(100);

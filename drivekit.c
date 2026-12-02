@@ -5105,17 +5105,17 @@ fw106_logselect:
 
             int sram_hook_active = 0; /* set by SRAM scan below; used in stage-1 check */
 
-            /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → 1B 00 60 7A ----
-               PCAPNG EXACT: MakeMKV EPB#306 WB trigger OUT data = 1B 00 60 7A.
-               This value = first 4 bytes of the USB packet header (URB ID prefix).
-               For SCSI ioctl (non-USB context), we use this same value as a fixed
-               trigger since the blob stub likely just checks AA82 != firmware default.
+            /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → 00 A1 03 E4 ----
+               PCAPNG EXACT: MakeMKV EPB#307 CBW + EPB#309 data OUT = 00 A1 03 E4.
+               Earlier analysis mistook the URB ID bytes (1B 00 60 7A) for the payload.
+               The actual 4-byte SCSI data written to RAM[0xAA82] is 00 A1 03 E4
+               (EPB#309, offset 27, 4 bytes: 00 a1 03 e4).
                RAM[0xAA82] before LOG SELECT = 00 5C 04 C6 (firmware default).
-               Writing 1B 00 60 7A signals the stub to install its hooks.
+               Writing 00 A1 03 E4 signals the stub to install its hooks.
                Note: only ONE WB trigger in MakeMKV's sequence (between stage-1 and
                stage-2). No second trigger after stage-2. */
             {
-                UCHAR trig_data[4] = {0x1B, 0x00, 0x60, 0x7A};  /* pcapng-exact: 1B 00 60 7A from EPB#306 */
+                UCHAR trig_data[4] = {0x00, 0xA1, 0x03, 0xE4};  /* pcapng-exact: EPB#309 data = 00 A1 03 E4 */
                 UCHAR trig_cdb[10] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00};
                 UCHAR trig_sense[SENSE_SIZE] = {0};
                 int   trig_st = 0;
@@ -5127,7 +5127,7 @@ fw106_logselect:
                        ls_st_saved == 0 ? "GOOD" : "FAIL");
                 if (ls_st_saved) printf(" (SK=%02X ASC=%02X)", ls_sense_saved[2]&0x0F, ls_sense_saved[12]);
                 printf("\n");
-                printf("[LD]   WRITE BUFFER trigger (3B 02 93 00 AA 82 → 1B00607A): %s",
+                printf("[LD]   WRITE BUFFER trigger (3B 02 93 00 AA 82 → 00A103E4): %s",
                        trig_st == 0 ? "GOOD" : "FAIL");
                 if (trig_st) printf(" (SK=%02X ASC=%02X)", trig_sense[2]&0x0F, trig_sense[12]);
                 printf("\n");
@@ -5227,16 +5227,16 @@ fw106_logselect:
                 if (post_aa82_st == 0) {
                     printf("%02X %02X %02X %02X",
                            post_aa82_buf[0],post_aa82_buf[1],post_aa82_buf[2],post_aa82_buf[3]);
-                    /* Trigger landed = AA82 now holds our written value (1B 00 60 7A) */
-                    int trig_ok = (post_aa82_buf[0]==0x1B && post_aa82_buf[1]==0x00 &&
-                                   post_aa82_buf[2]==0x60 && post_aa82_buf[3]==0x7A);
+                    /* Trigger landed = AA82 now holds our written value (00 A1 03 E4) */
+                    int trig_ok = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0xA1 &&
+                                   post_aa82_buf[2]==0x03 && post_aa82_buf[3]==0xE4);
                     /* If AA82 was zeroed by the stub, that means the stub read it and consumed it */
                     int trig_consumed = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0x00 &&
                                         post_aa82_buf[2]==0x00 && post_aa82_buf[3]==0x00);
                     /* Firmware default = 00 5C 04 C6 — trigger didn't land */
                     int trig_default = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0x5C &&
                                         post_aa82_buf[2]==0x04 && post_aa82_buf[3]==0xC6);
-                    printf(" %s\n", trig_ok       ? "← trigger LANDED ✓ (1B 00 60 7A written)" :
+                    printf(" %s\n", trig_ok       ? "← trigger LANDED ✓ (00 A1 03 E4 written)" :
                                     trig_consumed  ? "← ZEROED by stub ✓ (stub consumed trigger!)" :
                                     trig_default   ? "← FIRMWARE DEFAULT (trigger did not land!)" :
                                                      "← unexpected value");

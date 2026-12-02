@@ -5302,40 +5302,48 @@ fw106_logselect:
                     {
                         int active = 0;
                         /* Try offset 0x120200 first (pcapng), then 0x000000, 0x120220 */
+                        /* Hook intercepts ALL 0x77 reads and returns SK=05 ASC=24.
+                           RB 0x77 → AA 0B E0 FF only for the correct {offset, len} pair.
+                           Try with len=256 (0x100) as pcapng may have used that length.
+                           Also try completely different offsets to find the magic one. */
                         static const struct { DWORD off; int len; const char *lbl; } rb77_probes[] = {
-                            { 0x120200, 4,  "0x120200 len=4 (pcapng)" },
-                            { 0x000000, 4,  "0x000000 len=4" },
-                            { 0x000000, 36, "0x000000 len=36 (check [32..35])" },
-                            { 0x120220, 4,  "0x120220 len=4" },
-                            { 0x120000, 4,  "0x120000 len=4" },
+                            { 0x120200, 256, "0x120200 len=256 (pcapng len?)" },
+                            { 0x120200, 4,   "0x120200 len=4" },
+                            { 0x000000, 4,   "0x000000 len=4" },
+                            { 0x000004, 4,   "0x000004 len=4" },
+                            { 0x000100, 4,   "0x000100 len=4" },
+                            { 0x000200, 4,   "0x000200 len=4" },
+                            { 0x120100, 4,   "0x120100 len=4" },
+                            { 0x120300, 4,   "0x120300 len=4" },
+                            { 0x121200, 4,   "0x121200 len=4" },
+                            { 0x122000, 4,   "0x122000 len=4" },
+                            { 0x200000, 4,   "0x200000 len=4" },
+                            { 0x000020, 4,   "0x000020 len=4" },
                         };
                         int np = (int)(sizeof(rb77_probes)/sizeof(rb77_probes[0]));
                         printf("[LD]   RB 0x77 — probing multiple offsets:\n");
                         fflush(stdout);
                         for (int pi = 0; pi < np && !active; pi++) {
-                            UCHAR rb77_buf[36] = {0};
+                            UCHAR rb77_buf[256] = {0};
                             UCHAR rb77_sense[SENSE_SIZE] = {0};
+                            int reqlen = rb77_probes[pi].len;
+                            if (reqlen > 256) reqlen = 256;
                             int   rb77_st = rb_data(0x77, rb77_probes[pi].off,
-                                                    rb77_buf, rb77_probes[pi].len,
+                                                    rb77_buf, reqlen,
                                                     rb77_sense);
                             printf("[LD]     %s: st=%d", rb77_probes[pi].lbl, rb77_st);
                             if (rb77_st == 0) {
                                 printf(" [");
-                                int show = rb77_probes[pi].len < 8 ? rb77_probes[pi].len : 8;
+                                int show = reqlen < 16 ? reqlen : 16;
                                 for (int di=0;di<show;di++) printf("%02X ",rb77_buf[di]);
                                 printf("]");
-                                /* Check buf[0..3] */
-                                if (rb77_buf[0]==0xAA&&rb77_buf[1]==0x0B&&
-                                    rb77_buf[2]==0xE0&&rb77_buf[3]==0xFF) {
-                                    printf(" ← AA0BE0FF [0..3] ACTIVE ✓");
-                                    active = 1;
-                                }
-                                /* Check buf[32..35] for 36-byte read */
-                                if (!active && rb77_probes[pi].len >= 36 &&
-                                    rb77_buf[32]==0xAA&&rb77_buf[33]==0x0B&&
-                                    rb77_buf[34]==0xE0&&rb77_buf[35]==0xFF) {
-                                    printf(" ← AA0BE0FF [32..35] ACTIVE ✓");
-                                    active = 1;
+                                /* Scan all 4-byte windows for AA 0B E0 FF */
+                                for (int di=0; di+3 < reqlen && !active; di++) {
+                                    if (rb77_buf[di]==0xAA&&rb77_buf[di+1]==0x0B&&
+                                        rb77_buf[di+2]==0xE0&&rb77_buf[di+3]==0xFF) {
+                                        printf(" ← AA0BE0FF at [%d] ACTIVE ✓", di);
+                                        active = 1;
+                                    }
                                 }
                             } else {
                                 printf(" SK=%02X ASC=%02X", rb77_sense[2]&0x0F, rb77_sense[12]);
@@ -5343,15 +5351,15 @@ fw106_logselect:
                             printf("\n"); fflush(stdout);
                             Sleep(100);
                         }
-                        /* Also dump full RB 0x77 @ 0x120200 len=36 for inspection */
+                        /* Dump RB 0x77 @ offset 0 len=256 — if hook returns data, show it all */
                         {
-                            UCHAR d77[36]={0}; UCHAR d77s[SENSE_SIZE]={0};
-                            int d77st = rb_data(0x77,0x120200,d77,36,d77s);
-                            printf("[LD]   RB 0x77 @ 0x120200 len=36 raw: st=%d\n",d77st);
+                            UCHAR d77[256]={0}; UCHAR d77s[SENSE_SIZE]={0};
+                            int d77st = rb_data(0x77,0x000000,d77,256,d77s);
+                            printf("[LD]   RB 0x77 @ 0x000000 len=256 raw: st=%d\n",d77st);
                             if (d77st==0) {
-                                for(int bi=0;bi<36;bi+=16){
+                                for(int bi=0;bi<256;bi+=16){
                                     printf("[LD]     %02X: ",bi);
-                                    for(int bj=0;bj<16&&bi+bj<36;bj++) printf("%02X ",d77[bi+bj]);
+                                    for(int bj=0;bj<16&&bi+bj<256;bj++) printf("%02X ",d77[bi+bj]);
                                     printf("\n");
                                 }
                             } else printf("[LD]     SK=%02X ASC=%02X\n",d77s[2]&0x0F,d77s[12]);

@@ -4717,6 +4717,51 @@ fw106_logselect:
           17. RD_BUF 0x77 @ 0x120200, len 4            (verify: AA 0B E0 FF) */
     {
 
+        /* ---- Disc spin-up: required before LOG SELECT blob will execute ----
+           In the pcapng, MakeMKV had already done GET CONFIGURATION + disc init
+           and there is a 46-second gap between RB F1 and LOG SELECT — that is
+           the drive spinning up to full speed. Pioneer firmware validates disc
+           spin state before executing LOG SELECT page 0x04 microcode.
+           Without a spinning disc, LOG SELECT returns GOOD but blob silently discards.
+
+           Evidence: RD_BUF 0xB0 @ 0x000004 fails in our session (drive not ready)
+           but succeeds in the pcapng session (disc already initialized+spinning).
+
+           Fix: START STOP UNIT (spin up), then READ a few sectors to confirm
+           the drive is at speed, then proceed with the knock + activation. */
+        {
+            /* START STOP UNIT: 1B 00 00 00 03 00 — LoEj=1, Start=1 → spin up */
+            UCHAR ssu_cdb[6] = {0x1B,0x00,0x00,0x00,0x03,0x00};
+            UCHAR ssu_sense[SENSE_SIZE] = {0};
+            int   ssu_st = 0;
+            send_scsi(g_hDrive, ssu_cdb, 6, NULL, 0,
+                      SCSI_IOCTL_DATA_OUT, ssu_sense, &ssu_st);
+            printf("[LD]   START STOP UNIT (spin up): %s",
+                   ssu_st == 0 ? "GOOD" : "FAIL");
+            if (ssu_st) printf(" (SK=%02X ASC=%02X)", ssu_sense[2]&0x0F, ssu_sense[12]);
+            printf("\n");
+            /* Give drive time to spin up — the pcapng shows ~46s of disc activity
+               before LOG SELECT; we wait 15s here then confirm with READ(10). */
+            printf("[LD]   Waiting 15s for disc to reach speed...\n");
+            fflush(stdout);
+            Sleep(15000);
+
+            /* READ(10) sector 0, 1 block — forces disc to spin up and confirms ready */
+            UCHAR rd_cdb[10] = {0x28,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00};
+            UCHAR rd_buf[2048] = {0};
+            UCHAR rd_sense[SENSE_SIZE] = {0};
+            int   rd_st = 0;
+            send_scsi(g_hDrive, rd_cdb, 10, rd_buf, 2048,
+                      SCSI_IOCTL_DATA_IN, rd_sense, &rd_st);
+            printf("[LD]   READ(10) sector 0 (spin confirm): %s",
+                   rd_st == 0 ? "GOOD" : "FAIL");
+            if (rd_st) printf(" (SK=%02X ASC=%02X — may be encrypted, OK)",
+                              rd_sense[2]&0x0F, rd_sense[12]);
+            printf("\n");
+            /* Short additional wait for drive to stabilize at speed */
+            Sleep(2000);
+        }
+
         /* ---- Pre-knock step A: READ BUFFER 0xF1 @ 0x000000, len 48 ---- */
         {
             UCHAR f1a_cdb[12] = {0x3C,0x02,0xF1,0x00,0x00,0x00,0x00,0x00,0x30,0x00,0x00,0x00};

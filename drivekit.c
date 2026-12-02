@@ -4883,6 +4883,57 @@ fw106_logselect:
             Sleep(20);
         }
 
+        /* ---- Step 2b: READ BUFFER 0xB0 @ offset 0x100000 (hwdump post-cutoff base) ----
+           On post-cutoff drives 0x500000 is flash metadata; 0x100000 is where the H8S
+           machine code / dispatch table lives (hwdump B0DUMPFW_B0_BASE = 0x100000).
+           Read 164 bytes and show first 32 as quick sanity.  Also try 0x000000 (pre-cutoff
+           base) in case B0 at 0x500000 was an alias. */
+        {
+            /* 0x100000 — post-cutoff dispatch table region */
+            UCHAR b0_100_cdb[10] = {0x3C,0x02,0xB0,0x10,0x00,0x00,0x00,0x00,0xA4,0x00};
+            UCHAR b0_100_buf[0xA4] = {0};
+            UCHAR b0_100_sense[SENSE_SIZE] = {0};
+            int   b0_100_st = 0;
+            send_scsi(g_hDrive, b0_100_cdb, 10, b0_100_buf, 0xA4,
+                      SCSI_IOCTL_DATA_IN, b0_100_sense, &b0_100_st);
+            printf("[LD]   RB 0xB0 @ 0x100000 (hwdump base): %s\n",
+                   b0_100_st == 0 ? "GOOD" : "FAIL");
+            if (b0_100_st == 0) {
+                for (int bi = 0; bi < 0x20 && bi < 0xA4; bi += 16) {
+                    printf("[LD]     %06X: ", 0x100000 + bi);
+                    for (int bj = 0; bj < 16 && bi+bj < 0x20; bj++)
+                        printf("%02X ", b0_100_buf[bi+bj]);
+                    printf("\n");
+                }
+            } else {
+                printf("[LD]     (SK=%02X ASC=%02X)\n",
+                       b0_100_sense[2]&0x0F, b0_100_sense[12]);
+            }
+            Sleep(20);
+
+            /* 0x000000 — pre-cutoff base (also the pcapng op 32 target) */
+            UCHAR b0_000_cdb[10] = {0x3C,0x02,0xB0,0x00,0x00,0x00,0x00,0x00,0xA4,0x00};
+            UCHAR b0_000_buf[0xA4] = {0};
+            UCHAR b0_000_sense[SENSE_SIZE] = {0};
+            int   b0_000_st = 0;
+            send_scsi(g_hDrive, b0_000_cdb, 10, b0_000_buf, 0xA4,
+                      SCSI_IOCTL_DATA_IN, b0_000_sense, &b0_000_st);
+            printf("[LD]   RB 0xB0 @ 0x000000 (pre-cutoff base): %s\n",
+                   b0_000_st == 0 ? "GOOD" : "FAIL");
+            if (b0_000_st == 0) {
+                for (int bi = 0; bi < 0x20 && bi < 0xA4; bi += 16) {
+                    printf("[LD]     %06X: ", bi);
+                    for (int bj = 0; bj < 16 && bi+bj < 0x20; bj++)
+                        printf("%02X ", b0_000_buf[bi+bj]);
+                    printf("\n");
+                }
+            } else {
+                printf("[LD]     (SK=%02X ASC=%02X)\n",
+                       b0_000_sense[2]&0x0F, b0_000_sense[12]);
+            }
+            Sleep(20);
+        }
+
         /* ---- Step 3: READ BUFFER 0x93 @ 0x3C4EEC — guard check ----
            pcapng op 36: 3C 02 93 3C 4E EC 00 00 04 00 00 00
            Returns CC D4 CC CC before LOG SELECT (drive ready to accept patch). */
@@ -4932,6 +4983,57 @@ fw106_logselect:
                 Sleep(8000);
             }
 
+            /* ---- PRE-LOG SELECT DIAGNOSTICS ----
+               Read RAM[0xAA82] before LOG SELECT to check for stale trigger value.
+               Read RAM[0xA10000] baseline (should be unmodified — not blob data yet).
+               Then CLEAR RAM[0xAA82] by writing zeros — if blob1 starts polling
+               immediately on execute and finds stale 0x00A103E4, it crashes. */
+            {
+                /* Read RAM[0xAA82] via RD_BUF 0x93 @ 0x00AA82, 4 bytes */
+                UCHAR pre_aa82_cdb[12] = {0x3C,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
+                UCHAR pre_aa82_buf[4] = {0};
+                UCHAR pre_aa82_sense[SENSE_SIZE] = {0};
+                int   pre_aa82_st = 0;
+                send_scsi(g_hDrive, pre_aa82_cdb, 12, pre_aa82_buf, 4,
+                          SCSI_IOCTL_DATA_IN, pre_aa82_sense, &pre_aa82_st);
+                printf("[LD]   DIAG: RAM[0xAA82] before LOG SELECT: ");
+                if (pre_aa82_st == 0)
+                    printf("%02X %02X %02X %02X\n",
+                           pre_aa82_buf[0],pre_aa82_buf[1],pre_aa82_buf[2],pre_aa82_buf[3]);
+                else
+                    printf("FAIL (SK=%02X ASC=%02X)\n",
+                           pre_aa82_sense[2]&0x0F, pre_aa82_sense[12]);
+
+                /* Clear RAM[0xAA82] — write 00 00 00 00 to avoid stale trigger */
+                UCHAR clr_cdb[10] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00};
+                UCHAR clr_data[4] = {0x00,0x00,0x00,0x00};
+                UCHAR clr_sense[SENSE_SIZE] = {0};
+                int   clr_st = 0;
+                send_scsi(g_hDrive, clr_cdb, 10, clr_data, 4,
+                          SCSI_IOCTL_DATA_OUT, clr_sense, &clr_st);
+                printf("[LD]   DIAG: Clear RAM[0xAA82]: %s",
+                       clr_st==0?"GOOD":"FAIL");
+                if (clr_st) printf(" (SK=%02X ASC=%02X)", clr_sense[2]&0x0F, clr_sense[12]);
+                printf("\n");
+
+                /* Read RAM[0xA10000] baseline — expected bytes if blob loaded: 04 FE 00 00 */
+                UCHAR pre_a1_cdb[12] = {0x3C,0x02,0x93,0x00,0xA1,0x00,0x00,0x00,0x10,0x00,0x00,0x00};
+                UCHAR pre_a1_buf[16] = {0};
+                UCHAR pre_a1_sense[SENSE_SIZE] = {0};
+                int   pre_a1_st = 0;
+                send_scsi(g_hDrive, pre_a1_cdb, 12, pre_a1_buf, 16,
+                          SCSI_IOCTL_DATA_IN, pre_a1_sense, &pre_a1_st);
+                printf("[LD]   DIAG: RAM[0xA10000..F] before LOG SELECT: ");
+                if (pre_a1_st == 0) {
+                    for (int di=0;di<16;di++) printf("%02X ",pre_a1_buf[di]);
+                    printf("\n");
+                } else {
+                    printf("FAIL (SK=%02X ASC=%02X)\n",
+                           pre_a1_sense[2]&0x0F, pre_a1_sense[12]);
+                }
+                Sleep(50);
+            }
+
             /* ---- Stage 1: LOG SELECT 0x500 (logsel_xd07u_1_06, starts 04 FE) ----
                CDB: 4C 00 00 00 00 00 00 05 00 00 00 00 */
             {
@@ -4951,9 +5053,30 @@ fw106_logselect:
                 Sleep(100);
             }
 
-            /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → 00A103E4 ----
-               10-byte CDB (not 12). Patches dispatch table pointer at drive RAM 0xAA82
-               to point to our hook at 0x00A103E4. */
+            /* ---- POST-LOG SELECT DIAGNOSTIC: verify blob loaded into RAM ----
+               Read RAM[0xA10000] after LOG SELECT.
+               If blob1 is in drive RAM: should return 04 FE 00 00 00 00 00 00 C0 00...
+               If NOT loaded: returns same zeros/garbage as baseline above. */
+            {
+                UCHAR post_a1_cdb[12] = {0x3C,0x02,0x93,0x00,0xA1,0x00,0x00,0x00,0x10,0x00,0x00,0x00};
+                UCHAR post_a1_buf[16] = {0};
+                UCHAR post_a1_sense[SENSE_SIZE] = {0};
+                int   post_a1_st = 0;
+                send_scsi(g_hDrive, post_a1_cdb, 12, post_a1_buf, 16,
+                          SCSI_IOCTL_DATA_IN, post_a1_sense, &post_a1_st);
+                printf("[LD]   DIAG: RAM[0xA10000..F] AFTER LOG SELECT: ");
+                if (post_a1_st == 0) {
+                    for (int di=0;di<16;di++) printf("%02X ",post_a1_buf[di]);
+                    int blob_loaded = (post_a1_buf[0]==0x04 && post_a1_buf[1]==0xFE);
+                    printf("← blob %s\n", blob_loaded ? "LOADED ✓" : "NOT loaded (zeros/garbage)");
+                } else {
+                    printf("FAIL (SK=%02X ASC=%02X)\n",
+                           post_a1_sense[2]&0x0F, post_a1_sense[12]);
+                }
+                Sleep(50);
+            }
+
+            /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → 00A103E4 ---- */
             {
                 UCHAR trig_data[4] = {0x00, 0xA1, 0x03, 0xE4};
                 UCHAR trig_cdb[10] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00};
@@ -4966,6 +5089,25 @@ fw106_logselect:
                        trig_st == 0 ? "GOOD" : "FAIL");
                 if (trig_st) printf(" (SK=%02X ASC=%02X)", trig_sense[2]&0x0F, trig_sense[12]);
                 printf("\n");
+
+                /* Read back RAM[0xAA82] to confirm WB trigger actually wrote there */
+                UCHAR post_aa82_cdb[12] = {0x3C,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
+                UCHAR post_aa82_buf[4] = {0};
+                UCHAR post_aa82_sense[SENSE_SIZE] = {0};
+                int   post_aa82_st = 0;
+                send_scsi(g_hDrive, post_aa82_cdb, 12, post_aa82_buf, 4,
+                          SCSI_IOCTL_DATA_IN, post_aa82_sense, &post_aa82_st);
+                printf("[LD]   DIAG: RAM[0xAA82] after WB trigger: ");
+                if (post_aa82_st == 0) {
+                    printf("%02X %02X %02X %02X",
+                           post_aa82_buf[0],post_aa82_buf[1],post_aa82_buf[2],post_aa82_buf[3]);
+                    int trig_ok = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0xA1 &&
+                                   post_aa82_buf[2]==0x03 && post_aa82_buf[3]==0xE4);
+                    printf(" %s\n", trig_ok ? "← trigger LANDED ✓" : "← trigger DID NOT LAND");
+                } else {
+                    printf("FAIL (SK=%02X ASC=%02X)\n",
+                           post_aa82_sense[2]&0x0F, post_aa82_sense[12]);
+                }
                 Sleep(100);
             }
 

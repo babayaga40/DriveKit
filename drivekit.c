@@ -5401,6 +5401,21 @@ fw106_logselect:
                         Sleep(200);
                     }
 
+                    /* GET_EVENT STATUS NOTIFICATION — pcapng EPB#363, right after stage-2.
+                       MakeMKV sends this before the first READ. The stage-2 hook may need
+                       this to finalize its installation before the drive can respond to
+                       READ commands. Without it the drive hangs on the first READ. */
+                    {
+                        UCHAR ge_cdb[10] = {0x4A,0x01,0x00,0x00,0x5A,0x00,0x00,0x00,0x08,0x00};
+                        UCHAR ge_buf[8] = {0};
+                        UCHAR ge_sense[SENSE_SIZE] = {0};
+                        int   ge_st = 0;
+                        send_scsi(g_hDrive, ge_cdb, 10, ge_buf, 8,
+                                  SCSI_IOCTL_DATA_IN, ge_sense, &ge_st);
+                        printf("[LD]   GET_EVENT (post-stage-2): %s\n",
+                               ge_st==0 ? "GOOD" : "FAIL");
+                    }
+
                     /* RB 0x77 — activation confirm.
                        Probe multiple offsets; SK=05 ASC=24 on all means hook is
                        intercepting 0x77 (stage-2 running) but we have wrong offset.
@@ -6221,6 +6236,30 @@ static int cmd_ripuhd(void) {
             return 1;
         }
         printf("    Continuing with --force.\n\n");
+    }
+
+    /* Probe reads — pcapng shows MakeMKV reads LBA=0 three times and LBA=512 once
+       immediately after stage-2 activation (EPBs #371,377,383,389). These may be
+       required to trigger the hook's decryption path. Send them before settle/TUR
+       to avoid the drive hanging waiting for these commands. */
+    {
+        UCHAR probe_buf[2048] = {0};
+        UCHAR probe_sense[SENSE_SIZE] = {0};
+        int   probe_st = 0;
+        UINT32 probe_lbas[4] = {0, 512, 0, 0};
+        int pi;
+        printf("  Settle    : sending probe reads (LBA 0,512,0,0)...\n");
+        fflush(stdout);
+        for (pi = 0; pi < 4; pi++) {
+            UCHAR pr[10] = {0x28,0x00,
+                            (UCHAR)(probe_lbas[pi]>>24),(UCHAR)(probe_lbas[pi]>>16),
+                            (UCHAR)(probe_lbas[pi]>>8), (UCHAR)(probe_lbas[pi]),
+                            0x00,0x00,0x01,0x00};
+            memset(probe_sense, 0, sizeof(probe_sense));
+            probe_st = 0;
+            send_scsi(g_hDrive, pr, 10, probe_buf, 2048,
+                      SCSI_IOCTL_DATA_IN, probe_sense, &probe_st);
+        }
     }
 
     /* Post-activation settle: wait for drive to reinitialize after LibreDrive

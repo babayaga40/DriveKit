@@ -3733,7 +3733,7 @@ static int diag_write(UCHAR selector, DWORD addr, const UCHAR *data, UCHAR len) 
    Captured from MakeMKV USB traffic. Plaintext H8S/2600 machine code.
    LS1 (0x500): stub patching firmware dispatch table at 0x00A100FE
    LS2 (0x730): full LibreDrive engine loaded at 0x00A103E4 in drive RAM */
-static const UCHAR logsel_xd07u_1_06[0x500] = {
+static const UCHAR logsel_xd07u_1_06[0x501] = { /* [0]=0x50 length prefix; real blob at [1..0x500] */
     /* Exact 0x500-byte LOG SELECT #1 payload from MakeMKV USB capture.
     NO framing header — this is the raw SCSI data transfer content. */
     0x04,0xfe,0x00,0x00,0x00,0x00,0x00,0x00,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
@@ -3818,7 +3818,7 @@ static const UCHAR logsel_xd07u_1_06[0x500] = {
     0x20,0x6f,0x6e,0x6c,0x79,0x2e,0x0d,0x0a,0x0d,0x0a,0x0d,0x0a,0x0d,0x0a,0x0d,0x0a,
 };
 
-static const UCHAR logsel2_xd07u_1_06[0x730] = {
+static const UCHAR logsel2_xd07u_1_06[0x731] = { /* [0]=0x73 length prefix; real blob at [1..0x730] */
     /* Exact 0x730-byte LOG SELECT #2 payload from MakeMKV USB capture.
     NO framing header — this is the raw SCSI data transfer content. */
     0x07,0x2e,0x00,0x00,0x00,0x00,0x00,0x00,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
@@ -5044,78 +5044,20 @@ fw106_logselect:
                 UCHAR ls_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
                 UCHAR ls_sense[SENSE_SIZE] = {0};
                 int   ls_st = 0;
+                /* logsel_xd07u_1_06[0] = 0x50 is a length prefix byte, NOT part of the blob.
+                   The actual 0x500-byte blob starts at [1] with 04 FE 00 00...
+                   Send from [1], length 0x500. */
                 printf("[LD]   Blob1[0..3]: %02X %02X %02X %02X (should be 04 FE 00 00)\n",
-                       logsel_xd07u_1_06[0], logsel_xd07u_1_06[1],
-                       logsel_xd07u_1_06[2], logsel_xd07u_1_06[3]);
+                       logsel_xd07u_1_06[1], logsel_xd07u_1_06[2],
+                       logsel_xd07u_1_06[3], logsel_xd07u_1_06[4]);
                 send_scsi(g_hDrive, ls_cdb, 12,
-                          (UCHAR *)logsel_xd07u_1_06, 0x500,
+                          (UCHAR *)logsel_xd07u_1_06 + 1, 0x500,
                           SCSI_IOCTL_DATA_OUT, ls_sense, &ls_st);
                 printf("[LD]   LOG SELECT stage-1 (0x500 bytes, 04 FE): %s",
                        ls_st == 0 ? "GOOD" : "FAIL");
                 if (ls_st) printf(" (SK=%02X ASC=%02X)", ls_sense[2]&0x0F, ls_sense[12]);
                 printf("\n");
-                Sleep(100);
-            }
-
-            /* ---- POST-LOG SELECT DIAGNOSTIC: scan for blob load address ----
-               Blob header is 04 FE 00 00 ... C0 00 00 00 — bytes [8..10] = C0 00 00
-               suggest destination 0xC00000 (H8S 24-bit big-endian address field).
-               Scan via both RB 0x93 (RAM) and RB 0xB0 (flash/RAM alias) at all
-               plausible load addresses. First hit with 04 FE is where it landed. */
-            {
-                /* Candidate addresses: blob header[8..10] = C0 00 00 → 0xC00000
-                   Also check 0xA10000 (prior guess), 0xA00000, 0xAA0000 (near trigger),
-                   0x900000, 0xC00000, 0xC10000. */
-                static const struct { UCHAR hi; UCHAR mid; UCHAR lo; const char *label; } scan_addrs[] = {
-                    { 0xC0, 0x00, 0x00, "0xC00000 (blob hdr[8]=0xC0)" },
-                    { 0xC1, 0x00, 0x00, "0xC10000" },
-                    { 0xA1, 0x00, 0x00, "0xA10000" },
-                    { 0xA0, 0x00, 0x00, "0xA00000" },
-                    { 0xAA, 0x00, 0x00, "0xAA0000" },
-                    { 0x90, 0x00, 0x00, "0x900000" },
-                    { 0x91, 0x00, 0x00, "0x910000" },
-                };
-                int na = (int)(sizeof(scan_addrs)/sizeof(scan_addrs[0]));
-                printf("[LD]   Scanning for blob1 load address (RB 0x93)...\n");
-                for (int si = 0; si < na; si++) {
-                    UCHAR sc_cdb[12] = {0x3C,0x02,0x93,
-                        scan_addrs[si].hi, scan_addrs[si].mid, scan_addrs[si].lo,
-                        0x00,0x00,0x10,0x00,0x00,0x00};
-                    UCHAR sc_buf[16] = {0};
-                    UCHAR sc_sense[SENSE_SIZE] = {0};
-                    int   sc_st = 0;
-                    send_scsi(g_hDrive, sc_cdb, 12, sc_buf, 16,
-                              SCSI_IOCTL_DATA_IN, sc_sense, &sc_st);
-                    printf("[LD]     RB 0x93 @ %s: ", scan_addrs[si].label);
-                    if (sc_st == 0) {
-                        for (int di=0;di<8;di++) printf("%02X ",sc_buf[di]);
-                        int hit = (sc_buf[0]==0x04 && sc_buf[1]==0xFE);
-                        printf("%s\n", hit ? "← BLOB HERE ✓" : "");
-                    } else {
-                        printf("FAIL (SK=%02X ASC=%02X)\n", sc_sense[2]&0x0F, sc_sense[12]);
-                    }
-                }
-                /* Also try RB 0xB0 at 0xC00000 — maybe blob is DMA'd into flash-mapped area */
-                {
-                    UCHAR pb_cdb[10] = {0x3C,0x02,0xB0,0xC0,0x00,0x00,0x00,0x00,0x10,0x00};
-                    UCHAR pb_buf[16]={0}; UCHAR pb_sense[SENSE_SIZE]={0}; int pb_st=0;
-                    send_scsi(g_hDrive, pb_cdb, 10, pb_buf, 16,
-                              SCSI_IOCTL_DATA_IN, pb_sense, &pb_st);
-                    printf("[LD]     RB 0xB0 @ 0xC00000: ");
-                    if (pb_st==0) { for(int di=0;di<8;di++) printf("%02X ",pb_buf[di]); printf("\n"); }
-                    else printf("FAIL (SK=%02X ASC=%02X)\n", pb_sense[2]&0x0F, pb_sense[12]);
-                }
-                /* Blob hdr[8] unchanged check: re-read B0@0x100000 to see if it changed */
-                {
-                    UCHAR pb_cdb[10] = {0x3C,0x02,0xB0,0x10,0x00,0x00,0x00,0x00,0x10,0x00};
-                    UCHAR pb_buf[16]={0}; UCHAR pb_sense[SENSE_SIZE]={0}; int pb_st=0;
-                    send_scsi(g_hDrive, pb_cdb, 10, pb_buf, 16,
-                              SCSI_IOCTL_DATA_IN, pb_sense, &pb_st);
-                    printf("[LD]     RB 0xB0 @ 0x100000 (unchanged?): ");
-                    if (pb_st==0) { for(int di=0;di<16;di++) printf("%02X ",pb_buf[di]); printf("\n"); }
-                    else printf("FAIL\n");
-                }
-                Sleep(50);
+                Sleep(10); /* minimal delay — blob1 stub polls AA82 briefly; go straight to trigger */
             }
 
             /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → hook entry point ----
@@ -5298,14 +5240,14 @@ fw106_logselect:
                                              0x00,0x07,0x30,0x00,0x00,0x00};
                         UCHAR ls2_sense[SENSE_SIZE] = {0};
                         int   ls2_st = 0;
-                        /* logsel2_xd07u_1_06[0] = 0x07 — that IS the blob (07 2E type byte).
-                           NO leading prefix; send from [0], full 0x730 bytes.
-                           Previous bug: sent [1..] skipping the critical 0x07 type byte. */
+                        /* logsel2_xd07u_1_06[0] = 0x73 is a length prefix byte, NOT part of the blob.
+                           The actual 0x730-byte blob starts at [1] with 07 2E 00 00...
+                           Send from [1], length 0x730. */
                         printf("[LD]   Blob2[0..3]: %02X %02X %02X %02X (should be 07 2E 00 00)\n",
-                               logsel2_xd07u_1_06[0], logsel2_xd07u_1_06[1],
-                               logsel2_xd07u_1_06[2], logsel2_xd07u_1_06[3]);
+                               logsel2_xd07u_1_06[1], logsel2_xd07u_1_06[2],
+                               logsel2_xd07u_1_06[3], logsel2_xd07u_1_06[4]);
                         send_scsi(g_hDrive, ls2_cdb, 12,
-                                  (UCHAR*)logsel2_xd07u_1_06, 0x730,
+                                  (UCHAR*)logsel2_xd07u_1_06 + 1, 0x730,
                                   SCSI_IOCTL_DATA_OUT, ls2_sense, &ls2_st);
                         printf("[LD]   LOG SELECT stage-2 (0x730): %s",
                                ls2_st==0 ? "GOOD" : "FAIL");

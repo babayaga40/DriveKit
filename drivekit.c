@@ -4984,6 +4984,46 @@ fw106_logselect:
                 printf("\n");
             }
 
+            /* ---- Stage 2: LOG SELECT 0x730 (logsel2_xd07u_1_06, starts 07 2E) ----
+               Send the full engine blob now that the stage-1 hook is running.
+               Required for actual sector decryption (stage-1 alone can't rip). */
+            {
+                UCHAR ls2_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x07,0x30,0x00,0x00,0x00};
+                UCHAR ls2_sense[SENSE_SIZE] = {0};
+                int   ls2_st = 0;
+                send_scsi(g_hDrive, ls2_cdb, 12,
+                          (UCHAR *)logsel2_xd07u_1_06, sizeof(logsel2_xd07u_1_06),
+                          SCSI_IOCTL_DATA_OUT, ls2_sense, &ls2_st);
+                printf("[LD]   LOG SELECT stage-2 (0x730 bytes, 07 2E): %s",
+                       ls2_st == 0 ? "GOOD" : "FAIL");
+                if (ls2_st) printf(" (SK=%02X ASC=%02X)", ls2_sense[2]&0x0F, ls2_sense[12]);
+                printf("\n");
+                Sleep(100);
+            }
+
+            /* INQUIRY after stage-2 */
+            {
+                UCHAR inq_cdb[6] = {0x12,0x00,0x00,0x00,0x60,0x00};
+                UCHAR inq_buf[0x60] = {0};
+                UCHAR inq_sense[SENSE_SIZE] = {0};
+                int   inq_st = 0;
+                send_scsi(g_hDrive, inq_cdb, 6, inq_buf, 0x60,
+                          SCSI_IOCTL_DATA_IN, inq_sense, &inq_st);
+                Sleep(20);
+            }
+
+            /* RB 0x77 @ 0x120200 — verify stage-2 active (expect AA 0B E0 FF) */
+            {
+                UCHAR rb77_cdb[12] = {0x3C,0x02,0x77,0x12,0x02,0x00,0x00,0x00,0x04,0x00,0x00,0x00};
+                UCHAR rb77_buf[4]  = {0};
+                UCHAR rb77_sense[SENSE_SIZE] = {0};
+                int   rb77_st = 0;
+                send_scsi(g_hDrive, rb77_cdb, 12, rb77_buf, 4,
+                          SCSI_IOCTL_DATA_IN, rb77_sense, &rb77_st);
+                printf("[LD]   RB 0x77 @ 0x120200: %02X %02X %02X %02X\n",
+                       rb77_buf[0],rb77_buf[1],rb77_buf[2],rb77_buf[3]);
+            }
+
             printf("[LD] LibreDrive activated! (Pioneer MODE SELECT / FreeMKV hook)\n\n");
             return 0;
         }

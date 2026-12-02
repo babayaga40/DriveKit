@@ -4777,8 +4777,40 @@ fw106_logselect:
             Sleep(20);
         }
 
+            /* ---- Step 4a: INQUIRY (MakeMKV re-confirms drive model before patching) ----
+               Reference dumpxd07.c: INQUIRY + RB 0xF1 sent between guard and LOG SELECT,
+               followed by 8s wait for the drive's Renesas state machine to settle. */
+            {
+                UCHAR inq_cdb[6] = {0x12,0x00,0x00,0x00,0x60,0x00};
+                UCHAR inq_buf[0x60] = {0};
+                UCHAR inq_sense[SENSE_SIZE] = {0};
+                int   inq_st = 0;
+                send_scsi(g_hDrive, inq_cdb, 6, inq_buf, 0x60,
+                          SCSI_IOCTL_DATA_IN, inq_sense, &inq_st);
+                printf("[LD]   INQUIRY (pre-LOG SELECT): %s\n",
+                       inq_st == 0 ? "GOOD" : "FAIL");
+                Sleep(20);
+            }
+
+            /* ---- Step 4b: READ BUFFER 0xF1 (re-confirm kernel ID before patch) ---- */
+            {
+                UCHAR f1b_cdb[12] = {0x3C,0x02,0xF1,0x00,0x00,0x00,0x00,0x00,0x30,0x00,0x00,0x00};
+                UCHAR f1b_buf[0x30] = {0};
+                UCHAR f1b_sense[SENSE_SIZE] = {0};
+                int   f1b_st = 0;
+                send_scsi(g_hDrive, f1b_cdb, 12, f1b_buf, 0x30,
+                          SCSI_IOCTL_DATA_IN, f1b_sense, &f1b_st);
+                printf("[LD]   RB 0xF1 (kernel re-confirm): %s\n",
+                       f1b_st == 0 ? "GOOD" : "FAIL");
+                /* 8s wait HERE — after knock+guard+INQUIRY+RB0xF1, before LOG SELECT.
+                   Reference: "MakeMKV waits ~8s between this 0xF1 read and LOG SELECT #1."
+                   Drive's Renesas state machine needs to settle after the knock. */
+                printf("[LD]   Waiting 8s for drive to settle after knock...\n");
+                fflush(stdout);
+                Sleep(8000);
+            }
+
             /* ---- Stage 1: LOG SELECT 0x500 (logsel_xd07u_1_06, starts 04 FE) ----
-               pcapng confirmed order: 0x500 blob FIRST, then WB trigger, then 0x730 blob.
                CDB: 4C 00 00 00 00 00 00 05 00 00 00 00 */
             {
                 UCHAR ls_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
@@ -4794,20 +4826,18 @@ fw106_logselect:
                        ls_st == 0 ? "GOOD" : "FAIL");
                 if (ls_st) printf(" (SK=%02X ASC=%02X)", ls_sense[2]&0x0F, ls_sense[12]);
                 printf("\n");
-                printf("[LD]   Waiting 8s for microcode to initialize...\n");
-                Sleep(8000);  /* drive needs time to initialize the loaded microcode */
+                Sleep(100);
             }
 
             /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → 00A103E4 ----
-               B0 data confirmed identical to pcapng capture — address is correct.
-               Previous crash was timing: trigger fired before 8s microcode init.
-               Now fires AFTER 8s wait. */
+               10-byte CDB (not 12). Patches dispatch table pointer at drive RAM 0xAA82
+               to point to our hook at 0x00A103E4. */
             {
                 UCHAR trig_data[4] = {0x00, 0xA1, 0x03, 0xE4};
-                UCHAR trig_cdb[12] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
+                UCHAR trig_cdb[10] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00};
                 UCHAR trig_sense[SENSE_SIZE] = {0};
                 int   trig_st = 0;
-                send_scsi(g_hDrive, trig_cdb, 12,
+                send_scsi(g_hDrive, trig_cdb, 10,
                           trig_data, 4,
                           SCSI_IOCTL_DATA_OUT, trig_sense, &trig_st);
                 printf("[LD]   WRITE BUFFER trigger (3B 02 93 00 AA 82 → 00A103E4): %s",
@@ -4917,42 +4947,26 @@ fw106_logselect:
                     {
                         int active = 0;
                         int rb77_try;
-                        printf("[LD]   RB 0x77 @ 0x120200 (36 bytes, checking [32:35]):\n");
+                        /* RB 0x77 @ 0x120200: read 4 bytes, check buf[0..3] = AA 0B E0 FF.
+                           Reference dumpxd07.c confirms: 4-byte read, activation marker
+                           at bytes[0..3]. Earlier 36-byte/offset-32 theory was wrong. */
+                        printf("[LD]   RB 0x77 @ 0x120200 (4 bytes, checking [0:3]):\n");
                         fflush(stdout);
                         for (rb77_try = 0; rb77_try < 5; rb77_try++) {
-                            /* Primary: read 36 bytes, AA 0B E0 FF expected at [32] */
-                            UCHAR rb77_buf[36]  = {0};
+                            UCHAR rb77_buf[4]   = {0};
                             UCHAR rb77_sense[SENSE_SIZE] = {0};
-                            int   rb77_st = rb_data(0x77, 0x120200, rb77_buf, 36, rb77_sense);
-                            printf("[LD]     try %d: st=%d buf[0:3]=%02X%02X%02X%02X buf[32:35]=%02X%02X%02X%02X",
+                            int   rb77_st = rb_data(0x77, 0x120200, rb77_buf, 4, rb77_sense);
+                            printf("[LD]     try %d: st=%d buf=%02X %02X %02X %02X",
                                    rb77_try+1, rb77_st,
-                                   rb77_buf[0],rb77_buf[1],rb77_buf[2],rb77_buf[3],
-                                   rb77_buf[32],rb77_buf[33],rb77_buf[34],rb77_buf[35]);
+                                   rb77_buf[0],rb77_buf[1],rb77_buf[2],rb77_buf[3]);
                             if (rb77_st) printf(" SK=%02X ASC=%02X", rb77_sense[2]&0x0F, rb77_sense[12]);
                             printf("\n");
                             fflush(stdout);
                             if (rb77_st == 0 &&
-                                rb77_buf[32]==0xAA && rb77_buf[33]==0x0B &&
-                                rb77_buf[34]==0xE0 && rb77_buf[35]==0xFF) {
+                                rb77_buf[0]==0xAA && rb77_buf[1]==0x0B &&
+                                rb77_buf[2]==0xE0 && rb77_buf[3]==0xFF) {
                                 active = 1;
                                 break;
-                            }
-                            /* Fallback: read 4 bytes from offset 0x120220 (base+0x20) */
-                            {
-                                UCHAR rb77b_buf[4]  = {0};
-                                UCHAR rb77b_sense[SENSE_SIZE] = {0};
-                                int   rb77b_st = rb_data(0x77, 0x120220, rb77b_buf, 4, rb77b_sense);
-                                printf("[LD]     try %d alt @ 0x120220: st=%d %02X%02X%02X%02X",
-                                       rb77_try+1, rb77b_st,
-                                       rb77b_buf[0],rb77b_buf[1],rb77b_buf[2],rb77b_buf[3]);
-                                if (rb77b_st) printf(" SK=%02X ASC=%02X", rb77b_sense[2]&0x0F, rb77b_sense[12]);
-                                printf("\n");
-                                if (rb77b_st == 0 &&
-                                    rb77b_buf[0]==0xAA && rb77b_buf[1]==0x0B &&
-                                    rb77b_buf[2]==0xE0 && rb77b_buf[3]==0xFF) {
-                                    active = 1;
-                                    break;
-                                }
                             }
                             Sleep(200);
                         }

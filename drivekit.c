@@ -4695,29 +4695,79 @@ pre_cutoff_failed:
 
 fw106_logselect:
     /* ---- LOG SELECT: inject LibreDrive RAM patch (post-cutoff drives) ----
-       Reached via goto from the dispatch block when INQUIRY date >= 22/12/27,
-       indicating a post-cutoff Pioneer firmware where the MODE SELECT microcode
-       path is blocked.  Confirmed from Wireshark capture of MakeMKV activating
-       BDR-XD07U fw 1.06 (kernel ID05).
+       Exact sequence from Wireshark pcapng of MakeMKV activating BDR-XD07U fw 1.06 (ID69):
 
-       Two-stage sequence (confirmed from pcapng of XD07U fw 1.06 / ID69):
-         1. WRITE BUFFER knock 3B 02 41 A5 AA AA           (arms drive for patch)
-         2. READ BUFFER 0xB0 @ offset 0x500000, len 0xA4  (fw dump, ignored)
-         3. READ BUFFER 0x93 @ 0x3C4EEC                   (guard: expect CC D4 CC CC)
-         4. LOG SELECT stage-1 (0x500 bytes, logsel_xd07u_1_06, starts 04 FE)
-         5. WRITE BUFFER 3B 02 93 @ 0x00AA82 → 00A103E4   (trigger hook install)
-         6. READ BUFFER 0xE3 @ 0x000000                    (FreeMKV hook probe)
-         7. READ BUFFER 0x93 @ 0x3C4EEC × 2               (guard now = 4D 4D 6B 76)
-         8. LOG SELECT stage-2 (0x730 bytes, logsel2_xd07u_1_06, starts 07 2E)
-         9. INQUIRY                                         (re-confirm drive model)
-        10. READ BUFFER 0x77 @ 0x120200                    (verify: expect AA 0B E0 FF)
-
-       The knock is required — without it LOG SELECT payload is discarded silently. */
+         Pre-knock:
+           1. RD_BUF 0xF1 @ 0x000000, len 48           (kernel ID check)
+           2. RD_BUF 0xB0 @ 0x000004, len 164          (flash header @ offset 4)
+           3. REQUEST SENSE 03 00 00 00 40 00, len 64   (clear pending sense)
+           4. WR_BUF 0x41 knock (3B 02 41 A5 AA AA)    (arms drive for patch)
+           5. RD_BUF 0xB0 @ 0x500000, len 164          (flash code dump after knock)
+           6. RD_BUF 0x93 @ 0x3C4EEC, len 4            (guard: expect CC D4 CC CC)
+           7. INQUIRY 0x60 bytes                        (re-confirm drive model)
+           8. RD_BUF 0xF1 @ 0x000000, len 48           (second kernel ID read)
+           9. LOG SELECT stage-1 (0x500 bytes, 04 FE...)
+          10. WR_BUF 0x93 @ 0xAA82 → 00A103E4          (trigger hook install)
+          11. RD_BUF 0xE3 @ 0x000000, len 32           (FreeMKV hook probe)
+          12. RD_BUF 0x93 @ 0x3C4EEC × 2               (guard now = 4D 4D 6B 76)
+          13. RD_BUF 0xF4 @ 0x000000, len 256          (drive-side compat read)
+          14. SET STREAMING BB 00 FF FF FF FF 00 00 00 00 83 00 (pre-stage-2 command)
+          15. READ DVD STRUCTURE AD 01 00 00 00 00 00 00 00 20 (pre-stage-2 command)
+          16. LOG SELECT stage-2 (0x730 bytes, 07 2E...)
+          17. RD_BUF 0x77 @ 0x120200, len 4            (verify: AA 0B E0 FF) */
     {
+
+        /* ---- Pre-knock step A: READ BUFFER 0xF1 @ 0x000000, len 48 ---- */
+        {
+            UCHAR f1a_cdb[12] = {0x3C,0x02,0xF1,0x00,0x00,0x00,0x00,0x00,0x30,0x00,0x00,0x00};
+            UCHAR f1a_buf[0x30] = {0};
+            UCHAR f1a_sense[SENSE_SIZE] = {0};
+            int   f1a_st = 0;
+            send_scsi(g_hDrive, f1a_cdb, 12, f1a_buf, 0x30,
+                      SCSI_IOCTL_DATA_IN, f1a_sense, &f1a_st);
+            printf("[LD]   RB 0xF1 @ 0x000000 (pre-knock): %s\n",
+                   f1a_st == 0 ? "GOOD" : "FAIL");
+            Sleep(20);
+        }
+
+        /* ---- Pre-knock step B: READ BUFFER 0xB0 @ 0x000004, len 164 ----
+           pcapng op 32: 3C 02 B0 00 00 04 00 00 A4 00 00 00  (offset=4, NOT 0x500000)
+           This reads the flash header BEFORE the knock. */
+        {
+            UCHAR b0pre_cdb[12] = {0x3C,0x02,0xB0,0x00,0x00,0x04,0x00,0x00,0xA4,0x00,0x00,0x00};
+            UCHAR b0pre_buf[0xA4] = {0};
+            UCHAR b0pre_sense[SENSE_SIZE] = {0};
+            int   b0pre_st = 0;
+            send_scsi(g_hDrive, b0pre_cdb, 12, b0pre_buf, 0xA4,
+                      SCSI_IOCTL_DATA_IN, b0pre_sense, &b0pre_st);
+            printf("[LD]   RB 0xB0 @ 0x000004 (pre-knock, flash header): %s\n",
+                   b0pre_st == 0 ? "GOOD" : "FAIL");
+            Sleep(20);
+        }
+
+        /* ---- Pre-knock step C: REQUEST SENSE 03 00 00 00 40 00, len 64 ----
+           pcapng op 33: clears any pending sense from previous commands.
+           Required before the knock for the drive to arm properly. */
+        {
+            UCHAR rs_cdb[6] = {0x03,0x00,0x00,0x00,0x40,0x00};
+            UCHAR rs_buf[64] = {0};
+            UCHAR rs_sense[SENSE_SIZE] = {0};
+            int   rs_st = 0;
+            send_scsi(g_hDrive, rs_cdb, 6, rs_buf, 64,
+                      SCSI_IOCTL_DATA_IN, rs_sense, &rs_st);
+            printf("[LD]   REQUEST SENSE (pre-knock, clear sense): %s",
+                   rs_st == 0 ? "GOOD" : "FAIL");
+            if (rs_buf[0] != 0x70 && rs_buf[0] != 0x71 && rs_buf[0] != 0x00)
+                printf(" (sense[0]=0x%02X, raw)", rs_buf[0]);
+            else
+                printf(" (SK=%02X ASC=%02X)", rs_buf[2]&0x0F, rs_buf[12]);
+            printf("\n");
+            Sleep(20);
+        }
 
         /* ---- Step 1: WRITE BUFFER knock (arms drive to accept LOG SELECT payload) ----
            CDB: 3B 02 41 A5 AA AA 00 00 00 00 00 00  (no data, len=0)
-           Capture order: knock FIRST, then RB 0xB0, then guard, then LOG SELECT. */
+           Must come AFTER REQUEST SENSE (op 33 in pcapng). */
         {
             UCHAR knock_cdb[12] = {0x3B,0x02,0x41,0xA5,0xAA,0xAA,0x00,0x00,0x00,0x00,0x00,0x00};
             UCHAR knock_sense[SENSE_SIZE] = {0};
@@ -4731,11 +4781,10 @@ fw106_logselect:
             Sleep(50);
         }
 
-        /* ---- Step 2: READ BUFFER 0xB0 @ offset 0x500000 ----
-           Capture shows: 3C 02 B0 50 00 00 00 00 A4 00 00 00
-           Sent AFTER knock — drive must be armed first to respond to this read.
-           IMPORTANT: MakeMKV likely computes the WB trigger address from this
-           response. Dump all 0xA4 bytes so we can find the pattern. */
+        /* ---- Step 2: READ BUFFER 0xB0 @ offset 0x500000 (after knock) ----
+           pcapng op 35: 3C 02 B0 50 00 00 00 00 A4 00 00 00
+           Drive returns different data at 0x500000 after the knock arms it.
+           Dump for diagnostics. */
         UCHAR b0_buf[0xA4] = {0};
         {
             UCHAR b0_cdb[12] = {0x3C,0x02,0xB0,0x50,0x00,0x00,0x00,0x00,0xA4,0x00,0x00,0x00};
@@ -4743,7 +4792,7 @@ fw106_logselect:
             int   b0_st = 0;
             send_scsi(g_hDrive, b0_cdb, 12, b0_buf, 0xA4,
                       SCSI_IOCTL_DATA_IN, b0_sense, &b0_st);
-            printf("[LD]   RB 0xB0 @ 0x500000: %s\n", b0_st == 0 ? "GOOD" : "FAIL");
+            printf("[LD]   RB 0xB0 @ 0x500000 (post-knock): %s\n", b0_st == 0 ? "GOOD" : "FAIL");
             if (b0_st == 0) {
                 printf("[LD]   B0 dump:\n");
                 for (int bi = 0; bi < 0xA4; bi += 16) {
@@ -4757,10 +4806,8 @@ fw106_logselect:
         }
 
         /* ---- Step 3: READ BUFFER 0x93 @ 0x3C4EEC — guard check ----
-           Capture: 3C 02 93 3C 4E EC 00 00 04 00 00 00
-           Returns CC D4 CC CC before LOG SELECT (drive ready to accept patch).
-           After WB trigger returns 4D 4D 6B 76 ("MMkv") = activation confirmed.
-           Earlier code had wrong address 0x3C481C and wrong expected value CD DC EF DE. */
+           pcapng op 36: 3C 02 93 3C 4E EC 00 00 04 00 00 00
+           Returns CC D4 CC CC before LOG SELECT (drive ready to accept patch). */
         {
             UCHAR guard_cdb[12] = {0x3C,0x02,0x93,0x3C,0x4E,0xEC,0x00,0x00,0x04,0x00,0x00,0x00};
             UCHAR guard_buf[4] = {0};
@@ -4777,9 +4824,7 @@ fw106_logselect:
             Sleep(20);
         }
 
-            /* ---- Step 4a: INQUIRY (MakeMKV re-confirms drive model before patching) ----
-               Reference dumpxd07.c: INQUIRY + RB 0xF1 sent between guard and LOG SELECT,
-               followed by 8s wait for the drive's Renesas state machine to settle. */
+            /* ---- Step 4a: INQUIRY 0x60 bytes (pcapng op 37) ---- */
             {
                 UCHAR inq_cdb[6] = {0x12,0x00,0x00,0x00,0x60,0x00};
                 UCHAR inq_buf[0x60] = {0};
@@ -4792,7 +4837,7 @@ fw106_logselect:
                 Sleep(20);
             }
 
-            /* ---- Step 4b: READ BUFFER 0xF1 (re-confirm kernel ID before patch) ---- */
+            /* ---- Step 4b: READ BUFFER 0xF1 @ 0x000000, len 48 (pcapng op 38) ---- */
             {
                 UCHAR f1b_cdb[12] = {0x3C,0x02,0xF1,0x00,0x00,0x00,0x00,0x00,0x30,0x00,0x00,0x00};
                 UCHAR f1b_buf[0x30] = {0};
@@ -4800,12 +4845,11 @@ fw106_logselect:
                 int   f1b_st = 0;
                 send_scsi(g_hDrive, f1b_cdb, 12, f1b_buf, 0x30,
                           SCSI_IOCTL_DATA_IN, f1b_sense, &f1b_st);
-                printf("[LD]   RB 0xF1 (kernel re-confirm): %s\n",
+                printf("[LD]   RB 0xF1 (second kernel read, pre-LOG SELECT): %s\n",
                        f1b_st == 0 ? "GOOD" : "FAIL");
-                /* 8s wait HERE — after knock+guard+INQUIRY+RB0xF1, before LOG SELECT.
-                   Reference: "MakeMKV waits ~8s between this 0xF1 read and LOG SELECT #1."
-                   Drive's Renesas state machine needs to settle after the knock. */
-                printf("[LD]   Waiting 8s for drive to settle after knock...\n");
+                /* pcapng op 38→39 gap = ~46s (ticks at 1/64s), confirming there IS
+                   a substantial wait between the second RB 0xF1 and LOG SELECT. */
+                printf("[LD]   Waiting 8s for drive to settle...\n");
                 fflush(stdout);
                 Sleep(8000);
             }
@@ -4907,15 +4951,63 @@ fw106_logselect:
                 Sleep(50);
 
                 if (stage1_ok) {
-                    /* Stage-1 hook is running (0x93 intercepted = hook took dispatch,
-                       and RB 0xE3 returns MMkv at [0x0C]).
-                       Per pcapng of MakeMKV on same drive: now send stage-2 (0x730 blob)
-                       to complete activation, then verify with RB 0x77 @ 0x120200. */
-                    printf("[LD]   Stage-1 ACTIVE — sending stage-2 (0x730 blob)...\n");
+                    /* Stage-1 hook is running.
+                       pcapng shows three more commands before LOG SELECT stage-2:
+                         op 44: RD_BUF 0xF4 @ 0x000000, len 256
+                         op 45: CMD_BB 00 FF FF FF FF 00 00 00 00 83 00 (SET STREAMING, OUT, len=0)
+                         op 46: CMD_AD 01 00 00 00 00 00 00 00 20 00 00 (READ DVD STRUCTURE, IN, len=32) */
+                    printf("[LD]   Stage-1 ACTIVE — sending pre-stage-2 commands...\n");
+
+                    /* pcapng op 44: RD_BUF 0xF4 @ 0x000000, len 256 */
+                    {
+                        UCHAR f4_cdb[12] = {0x3C,0x02,0xF4,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00};
+                        UCHAR f4_buf[256] = {0};
+                        UCHAR f4_sense[SENSE_SIZE] = {0};
+                        int   f4_st = 0;
+                        send_scsi(g_hDrive, f4_cdb, 12, f4_buf, 256,
+                                  SCSI_IOCTL_DATA_IN, f4_sense, &f4_st);
+                        printf("[LD]   RB 0xF4 @ 0x000000 (pre-stage-2): %s",
+                               f4_st == 0 ? "GOOD" : "FAIL");
+                        if (f4_st) printf(" (SK=%02X ASC=%02X)", f4_sense[2]&0x0F, f4_sense[12]);
+                        printf("\n");
+                        Sleep(50);
+                    }
+
+                    /* pcapng op 45: BB 00 FF FF FF FF 00 00 00 00 83 00 (SET STREAMING variant)
+                       OUT, len=0, no data transfer */
+                    {
+                        UCHAR bb_cdb[12] = {0xBB,0x00,0xFF,0xFF,0xFF,0xFF,0x00,0x00,0x00,0x00,0x83,0x00};
+                        UCHAR bb_sense[SENSE_SIZE] = {0};
+                        int   bb_st = 0;
+                        send_scsi(g_hDrive, bb_cdb, 12, NULL, 0,
+                                  SCSI_IOCTL_DATA_OUT, bb_sense, &bb_st);
+                        printf("[LD]   CMD BB (SET STREAMING pre-stage-2): %s",
+                               bb_st == 0 ? "GOOD" : "FAIL");
+                        if (bb_st) printf(" (SK=%02X ASC=%02X)", bb_sense[2]&0x0F, bb_sense[12]);
+                        printf("\n");
+                        Sleep(50);
+                    }
+
+                    /* pcapng op 46: AD 01 00 00 00 00 00 00 00 20 00 00 (READ DVD STRUCTURE)
+                       IN, len=32 */
+                    {
+                        UCHAR ad_cdb[12] = {0xAD,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00};
+                        UCHAR ad_buf[32] = {0};
+                        UCHAR ad_sense[SENSE_SIZE] = {0};
+                        int   ad_st = 0;
+                        send_scsi(g_hDrive, ad_cdb, 12, ad_buf, 32,
+                                  SCSI_IOCTL_DATA_IN, ad_sense, &ad_st);
+                        printf("[LD]   CMD AD (READ DVD STRUCTURE pre-stage-2): %s",
+                               ad_st == 0 ? "GOOD" : "FAIL");
+                        if (ad_st) printf(" (SK=%02X ASC=%02X)", ad_sense[2]&0x0F, ad_sense[12]);
+                        printf("\n");
+                        Sleep(50);
+                    }
+
+                    printf("[LD]   Sending stage-2 (0x730 blob)...\n");
 
                     /* LOG SELECT stage-2: 0x730-byte microcode blob.
-                       CDB: 4C 00 00 00 00 00 00 07 30 00 00 00
-                       Same structure as stage-1 but longer blob (0x730 bytes). */
+                       CDB: 4C 00 00 00 00 00 00 07 30 00 00 00 */
                     {
                         UCHAR ls2_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,
                                              0x00,0x07,0x30,0x00,0x00,0x00};

@@ -4784,8 +4784,11 @@ fw106_logselect:
                 UCHAR ls_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
                 UCHAR ls_sense[SENSE_SIZE] = {0};
                 int   ls_st = 0;
+                /* logsel_xd07u_1_06[0] is a length prefix byte (0x50), not part of the
+                   payload. The actual 0x500-byte blob starts at [1] with 04 FE 00 00...
+                   Pcapng confirmed: LOG SELECT xfer=1280 (0x500) starting 04 FE. */
                 send_scsi(g_hDrive, ls_cdb, 12,
-                          (UCHAR *)logsel_xd07u_1_06, sizeof(logsel_xd07u_1_06),
+                          (UCHAR *)logsel_xd07u_1_06 + 1, 0x500,
                           SCSI_IOCTL_DATA_OUT, ls_sense, &ls_st);
                 printf("[LD]   LOG SELECT stage-1 (0x500 bytes, 04 FE): %s",
                        ls_st == 0 ? "GOOD" : "FAIL");
@@ -4888,8 +4891,11 @@ fw106_logselect:
                                              0x00,0x07,0x30,0x00,0x00,0x00};
                         UCHAR ls2_sense[SENSE_SIZE] = {0};
                         int   ls2_st = 0;
+                        /* logsel2_xd07u_1_06[0] is a length prefix byte (0x73), not part of
+                           the payload. Actual 0x730-byte blob starts at [1] with 07 2E 00 00...
+                           Pcapng confirmed: LOG SELECT xfer=1840 (0x730) starting 07 2E. */
                         send_scsi(g_hDrive, ls2_cdb, 12,
-                                  (UCHAR*)logsel2_xd07u_1_06, 0x730,
+                                  (UCHAR*)logsel2_xd07u_1_06 + 1, 0x730,
                                   SCSI_IOCTL_DATA_OUT, ls2_sense, &ls2_st);
                         printf("[LD]   LOG SELECT stage-2 (0x730): %s",
                                ls2_st==0 ? "GOOD" : "FAIL");

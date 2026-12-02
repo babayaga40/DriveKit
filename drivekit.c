@@ -5004,16 +5004,22 @@ fw106_logselect:
                     printf("FAIL (SK=%02X ASC=%02X)\n",
                            pre_aa82_sense[2]&0x0F, pre_aa82_sense[12]);
 
-                /* Clear RAM[0xAA82] — write 00 00 00 00 to avoid stale trigger */
-                UCHAR clr_cdb[10] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00};
-                UCHAR clr_data[4] = {0x00,0x00,0x00,0x00};
-                UCHAR clr_sense[SENSE_SIZE] = {0};
-                int   clr_st = 0;
-                send_scsi(g_hDrive, clr_cdb, 10, clr_data, 4,
-                          SCSI_IOCTL_DATA_OUT, clr_sense, &clr_st);
-                printf("[LD]   DIAG: Clear RAM[0xAA82]: %s",
-                       clr_st==0?"GOOD":"FAIL");
-                if (clr_st) printf(" (SK=%02X ASC=%02X)", clr_sense[2]&0x0F, clr_sense[12]);
+                /* PRE-WRITE trigger address to RAM[0xAA82] BEFORE LOG SELECT.
+                   Strategy: rather than racing to write AA82 within ~1ms after LOG SELECT
+                   (nearly impossible over USB where IOCTL latency is 5-15ms), pre-write the
+                   function pointer now. When LOG SELECT loads the blob and the stub starts
+                   polling AA82, it will see 0x00A103E4 immediately and call the hook without
+                   waiting. This eliminates the timing race entirely.
+                   Note: we do NOT clear to zero first — we write the actual trigger value. */
+                UCHAR prewrite_cdb[10] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00};
+                UCHAR prewrite_data[4] = {0x00,0xA1,0x03,0xE4};  /* 0x00A103E4 = blob1 hook entry */
+                UCHAR prewrite_sense[SENSE_SIZE] = {0};
+                int   prewrite_st = 0;
+                send_scsi(g_hDrive, prewrite_cdb, 10, prewrite_data, 4,
+                          SCSI_IOCTL_DATA_OUT, prewrite_sense, &prewrite_st);
+                printf("[LD]   DIAG: Pre-write RAM[0xAA82] = 00 A1 03 E4: %s",
+                       prewrite_st==0?"GOOD":"FAIL");
+                if (prewrite_st) printf(" (SK=%02X ASC=%02X)", prewrite_sense[2]&0x0F, prewrite_sense[12]);
                 printf("\n");
 
                 /* Read RAM[0xA10000] baseline — expected bytes if blob loaded: 04 FE 00 00 */
@@ -5092,6 +5098,26 @@ fw106_logselect:
                 if (trig_st) printf(" (SK=%02X ASC=%02X)", trig_sense[2]&0x0F, trig_sense[12]);
                 printf("\n");
 
+                /* Verify RAM[0xA10000] — confirm blob loaded after LOG SELECT.
+                   Should read 04 FE 00 00 ... if the drive accepted the payload. */
+                {
+                    UCHAR post_a1_cdb[12] = {0x3C,0x02,0x93,0x00,0xA1,0x00,0x00,0x00,0x08,0x00,0x00,0x00};
+                    UCHAR post_a1_buf[8] = {0};
+                    UCHAR post_a1_sense[SENSE_SIZE] = {0};
+                    int   post_a1_st = 0;
+                    send_scsi(g_hDrive, post_a1_cdb, 12, post_a1_buf, 8,
+                              SCSI_IOCTL_DATA_IN, post_a1_sense, &post_a1_st);
+                    printf("[LD]   DIAG: RAM[0xA10000..7] after LOG SELECT: ");
+                    if (post_a1_st == 0) {
+                        for (int di=0;di<8;di++) printf("%02X ",post_a1_buf[di]);
+                        int blob_ok = (post_a1_buf[0]==0x04 && post_a1_buf[1]==0xFE);
+                        printf("%s\n", blob_ok ? "← blob loaded ✓" : "← NOT 04 FE (blob may not have loaded)");
+                    } else {
+                        printf("FAIL (SK=%02X ASC=%02X)\n",
+                               post_a1_sense[2]&0x0F, post_a1_sense[12]);
+                    }
+                }
+
                 /* Read back RAM[0xAA82] to confirm WB trigger actually wrote there */
                 UCHAR post_aa82_cdb[12] = {0x3C,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
                 UCHAR post_aa82_buf[4] = {0};
@@ -5105,7 +5131,12 @@ fw106_logselect:
                            post_aa82_buf[0],post_aa82_buf[1],post_aa82_buf[2],post_aa82_buf[3]);
                     int trig_ok = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0xA1 &&
                                    post_aa82_buf[2]==0x03 && post_aa82_buf[3]==0xE4);
-                    printf(" %s\n", trig_ok ? "← trigger LANDED ✓" : "← trigger DID NOT LAND");
+                    /* If AA82 was zeroed by the stub, that means the stub read it and called the hook! */
+                    int trig_consumed = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0x00 &&
+                                        post_aa82_buf[2]==0x00 && post_aa82_buf[3]==0x00);
+                    printf(" %s\n", trig_ok       ? "← trigger LANDED ✓ (stub may still be starting)" :
+                                    trig_consumed  ? "← ZEROED by stub ✓ (stub consumed trigger!)" :
+                                                     "← trigger DID NOT LAND");
                 } else {
                     printf("FAIL (SK=%02X ASC=%02X)\n",
                            post_aa82_sense[2]&0x0F, post_aa82_sense[12]);

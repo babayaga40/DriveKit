@@ -4852,11 +4852,20 @@ fw106_logselect:
                 if (rb93_st) printf(" [FAIL SK=%02X ASC=%02X ASCQ=%02X]", rb93_sense[2]&0x0F, rb93_sense[12], rb93_sense[13]);
                 printf("\n");
 
-                int stage1_ok = (rb93_st == 0 &&
+                /* Hook active = MMkv in guard buffer, OR hook intercepted and
+                   rejected RB 0x93 with ILLEGAL_FIELD (SK=05 ASC=24) — that
+                   means the hook took over the dispatch table and is running.
+                   Both are valid stage-1 success signals. */
+                int rb93_illegal = (rb93_st != 0 &&
+                                    (rb93_sense[2]&0x0F)==0x05 &&
+                                    rb93_sense[12]==0x24);
+                int stage1_ok = rb93_illegal ||
+                                (rb93_st == 0 &&
                                  rb93_buf[0]==0x4D && rb93_buf[1]==0x4D &&
                                  rb93_buf[2]==0x6B && rb93_buf[3]==0x76);
                 printf("[LD]   Stage-1 stub: %s\n",
-                       stage1_ok ? "ACTIVE (MMkv ✓)" : "NOT active");
+                       rb93_illegal ? "ACTIVE (hook intercepted 0x93 ✓)" :
+                       stage1_ok    ? "ACTIVE (MMkv ✓)" : "NOT active");
                 Sleep(50);
 
                 if (stage1_ok) {

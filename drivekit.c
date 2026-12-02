@@ -5107,6 +5107,8 @@ fw106_logselect:
                 fflush(stdout);
             }
 
+            int sram_hook_active = 0; /* set by SRAM scan below; used in stage-1 check */
+
             /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → 1B 00 60 7A ----
                PCAPNG EXACT: MakeMKV EPB#306 WB trigger OUT data = 1B 00 60 7A.
                This value = first 4 bytes of the USB packet header (URB ID prefix).
@@ -5157,9 +5159,8 @@ fw106_logselect:
                 /* Scan multiple SRAM regions to find where blob actually loaded.
                    After WB trigger, if the hook is active, ALL RB 0x93 reads to SRAM
                    addresses return SK=05 ASC=24 (the hook intercepts them).
-                   Track sram_hook_active: if any scan address returns SK=05 ASC=24,
-                   the stage-1 hook IS running. */
-                int sram_hook_active = 0;
+                   sram_hook_active is declared above both blocks so it survives into
+                   the post-trigger verify block where stage1_ok is computed. */
                 {
                     static const struct { DWORD base; const char *lbl; } scan_bases[] = {
                         { 0xA00000, "0xA00000" },

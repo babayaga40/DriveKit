@@ -4899,41 +4899,62 @@ fw106_logselect:
                         Sleep(200);
                     }
 
-                    /* RB 0x77 @ 0x120200, len=4 — activation confirm.
-                       CDB: 3C 02 77 12 02 00 00 00 04 00 00 00
-                       Per pcapng pkt#359: returns AA 0B E0 FF when fully active.
-                       Stage-2 may need a moment to init; retry up to 15× at 200ms. */
+                    /* RB 0x77 @ 0x120200 — activation confirm.
+                       Pcapng analysis: the drive returns 36 bytes total for this read,
+                       not 4. The first 32 bytes are a disc-state block; AA 0B E0 FF
+                       is at bytes[32..35] (offset 0x20 within the response).
+                       Requesting only 4 bytes gave us bytes[0..3] = 3E 2C 0D 01
+                       which is never the activation marker — wrong check.
+                       Fix: read 36 bytes, check buf[32..35] for AA 0B E0 FF.
+                       Also try offset 0x120220 (= 0x120200 + 0x20) for 4 bytes as
+                       a fallback in case the drive respects the offset correctly. */
                     {
                         int active = 0;
                         int rb77_try;
-                        printf("[LD]   RB 0x77 @ 0x120200:");
+                        printf("[LD]   RB 0x77 @ 0x120200 (36 bytes, checking [32:35]):\n");
                         fflush(stdout);
-                        for (rb77_try = 0; rb77_try < 15; rb77_try++) {
-                            UCHAR rb77_buf[4]   = {0};
+                        for (rb77_try = 0; rb77_try < 5; rb77_try++) {
+                            /* Primary: read 36 bytes, AA 0B E0 FF expected at [32] */
+                            UCHAR rb77_buf[36]  = {0};
                             UCHAR rb77_sense[SENSE_SIZE] = {0};
-                            int   rb77_st = rb_data(0x77, 0x120200, rb77_buf, 4, rb77_sense);
-                            if (rb77_try == 0)
-                                printf(" %02X %02X %02X %02X",
-                                       rb77_buf[0],rb77_buf[1],rb77_buf[2],rb77_buf[3]);
+                            int   rb77_st = rb_data(0x77, 0x120200, rb77_buf, 36, rb77_sense);
+                            printf("[LD]     try %d: st=%d buf[0:3]=%02X%02X%02X%02X buf[32:35]=%02X%02X%02X%02X",
+                                   rb77_try+1, rb77_st,
+                                   rb77_buf[0],rb77_buf[1],rb77_buf[2],rb77_buf[3],
+                                   rb77_buf[32],rb77_buf[33],rb77_buf[34],rb77_buf[35]);
+                            if (rb77_st) printf(" SK=%02X ASC=%02X", rb77_sense[2]&0x0F, rb77_sense[12]);
+                            printf("\n");
+                            fflush(stdout);
                             if (rb77_st == 0 &&
-                                rb77_buf[0]==0xAA && rb77_buf[1]==0x0B &&
-                                rb77_buf[2]==0xE0 && rb77_buf[3]==0xFF) {
+                                rb77_buf[32]==0xAA && rb77_buf[33]==0x0B &&
+                                rb77_buf[34]==0xE0 && rb77_buf[35]==0xFF) {
                                 active = 1;
                                 break;
                             }
-                            if (rb77_st) printf(" [SK=%02X ASC=%02X retry %d]",
-                                                rb77_sense[2]&0x0F, rb77_sense[12],
-                                                rb77_try+1);
-                            else         printf(" [≠AA0BE0FF retry %d]", rb77_try+1);
-                            fflush(stdout);
+                            /* Fallback: read 4 bytes from offset 0x120220 (base+0x20) */
+                            {
+                                UCHAR rb77b_buf[4]  = {0};
+                                UCHAR rb77b_sense[SENSE_SIZE] = {0};
+                                int   rb77b_st = rb_data(0x77, 0x120220, rb77b_buf, 4, rb77b_sense);
+                                printf("[LD]     try %d alt @ 0x120220: st=%d %02X%02X%02X%02X",
+                                       rb77_try+1, rb77b_st,
+                                       rb77b_buf[0],rb77b_buf[1],rb77b_buf[2],rb77b_buf[3]);
+                                if (rb77b_st) printf(" SK=%02X ASC=%02X", rb77b_sense[2]&0x0F, rb77b_sense[12]);
+                                printf("\n");
+                                if (rb77b_st == 0 &&
+                                    rb77b_buf[0]==0xAA && rb77b_buf[1]==0x0B &&
+                                    rb77b_buf[2]==0xE0 && rb77b_buf[3]==0xFF) {
+                                    active = 1;
+                                    break;
+                                }
+                            }
                             Sleep(200);
                         }
-                        printf("\n");
                         if (active) {
                             printf("[LD] LibreDrive ACTIVE! (Pioneer LOG SELECT / stage-1+2)\n\n");
                             return 0;
                         }
-                        printf("[LD]   RB 0x77 ≠ AA 0B E0 FF after retries — not active.\n");
+                        printf("[LD]   RB 0x77 ≠ AA 0B E0 FF — not active.\n");
                     }
                 } /* end if stage1_ok */
             } /* end post-trigger verify */

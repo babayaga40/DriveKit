@@ -5155,7 +5155,11 @@ fw106_logselect:
                 }
 
                 /* Scan multiple SRAM regions to find where blob actually loaded.
-                   We know it's NOT at 0xA10000 (reads as zeros). Try other bases. */
+                   After WB trigger, if the hook is active, ALL RB 0x93 reads to SRAM
+                   addresses return SK=05 ASC=24 (the hook intercepts them).
+                   Track sram_hook_active: if any scan address returns SK=05 ASC=24,
+                   the stage-1 hook IS running. */
+                int sram_hook_active = 0;
                 {
                     static const struct { DWORD base; const char *lbl; } scan_bases[] = {
                         { 0xA00000, "0xA00000" },
@@ -5173,6 +5177,7 @@ fw106_logselect:
                     };
                     int nb = (int)(sizeof(scan_bases)/sizeof(scan_bases[0]));
                     printf("[LD]   BLOB SCAN: searching for 04 FE in SRAM...\n");
+                    int sram_sk05_count = 0;
                     for (int bi = 0; bi < nb; bi++) {
                         DWORD ba = scan_bases[bi].base;
                         UCHAR sc_cdb[12] = {0x3C,0x02,0x93,
@@ -5197,9 +5202,20 @@ fw106_logselect:
                                        is072e ? " ← BLOB2 (07 2E) !" : "");
                             }
                         } else {
-                            printf("[LD]     %s: FAIL (SK=%02X ASC=%02X)\n",
-                                   scan_bases[bi].lbl, sc_sense[2]&0x0F, sc_sense[12]);
+                            int is_sk05 = ((sc_sense[2]&0x0F)==0x05 && sc_sense[12]==0x24);
+                            if (is_sk05) sram_sk05_count++;
+                            printf("[LD]     %s: FAIL (SK=%02X ASC=%02X)%s\n",
+                                   scan_bases[bi].lbl, sc_sense[2]&0x0F, sc_sense[12],
+                                   is_sk05 ? " ← hook intercepted!" : "");
                         }
+                    }
+                    if (sram_sk05_count >= 2) {
+                        sram_hook_active = 1;
+                        printf("[LD]   SRAM hook: ACTIVE (%d/%d addresses intercepted SK=05 ASC=24)\n",
+                               sram_sk05_count, nb);
+                    } else {
+                        printf("[LD]   SRAM hook: not detected (%d addresses SK=05 ASC=24)\n",
+                               sram_sk05_count);
                     }
                 }
 
@@ -5214,14 +5230,19 @@ fw106_logselect:
                 if (post_aa82_st == 0) {
                     printf("%02X %02X %02X %02X",
                            post_aa82_buf[0],post_aa82_buf[1],post_aa82_buf[2],post_aa82_buf[3]);
-                    int trig_ok = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0xA1 &&
-                                   post_aa82_buf[2]==0x03 && post_aa82_buf[3]==0xE4);
-                    /* If AA82 was zeroed by the stub, that means the stub read it and called the hook! */
+                    /* Trigger landed = AA82 now holds our written value (1B 00 60 7A) */
+                    int trig_ok = (post_aa82_buf[0]==0x1B && post_aa82_buf[1]==0x00 &&
+                                   post_aa82_buf[2]==0x60 && post_aa82_buf[3]==0x7A);
+                    /* If AA82 was zeroed by the stub, that means the stub read it and consumed it */
                     int trig_consumed = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0x00 &&
                                         post_aa82_buf[2]==0x00 && post_aa82_buf[3]==0x00);
-                    printf(" %s\n", trig_ok       ? "← trigger LANDED ✓ (stub may still be starting)" :
+                    /* Firmware default = 00 5C 04 C6 — trigger didn't land */
+                    int trig_default = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0x5C &&
+                                        post_aa82_buf[2]==0x04 && post_aa82_buf[3]==0xC6);
+                    printf(" %s\n", trig_ok       ? "← trigger LANDED ✓ (1B 00 60 7A written)" :
                                     trig_consumed  ? "← ZEROED by stub ✓ (stub consumed trigger!)" :
-                                                     "← trigger DID NOT LAND");
+                                    trig_default   ? "← FIRMWARE DEFAULT (trigger did not land!)" :
+                                                     "← unexpected value");
                 } else {
                     printf("FAIL (SK=%02X ASC=%02X)\n",
                            post_aa82_sense[2]&0x0F, post_aa82_sense[12]);
@@ -5268,24 +5289,27 @@ fw106_logselect:
                 printf("\n");
 
                 /* Hook active = MMkv at RB 0xE3[0x0C], MMkv in guard buffer,
-                   OR hook intercepted RB 0x93 with ILLEGAL_FIELD (SK=05 ASC=24).
-                   Per pcapng: RB 0xE3 → AF 6E FF 39 00 00 00 04 00 00 00 00 4D 4D 6B 76
-                   is the primary hook-active signal. Guard RB 0x93 → ILLEGAL_FIELD
-                   is secondary confirmation. Both are valid stage-1 success signals. */
+                   OR hook intercepted RB 0x93 with ILLEGAL_FIELD (SK=05 ASC=24),
+                   OR SRAM scan showed hook intercepting RB 0x93 reads to SRAM range.
+                   Note: 0x3C4EEC is in flash/ROM space, NOT SRAM — stage-1 hook
+                   intercepts SRAM reads (0xA00000+) but NOT flash reads. So
+                   rb93_illegal (0x3C4EEC returning SK=05) is a stage-2 signal,
+                   not stage-1. Stage-1 is confirmed by sram_hook_active. */
                 int rbe3_mmkv = (rbe3_st == 0 &&
                                  rbe3_buf[0x0C]==0x4D && rbe3_buf[0x0D]==0x4D &&
                                  rbe3_buf[0x0E]==0x6B && rbe3_buf[0x0F]==0x76);
                 int rb93_illegal = (rb93_st != 0 &&
                                     (rb93_sense[2]&0x0F)==0x05 &&
                                     rb93_sense[12]==0x24);
-                int stage1_ok = rbe3_mmkv || rb93_illegal ||
+                int stage1_ok = rbe3_mmkv || rb93_illegal || sram_hook_active ||
                                 (rb93_st == 0 &&
                                  rb93_buf[0]==0x4D && rb93_buf[1]==0x4D &&
                                  rb93_buf[2]==0x6B && rb93_buf[3]==0x76);
                 printf("[LD]   Stage-1 stub: %s\n",
-                       rbe3_mmkv    ? "ACTIVE (RB E3 MMkv ✓)" :
-                       rb93_illegal ? "ACTIVE (hook intercepted 0x93 ✓)" :
-                       stage1_ok    ? "ACTIVE (MMkv ✓)" : "NOT active");
+                       rbe3_mmkv      ? "ACTIVE (RB E3 MMkv ✓)" :
+                       rb93_illegal   ? "ACTIVE (hook intercepted 0x93@3C4EEC ✓)" :
+                       sram_hook_active ? "ACTIVE (SRAM reads intercepted ✓)" :
+                       stage1_ok      ? "ACTIVE (MMkv ✓)" : "NOT active");
                 Sleep(50);
 
                 if (stage1_ok) {

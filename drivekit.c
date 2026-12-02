@@ -6202,16 +6202,63 @@ static int cmd_ripuhd(void) {
     printf("  Settle    : drive ready (LibreDrive path — skipping TUR poll)\n");
     fflush(stdout);
 
-    /* SET CD SPEED — request maximum read speed (replicates MakeMKV sequence).
-       Byte 10 = 0x83 is a Pioneer vendor-specific flag to unlock full speed. */
+    /* SET CD SPEED — EPB#397 in pcapng; MakeMKV sends this BEFORE GET_EVENT.
+       Byte 10 = 0x82 in pcapng (Pioneer vendor flag); our earlier code had 0x83. */
     {
-        UCHAR spd[12] = {0xBB,0x00,0xFF,0xFF,0xFF,0xFF,0x00,0x00,0x00,0x00,0x83,0x00};
+        UCHAR spd[12] = {0xBB,0x00,0xFF,0xFF,0xFF,0xFF,0x00,0x00,0x00,0x00,0x82,0x00};
         UCHAR spd_sense[64]={0}; int spd_st=0;
         int spd_rc = send_scsi(g_hDrive, spd, 12, NULL, 0, SCSI_IOCTL_DATA_IN, spd_sense, &spd_st);
         if (spd_rc == 0 && spd_st == 0)
             printf("  Speed     : SET CD SPEED max OK\n");
         else
             printf("  Speed     : SET CD SPEED failed (st=%d) — continuing\n", spd_st);
+    }
+
+    /* ------------------------------------------------------------------ *
+     * POST-SPEED GET_EVENT + READ DVD STRUCTURE — matches pcapng exactly  *
+     * EPB#401: GET_EVENT (IN, 8 bytes)                                    *
+     * EPB#409: READ DVD STRUCTURE fmt=0x00 (IN, 1008 bytes)               *
+     *                                                                      *
+     * The stage-2 hook needs the READ DVD STRUCTURE to seed its internal   *
+     * key material before it will decrypt READ10 sectors. Without this,    *
+     * the hook runs but returns ciphertext. MakeMKV always sends this pair  *
+     * between SET_CD_SPEED and the first real READ10.                      *
+     * ------------------------------------------------------------------ */
+    {
+        /* GET_EVENT STATUS NOTIFICATION (EPB#401)
+           pcapng CDB: 4a 01 00 00 5a 00 00 00 08 00 00 00 (12 bytes) */
+        UCHAR ge2_cdb[12] = {0x4A,0x01,0x00,0x00,0x5A,0x00,0x00,0x00,0x08,0x00,0x00,0x00};
+        UCHAR ge2_buf[8]  = {0};
+        UCHAR ge2_sense[SENSE_SIZE] = {0};
+        int   ge2_st = 0;
+        send_scsi(g_hDrive, ge2_cdb, 12, ge2_buf, 8,
+                  SCSI_IOCTL_DATA_IN, ge2_sense, &ge2_st);
+        printf("  Pre-rip   : GET_EVENT %s\n", ge2_st==0?"GOOD":"FAIL");
+        fflush(stdout);
+
+        /* READ DVD STRUCTURE fmt=0x00, alloc=1008 bytes (EPB#409)
+           pcapng CDB: AD 01 00 00 00 00 00 00 03 F0 00 00  (byte 1 = layer 1)
+           xfer=1008 (0x3F0). Format 0x00 = Physical Format Information.
+           The hook extracts disc key material from this response. */
+        UCHAR rds_cdb[12] = {0xAD,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x03,0xF0,0x00,0x00};
+        UCHAR rds_buf[1008] = {0};
+        UCHAR rds_sense[SENSE_SIZE] = {0};
+        int   rds_st = 0;
+        int   rds_rc = send_scsi(g_hDrive, rds_cdb, 12, rds_buf, 1008,
+                                 SCSI_IOCTL_DATA_IN, rds_sense, &rds_st);
+        printf("  Pre-rip   : READ DVD STRUCTURE fmt=0x00 %s",
+               (rds_rc==0 && rds_st==0) ? "GOOD" : "FAIL");
+        if (rds_rc==0 && rds_st==0) {
+            /* Show first 16 bytes of the response for diagnostics */
+            printf(" [%02X %02X %02X %02X %02X %02X %02X %02X "
+                   "%02X %02X %02X %02X %02X %02X %02X %02X]",
+                   rds_buf[0],rds_buf[1],rds_buf[2],rds_buf[3],
+                   rds_buf[4],rds_buf[5],rds_buf[6],rds_buf[7],
+                   rds_buf[8],rds_buf[9],rds_buf[10],rds_buf[11],
+                   rds_buf[12],rds_buf[13],rds_buf[14],rds_buf[15]);
+        }
+        printf("\n");
+        fflush(stdout);
     }
 
     /* Disc capacity */

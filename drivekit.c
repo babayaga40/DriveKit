@@ -5118,9 +5118,15 @@ fw106_logselect:
                 Sleep(50);
             }
 
-            /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → 00A103E4 ---- */
+            /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → hook entry point ----
+               The trigger writes a function pointer to RAM[0xAA82].
+               Blob1 stub polls that slot and calls the pointer when non-zero.
+               In the pcapng session blob1 loaded at 0xA10000, so the hook entry
+               at blob1_base+0x3E4 = 0xA103E4 was correct for THAT session.
+               For this drive (ID69/8D31) blob1 header[8..10]=C0 00 00 → loads at
+               0xC00000. Correct trigger = 0xC003E4 = 0xC00000 + 0x3E4. */
             {
-                UCHAR trig_data[4] = {0x00, 0xA1, 0x03, 0xE4};
+                UCHAR trig_data[4] = {0x00, 0xC0, 0x03, 0xE4};  /* 0x00C003E4 = 0xC00000+0x3E4 */
                 UCHAR trig_cdb[10] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00};
                 UCHAR trig_sense[SENSE_SIZE] = {0};
                 int   trig_st = 0;
@@ -5143,7 +5149,7 @@ fw106_logselect:
                 if (post_aa82_st == 0) {
                     printf("%02X %02X %02X %02X",
                            post_aa82_buf[0],post_aa82_buf[1],post_aa82_buf[2],post_aa82_buf[3]);
-                    int trig_ok = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0xA1 &&
+                    int trig_ok = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0xC0 &&
                                    post_aa82_buf[2]==0x03 && post_aa82_buf[3]==0xE4);
                     printf(" %s\n", trig_ok ? "← trigger LANDED ✓" : "← trigger DID NOT LAND");
                 } else {
@@ -5213,6 +5219,19 @@ fw106_logselect:
                 Sleep(50);
 
                 if (stage1_ok) {
+                    /* Stage-1 hook is running.
+                       If the drive reset (SK=06 ASC=29 UNIT ATTENTION) on CMD_BB in a prior
+                       run, clear the UA now before proceeding. */
+                    {
+                        UCHAR ua_sense_buf[64]={0}; UCHAR ua_cdb[6]={0x03,0,0,0,64,0};
+                        UCHAR ua_s[SENSE_SIZE]={0}; int ua_st=0;
+                        send_scsi(g_hDrive, ua_cdb, 6, ua_sense_buf, 64,
+                                  SCSI_IOCTL_DATA_IN, ua_s, &ua_st);
+                        /* Also TUR to clear any pending attention */
+                        UCHAR tur[6]={0}; UCHAR turs[SENSE_SIZE]={0}; int turst=0;
+                        send_scsi(g_hDrive, tur, 6, NULL, 0, SCSI_IOCTL_DATA_OUT, turs, &turst);
+                        Sleep(200);
+                    }
                     /* Stage-1 hook is running.
                        pcapng shows three more commands before LOG SELECT stage-2:
                          op 44: RD_BUF 0xF4 @ 0x000000, len 256

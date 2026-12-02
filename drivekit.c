@@ -4795,11 +4795,24 @@ fw106_logselect:
                 Sleep(8000);  /* drive needs time to initialize the loaded microcode */
             }
 
-            /* ---- WRITE BUFFER trigger: SKIPPED PENDING B0 ANALYSIS ----
-               00 A1 03 E4 at offset 0x00AA82 crashes this drive.
-               MakeMKV likely computes the target address from the RB 0xB0 response.
-               Dumping B0 above — will derive correct address from that data. */
-            printf("[LD]   WB trigger SKIPPED (computing address from B0 dump)\n");
+            /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → 00A103E4 ----
+               B0 data confirmed identical to pcapng capture — address is correct.
+               Previous crash was timing: trigger fired before 8s microcode init.
+               Now fires AFTER 8s wait. */
+            {
+                UCHAR trig_data[4] = {0x00, 0xA1, 0x03, 0xE4};
+                UCHAR trig_cdb[12] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
+                UCHAR trig_sense[SENSE_SIZE] = {0};
+                int   trig_st = 0;
+                send_scsi(g_hDrive, trig_cdb, 12,
+                          trig_data, 4,
+                          SCSI_IOCTL_DATA_OUT, trig_sense, &trig_st);
+                printf("[LD]   WRITE BUFFER trigger (3B 02 93 00 AA 82 → 00A103E4): %s",
+                       trig_st == 0 ? "GOOD" : "FAIL");
+                if (trig_st) printf(" (SK=%02X ASC=%02X)", trig_sense[2]&0x0F, trig_sense[12]);
+                printf("\n");
+                Sleep(100);
+            }
 
             /* ---- Post-trigger verify: RB 0xE3, guard × 2 ----
                After WB trigger the stub should be running.

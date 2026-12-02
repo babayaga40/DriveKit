@@ -4984,10 +4984,10 @@ fw106_logselect:
             }
 
             /* ---- PRE-LOG SELECT DIAGNOSTICS ----
-               Read RAM[0xAA82] before LOG SELECT to check for stale trigger value.
-               Read RAM[0xA10000] baseline (should be unmodified — not blob data yet).
-               Then CLEAR RAM[0xAA82] by writing zeros — if blob1 starts polling
-               immediately on execute and finds stale 0x00A103E4, it crashes. */
+               Read RAM[0xAA82] before LOG SELECT (diagnostic only, no writes).
+               Read RAM[0xA10000] baseline (should be all zeros before blob loads).
+               Pcapng: MakeMKV never pre-writes or clears AA82; single WB trigger
+               fires AFTER LOG SELECT returns. */
             {
                 /* Read RAM[0xAA82] via RD_BUF 0x93 @ 0x00AA82, 4 bytes */
                 UCHAR pre_aa82_cdb[12] = {0x3C,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
@@ -5004,23 +5004,8 @@ fw106_logselect:
                     printf("FAIL (SK=%02X ASC=%02X)\n",
                            pre_aa82_sense[2]&0x0F, pre_aa82_sense[12]);
 
-                /* PRE-WRITE trigger address to RAM[0xAA82] BEFORE LOG SELECT.
-                   Strategy: rather than racing to write AA82 within ~1ms after LOG SELECT
-                   (nearly impossible over USB where IOCTL latency is 5-15ms), pre-write the
-                   function pointer now. When LOG SELECT loads the blob and the stub starts
-                   polling AA82, it will see 0x00A103E4 immediately and call the hook without
-                   waiting. This eliminates the timing race entirely.
-                   Note: we do NOT clear to zero first — we write the actual trigger value. */
-                UCHAR prewrite_cdb[10] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00};
-                UCHAR prewrite_data[4] = {0x00,0xA1,0x03,0xE4};  /* 0x00A103E4 = blob1 hook entry */
-                UCHAR prewrite_sense[SENSE_SIZE] = {0};
-                int   prewrite_st = 0;
-                send_scsi(g_hDrive, prewrite_cdb, 10, prewrite_data, 4,
-                          SCSI_IOCTL_DATA_OUT, prewrite_sense, &prewrite_st);
-                printf("[LD]   DIAG: Pre-write RAM[0xAA82] = 00 A1 03 E4: %s",
-                       prewrite_st==0?"GOOD":"FAIL");
-                if (prewrite_st) printf(" (SK=%02X ASC=%02X)", prewrite_sense[2]&0x0F, prewrite_sense[12]);
-                printf("\n");
+                /* No pre-write to AA82 — pcapng shows MakeMKV never does one.
+                   The single WB trigger fires AFTER LOG SELECT returns. */
 
                 /* Read RAM[0xA10000] baseline — expected bytes if blob loaded: 04 FE 00 00 */
                 UCHAR pre_a1_cdb[12] = {0x3C,0x02,0x93,0x00,0xA1,0x00,0x00,0x00,0x10,0x00,0x00,0x00};

@@ -5057,43 +5057,63 @@ fw106_logselect:
                 Sleep(100);
             }
 
-            /* ---- POST-LOG SELECT DIAGNOSTIC: verify blob loaded into RAM ----
-               Check both 0x93 @ 0xA10000 (expected by old code) AND
-               0xB0 @ 0x100000 (hwdump base — where post-cutoff blob likely lands).
-               The blob header 04 FE should appear at whichever address it loaded to. */
+            /* ---- POST-LOG SELECT DIAGNOSTIC: scan for blob load address ----
+               Blob header is 04 FE 00 00 ... C0 00 00 00 — bytes [8..10] = C0 00 00
+               suggest destination 0xC00000 (H8S 24-bit big-endian address field).
+               Scan via both RB 0x93 (RAM) and RB 0xB0 (flash/RAM alias) at all
+               plausible load addresses. First hit with 04 FE is where it landed. */
             {
-                /* RB 0x93 @ 0xA10000 — original guess at blob load address */
-                UCHAR post_a1_cdb[12] = {0x3C,0x02,0x93,0x00,0xA1,0x00,0x00,0x00,0x10,0x00,0x00,0x00};
-                UCHAR post_a1_buf[16] = {0};
-                UCHAR post_a1_sense[SENSE_SIZE] = {0};
-                int   post_a1_st = 0;
-                send_scsi(g_hDrive, post_a1_cdb, 12, post_a1_buf, 16,
-                          SCSI_IOCTL_DATA_IN, post_a1_sense, &post_a1_st);
-                printf("[LD]   DIAG: RB 0x93 @ 0xA10000 AFTER LOG SELECT: ");
-                if (post_a1_st == 0) {
-                    for (int di=0;di<16;di++) printf("%02X ",post_a1_buf[di]);
-                    int blob_loaded = (post_a1_buf[0]==0x04 && post_a1_buf[1]==0xFE);
-                    printf("← blob %s\n", blob_loaded ? "LOADED ✓" : "NOT here");
-                } else {
-                    printf("FAIL (SK=%02X ASC=%02X)\n",
-                           post_a1_sense[2]&0x0F, post_a1_sense[12]);
+                /* Candidate addresses: blob header[8..10] = C0 00 00 → 0xC00000
+                   Also check 0xA10000 (prior guess), 0xA00000, 0xAA0000 (near trigger),
+                   0x900000, 0xC00000, 0xC10000. */
+                static const struct { UCHAR hi; UCHAR mid; UCHAR lo; const char *label; } scan_addrs[] = {
+                    { 0xC0, 0x00, 0x00, "0xC00000 (blob hdr[8]=0xC0)" },
+                    { 0xC1, 0x00, 0x00, "0xC10000" },
+                    { 0xA1, 0x00, 0x00, "0xA10000" },
+                    { 0xA0, 0x00, 0x00, "0xA00000" },
+                    { 0xAA, 0x00, 0x00, "0xAA0000" },
+                    { 0x90, 0x00, 0x00, "0x900000" },
+                    { 0x91, 0x00, 0x00, "0x910000" },
+                };
+                int na = (int)(sizeof(scan_addrs)/sizeof(scan_addrs[0]));
+                printf("[LD]   Scanning for blob1 load address (RB 0x93)...\n");
+                for (int si = 0; si < na; si++) {
+                    UCHAR sc_cdb[12] = {0x3C,0x02,0x93,
+                        scan_addrs[si].hi, scan_addrs[si].mid, scan_addrs[si].lo,
+                        0x00,0x00,0x10,0x00,0x00,0x00};
+                    UCHAR sc_buf[16] = {0};
+                    UCHAR sc_sense[SENSE_SIZE] = {0};
+                    int   sc_st = 0;
+                    send_scsi(g_hDrive, sc_cdb, 12, sc_buf, 16,
+                              SCSI_IOCTL_DATA_IN, sc_sense, &sc_st);
+                    printf("[LD]     RB 0x93 @ %s: ", scan_addrs[si].label);
+                    if (sc_st == 0) {
+                        for (int di=0;di<8;di++) printf("%02X ",sc_buf[di]);
+                        int hit = (sc_buf[0]==0x04 && sc_buf[1]==0xFE);
+                        printf("%s\n", hit ? "← BLOB HERE ✓" : "");
+                    } else {
+                        printf("FAIL (SK=%02X ASC=%02X)\n", sc_sense[2]&0x0F, sc_sense[12]);
+                    }
                 }
-
-                /* RB 0xB0 @ 0x100000 — hwdump base; check if blob appears here after LOG SELECT */
-                UCHAR post_b0_cdb[10] = {0x3C,0x02,0xB0,0x10,0x00,0x00,0x00,0x00,0x10,0x00};
-                UCHAR post_b0_buf[16] = {0};
-                UCHAR post_b0_sense[SENSE_SIZE] = {0};
-                int   post_b0_st = 0;
-                send_scsi(g_hDrive, post_b0_cdb, 10, post_b0_buf, 16,
-                          SCSI_IOCTL_DATA_IN, post_b0_sense, &post_b0_st);
-                printf("[LD]   DIAG: RB 0xB0 @ 0x100000 AFTER LOG SELECT:  ");
-                if (post_b0_st == 0) {
-                    for (int di=0;di<16;di++) printf("%02X ",post_b0_buf[di]);
-                    int blob_loaded = (post_b0_buf[0]==0x04 && post_b0_buf[1]==0xFE);
-                    printf("← blob %s\n", blob_loaded ? "LOADED ✓" : "NOT here");
-                } else {
-                    printf("FAIL (SK=%02X ASC=%02X)\n",
-                           post_b0_sense[2]&0x0F, post_b0_sense[12]);
+                /* Also try RB 0xB0 at 0xC00000 — maybe blob is DMA'd into flash-mapped area */
+                {
+                    UCHAR pb_cdb[10] = {0x3C,0x02,0xB0,0xC0,0x00,0x00,0x00,0x00,0x10,0x00};
+                    UCHAR pb_buf[16]={0}; UCHAR pb_sense[SENSE_SIZE]={0}; int pb_st=0;
+                    send_scsi(g_hDrive, pb_cdb, 10, pb_buf, 16,
+                              SCSI_IOCTL_DATA_IN, pb_sense, &pb_st);
+                    printf("[LD]     RB 0xB0 @ 0xC00000: ");
+                    if (pb_st==0) { for(int di=0;di<8;di++) printf("%02X ",pb_buf[di]); printf("\n"); }
+                    else printf("FAIL (SK=%02X ASC=%02X)\n", pb_sense[2]&0x0F, pb_sense[12]);
+                }
+                /* Blob hdr[8] unchanged check: re-read B0@0x100000 to see if it changed */
+                {
+                    UCHAR pb_cdb[10] = {0x3C,0x02,0xB0,0x10,0x00,0x00,0x00,0x00,0x10,0x00};
+                    UCHAR pb_buf[16]={0}; UCHAR pb_sense[SENSE_SIZE]={0}; int pb_st=0;
+                    send_scsi(g_hDrive, pb_cdb, 10, pb_buf, 16,
+                              SCSI_IOCTL_DATA_IN, pb_sense, &pb_st);
+                    printf("[LD]     RB 0xB0 @ 0x100000 (unchanged?): ");
+                    if (pb_st==0) { for(int di=0;di<16;di++) printf("%02X ",pb_buf[di]); printf("\n"); }
+                    else printf("FAIL\n");
                 }
                 Sleep(50);
             }
@@ -5130,7 +5150,7 @@ fw106_logselect:
                     printf("FAIL (SK=%02X ASC=%02X)\n",
                            post_aa82_sense[2]&0x0F, post_aa82_sense[12]);
                 }
-                Sleep(100);
+                Sleep(2000); /* Give stub time to run before probing */
             }
 
             /* ---- Post-trigger verify: RB 0xE3, guard × 2 ----

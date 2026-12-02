@@ -4852,105 +4852,82 @@ fw106_logselect:
                 if (rb93_st) printf(" [FAIL SK=%02X ASC=%02X ASCQ=%02X]", rb93_sense[2]&0x0F, rb93_sense[12], rb93_sense[13]);
                 printf("\n");
 
-                /* Hook active = MMkv in guard buffer, OR hook intercepted and
-                   rejected RB 0x93 with ILLEGAL_FIELD (SK=05 ASC=24) — that
-                   means the hook took over the dispatch table and is running.
-                   Both are valid stage-1 success signals. */
+                /* Hook active = MMkv at RB 0xE3[0x0C], MMkv in guard buffer,
+                   OR hook intercepted RB 0x93 with ILLEGAL_FIELD (SK=05 ASC=24).
+                   Per pcapng: RB 0xE3 → AF 6E FF 39 00 00 00 04 00 00 00 00 4D 4D 6B 76
+                   is the primary hook-active signal. Guard RB 0x93 → ILLEGAL_FIELD
+                   is secondary confirmation. Both are valid stage-1 success signals. */
+                int rbe3_mmkv = (rbe3_st == 0 &&
+                                 rbe3_buf[0x0C]==0x4D && rbe3_buf[0x0D]==0x4D &&
+                                 rbe3_buf[0x0E]==0x6B && rbe3_buf[0x0F]==0x76);
                 int rb93_illegal = (rb93_st != 0 &&
                                     (rb93_sense[2]&0x0F)==0x05 &&
                                     rb93_sense[12]==0x24);
-                int stage1_ok = rb93_illegal ||
+                int stage1_ok = rbe3_mmkv || rb93_illegal ||
                                 (rb93_st == 0 &&
                                  rb93_buf[0]==0x4D && rb93_buf[1]==0x4D &&
                                  rb93_buf[2]==0x6B && rb93_buf[3]==0x76);
                 printf("[LD]   Stage-1 stub: %s\n",
+                       rbe3_mmkv    ? "ACTIVE (RB E3 MMkv ✓)" :
                        rb93_illegal ? "ACTIVE (hook intercepted 0x93 ✓)" :
                        stage1_ok    ? "ACTIVE (MMkv ✓)" : "NOT active");
                 Sleep(50);
 
                 if (stage1_ok) {
-                    /* Stage-1 hook is running (0x93 intercepted = hook took dispatch).
-                       Stage-2 (0x730 blob) KILLS the stage-1 hook — do NOT send it.
-                       The FreeMKV hook retry loop below will confirm LIVE and do
-                       SET encryption=OFF + stage-2 from there if needed.
-                       Just fall through to the FreeMKV probe loop. */
-                    printf("[LD]   Stage-1 active — letting FreeMKV probe loop confirm\n");
+                    /* Stage-1 hook is running (0x93 intercepted = hook took dispatch,
+                       and RB 0xE3 returns MMkv at [0x0C]).
+                       Per pcapng of MakeMKV on same drive: now send stage-2 (0x730 blob)
+                       to complete activation, then verify with RB 0x77 @ 0x120200. */
+                    printf("[LD]   Stage-1 ACTIVE — sending stage-2 (0x730 blob)...\n");
+
+                    /* LOG SELECT stage-2: 0x730-byte microcode blob.
+                       CDB: 4C 00 00 00 00 00 00 07 30 00 00 00
+                       Same structure as stage-1 but longer blob (0x730 bytes). */
+                    {
+                        UCHAR ls2_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,
+                                             0x00,0x07,0x30,0x00,0x00,0x00};
+                        UCHAR ls2_sense[SENSE_SIZE] = {0};
+                        int   ls2_st = 0;
+                        send_scsi(g_hDrive, ls2_cdb, 12,
+                                  (UCHAR*)logsel2_xd07u_1_06, 0x730,
+                                  SCSI_IOCTL_DATA_OUT, ls2_sense, &ls2_st);
+                        printf("[LD]   LOG SELECT stage-2 (0x730): %s",
+                               ls2_st==0 ? "GOOD" : "FAIL");
+                        if (ls2_st) printf(" (SK=%02X ASC=%02X)",
+                                           ls2_sense[2]&0x0F, ls2_sense[12]);
+                        printf("\n");
+                        Sleep(200);
+                    }
+
+                    /* RB 0x77 @ 0x120200, len=4 — activation confirm.
+                       CDB: 3C 02 77 12 02 00 00 00 04 00 00 00
+                       Per pcapng pkt#359: returns AA 0B E0 FF when fully active. */
+                    {
+                        UCHAR rb77_buf[4]   = {0};
+                        UCHAR rb77_sense[SENSE_SIZE] = {0};
+                        int   rb77_st = rb_data(0x77, 0x120200, rb77_buf, 4, rb77_sense);
+                        printf("[LD]   RB 0x77 @ 0x120200: %02X %02X %02X %02X",
+                               rb77_buf[0],rb77_buf[1],rb77_buf[2],rb77_buf[3]);
+                        if (rb77_st) printf(" [SK=%02X ASC=%02X]",
+                                            rb77_sense[2]&0x0F, rb77_sense[12]);
+                        printf("\n");
+
+                        int active = (rb77_st == 0 &&
+                                      rb77_buf[0]==0xAA && rb77_buf[1]==0x0B &&
+                                      rb77_buf[2]==0xE0 && rb77_buf[3]==0xFF);
+                        if (active) {
+                            printf("[LD] LibreDrive ACTIVE! (Pioneer LOG SELECT / stage-1+2)\n\n");
+                            return 0;
+                        }
+                        printf("[LD]   RB 0x77 ≠ AA 0B E0 FF — not yet active.\n");
+                    }
                 } /* end if stage1_ok */
             } /* end post-trigger verify */
         } /* end LOG SELECT block */
 
-        /* ---- FreeMKV hook probe: READ BUFFER mode=0x0E magic=C0DE ----
-           CDB: 3C 0E C0 DE 00 00 00 00 40 00
-           If the hook is live the firmware returns a non-error response.
-           If not, drive returns CHECK CONDITION (default reject handler).
-           For fw 1.11 (e.g. XD06U ID69): MODE SELECT arms the hook but it
-           installs asynchronously during AACS authentication. Poll with
-           retries to allow the drive time to complete auth and install hook. */
-        UCHAR hook_cdb[10]  = {0x3C, 0x0E, 0xC0, 0xDE, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00};
-        UCHAR hook_buf[64]  = {0};
-        UCHAR hook_sense[SENSE_SIZE] = {0};
-        int   hook_st = 0;
-        int   hook_live = 0;
-        int   hook_try;
-        for (hook_try = 0; hook_try < 10; hook_try++) {
-            memset(hook_buf,   0, sizeof(hook_buf));
-            memset(hook_sense, 0, SENSE_SIZE);
-            hook_st = 0;
-            send_scsi(g_hDrive, hook_cdb, 10, hook_buf, 64,
-                      SCSI_IOCTL_DATA_IN, hook_sense, &hook_st);
-            hook_live = (hook_st == 0);
-            if (hook_try == 0)
-                printf("[LD]   FreeMKV hook probe (3C 0E C0 DE): %s",
-                       hook_live ? "LIVE" : "not active");
-            else
-                printf(" / retry %d: %s", hook_try, hook_live ? "LIVE" : "wait");
-            fflush(stdout);
-            if (hook_live) break;
-            Sleep(500);
-        }
-        printf("\n");
-
-        if (hook_live) {
-            /* ---- SET encryption=OFF: READ BUFFER mode=0x0E subcmd=0x01 param=0x00 ----
-               CDB: 3C 0E C0 DE 01 00 00 00 40 00
-               Response buf[0..3] logged for diagnostics — drive may reset internally. */
-            UCHAR set_cdb[10]  = {0x3C, 0x0E, 0xC0, 0xDE, 0x01, 0x00, 0x00, 0x00, 0x40, 0x00};
-            UCHAR set_buf[64]  = {0};
-            UCHAR set_sense[SENSE_SIZE] = {0};
-            int   set_st = 0;
-            send_scsi(g_hDrive, set_cdb, 10, set_buf, 64,
-                      SCSI_IOCTL_DATA_IN, set_sense, &set_st);
-            printf("[LD]   SET encryption=OFF: %s",
-                   set_st == 0 ? "GOOD" : "FAIL");
-            if (set_st) printf(" (SK=%02X ASC=%02X)",
-                               set_sense[2]&0x0F, set_sense[12]);
-            printf(" [resp: %02X %02X %02X %02X]\n",
-                   set_buf[0], set_buf[1], set_buf[2], set_buf[3]);
-
-            /* Drive may need up to 3s to reinitialize after encryption engine reset.
-               Poll TUR so we know if it's coming back or staying dead. */
-            {
-                int si;
-                printf("[LD]   Post-SET drain: ");
-                fflush(stdout);
-                for (si = 0; si < 6; si++) {
-                    UCHAR tur[6]={0}; UCHAR ts[64]={0}; int tst=0;
-                    int trc = send_scsi(g_hDrive, tur, 6, NULL, 0, SCSI_IOCTL_DATA_IN, ts, &tst);
-                    printf("%s ", (trc==0 && tst==0) ? "RDY" : "wait");
-                    fflush(stdout);
-                    if (trc==0 && tst==0) break;
-                    Sleep(500);
-                }
-                printf("\n");
-            }
-
-            /* Stage-2 LOG SELECT (0x730 blob) is NOT sent here — it overwrites
-               the stage-1 hook code and kills the FreeMKV activation.
-               Stage-1 (0x500 blob) + WB trigger is the complete activation for
-               ID69 fw 1.06. FreeMKV hook handles decryption directly. */
-            printf("[LD] LibreDrive activated! (Pioneer LOG SELECT / FreeMKV hook)\n\n");
-            return 0;
-        }
+        /* FreeMKV hook probe (3C 0E C0 DE) is NOT used for this drive/firmware.
+           Per pcapng of MakeMKV against BDR-XD07U fw1.06 (ID69), the activation
+           check is RB 0x77 → AA 0B E0 FF after stage-2. Skip FreeMKV probe. */
 
     /* ---- Try VID read (renesas.rs VID_CDB) as alternate active check ----
        If the drive is active (encryption bypassed), reading VID directly

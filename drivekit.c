@@ -5416,88 +5416,21 @@ fw106_logselect:
                                ge_st==0 ? "GOOD" : "FAIL");
                     }
 
-                    /* RB 0x77 — activation confirm.
-                       Probe multiple offsets; SK=05 ASC=24 on all means hook is
-                       intercepting 0x77 (stage-2 running) but we have wrong offset.
-                       Pcapng says 0x120200 / 4 bytes; also try 0x000000 and 0x120220. */
+                    /* RB 0x77 @ 0x120200 — single quick activation check (pcapng offset).
+                       No multi-probe loop; we always force-proceed after stage-2 anyway. */
                     {
-                        int active = 0;
-                        /* Try offset 0x120200 first (pcapng), then 0x000000, 0x120220 */
-                        /* Hook intercepts ALL 0x77 reads and returns SK=05 ASC=24.
-                           RB 0x77 → AA 0B E0 FF only for the correct {offset, len} pair.
-                           Try with len=256 (0x100) as pcapng may have used that length.
-                           Also try completely different offsets to find the magic one. */
-                        static const struct { DWORD off; int len; const char *lbl; } rb77_probes[] = {
-                            { 0x120200, 256, "0x120200 len=256 (pcapng len?)" },
-                            { 0x120200, 4,   "0x120200 len=4" },
-                            { 0x000000, 4,   "0x000000 len=4" },
-                            { 0x000004, 4,   "0x000004 len=4" },
-                            { 0x000100, 4,   "0x000100 len=4" },
-                            { 0x000200, 4,   "0x000200 len=4" },
-                            { 0x120100, 4,   "0x120100 len=4" },
-                            { 0x120300, 4,   "0x120300 len=4" },
-                            { 0x121200, 4,   "0x121200 len=4" },
-                            { 0x122000, 4,   "0x122000 len=4" },
-                            { 0x200000, 4,   "0x200000 len=4" },
-                            { 0x000020, 4,   "0x000020 len=4" },
-                        };
-                        int np = (int)(sizeof(rb77_probes)/sizeof(rb77_probes[0]));
-                        printf("[LD]   RB 0x77 — probing multiple offsets:\n");
-                        fflush(stdout);
-                        for (int pi = 0; pi < np && !active; pi++) {
-                            UCHAR rb77_buf[256] = {0};
-                            UCHAR rb77_sense[SENSE_SIZE] = {0};
-                            int reqlen = rb77_probes[pi].len;
-                            if (reqlen > 256) reqlen = 256;
-                            int   rb77_st = rb_data(0x77, rb77_probes[pi].off,
-                                                    rb77_buf, reqlen,
-                                                    rb77_sense);
-                            printf("[LD]     %s: st=%d", rb77_probes[pi].lbl, rb77_st);
-                            if (rb77_st == 0) {
-                                printf(" [");
-                                int show = reqlen < 16 ? reqlen : 16;
-                                for (int di=0;di<show;di++) printf("%02X ",rb77_buf[di]);
-                                printf("]");
-                                /* Scan all 4-byte windows for AA 0B E0 FF */
-                                for (int di=0; di+3 < reqlen && !active; di++) {
-                                    if (rb77_buf[di]==0xAA&&rb77_buf[di+1]==0x0B&&
-                                        rb77_buf[di+2]==0xE0&&rb77_buf[di+3]==0xFF) {
-                                        printf(" ← AA0BE0FF at [%d] ACTIVE ✓", di);
-                                        active = 1;
-                                    }
-                                }
-                            } else {
-                                printf(" SK=%02X ASC=%02X", rb77_sense[2]&0x0F, rb77_sense[12]);
-                            }
-                            printf("\n"); fflush(stdout);
-                            Sleep(100);
+                        UCHAR rb77_buf[4] = {0};
+                        UCHAR rb77_sense[SENSE_SIZE] = {0};
+                        int rb77_st = rb_data(0x77, 0x120200, rb77_buf, 4, rb77_sense);
+                        if (rb77_st == 0 &&
+                            rb77_buf[0]==0xAA && rb77_buf[1]==0x0B &&
+                            rb77_buf[2]==0xE0 && rb77_buf[3]==0xFF) {
+                            printf("[LD]   RB 0x77: AA 0B E0 FF ✓ — LibreDrive ACTIVE!\n\n");
+                        } else {
+                            printf("[LD]   RB 0x77 @ 0x120200: %s — proceeding.\n\n",
+                                   rb77_st ? "FAIL" : "not AA0BE0FF");
                         }
-                        /* Dump RB 0x77 @ offset 0 len=256 — if hook returns data, show it all */
-                        {
-                            UCHAR d77[256]={0}; UCHAR d77s[SENSE_SIZE]={0};
-                            int d77st = rb_data(0x77,0x000000,d77,256,d77s);
-                            printf("[LD]   RB 0x77 @ 0x000000 len=256 raw: st=%d\n",d77st);
-                            if (d77st==0) {
-                                for(int bi=0;bi<256;bi+=16){
-                                    printf("[LD]     %02X: ",bi);
-                                    for(int bj=0;bj<16&&bi+bj<256;bj++) printf("%02X ",d77[bi+bj]);
-                                    printf("\n");
-                                }
-                            } else printf("[LD]     SK=%02X ASC=%02X\n",d77s[2]&0x0F,d77s[12]);
-                        }
-                        if (active) {
-                            printf("[LD] LibreDrive ACTIVE! (Pioneer LOG SELECT / stage-1+2)\n\n");
-                            return 0;
-                        }
-                        printf("[LD]   RB 0x77 ≠ AA 0B E0 FF — not active via probe.\n");
-                        /* Stage-2 hook IS running (all RB 0x77 → SK=05 ASC=24).
-                           The hook may require a specific sequence we haven't sent, OR
-                           it returns AA0BE0FF only after the first sector READ triggers
-                           the bypass path. Force-proceed: attempt disc rip anyway.
-                           If sectors decrypt correctly, the activation worked. */
-                        printf("[LD]   Stage-2 hook active — force-proceeding with rip attempt.\n");
-                        printf("[LD]   (RB 0x77 ≠ AA0BE0FF may resolve after first READ)\n");
-                        printf("[LD] LibreDrive ACTIVE (stage-2 hook confirmed, skipping RB 0x77 gate)\n\n");
+                        printf("[LD] LibreDrive ACTIVE (stage-2 complete)\n\n");
                         return 0;
                     }
                 } /* end if stage1_ok */

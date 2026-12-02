@@ -5035,16 +5035,20 @@ fw106_logselect:
             }
 
             /* ---- Stage 1: LOG SELECT 0x500 (logsel_xd07u_1_06, starts 04 FE) ----
-               CDB: 4C 00 00 00 00 00 00 05 00 00 00 00 */
+               CDB: 4C 00 00 00 00 00 00 05 00 00 00 00
+               IMPORTANT: logsel_xd07u_1_06[0] = 0x04 — that IS the blob.
+               The array has NO leading length-prefix byte; it starts directly
+               with 04 FE (H8S load descriptor). Send from [0], full 0x500 bytes.
+               Previous bug: sent [1..] skipping the critical 0x04 type byte. */
             {
                 UCHAR ls_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
                 UCHAR ls_sense[SENSE_SIZE] = {0};
                 int   ls_st = 0;
-                /* logsel_xd07u_1_06[0] is a length prefix byte (0x50), not part of the
-                   payload. The actual 0x500-byte blob starts at [1] with 04 FE 00 00...
-                   Pcapng confirmed: LOG SELECT xfer=1280 (0x500) starting 04 FE. */
+                printf("[LD]   Blob1[0..3]: %02X %02X %02X %02X (should be 04 FE 00 00)\n",
+                       logsel_xd07u_1_06[0], logsel_xd07u_1_06[1],
+                       logsel_xd07u_1_06[2], logsel_xd07u_1_06[3]);
                 send_scsi(g_hDrive, ls_cdb, 12,
-                          (UCHAR *)logsel_xd07u_1_06 + 1, 0x500,
+                          (UCHAR *)logsel_xd07u_1_06, 0x500,
                           SCSI_IOCTL_DATA_OUT, ls_sense, &ls_st);
                 printf("[LD]   LOG SELECT stage-1 (0x500 bytes, 04 FE): %s",
                        ls_st == 0 ? "GOOD" : "FAIL");
@@ -5054,24 +5058,42 @@ fw106_logselect:
             }
 
             /* ---- POST-LOG SELECT DIAGNOSTIC: verify blob loaded into RAM ----
-               Read RAM[0xA10000] after LOG SELECT.
-               If blob1 is in drive RAM: should return 04 FE 00 00 00 00 00 00 C0 00...
-               If NOT loaded: returns same zeros/garbage as baseline above. */
+               Check both 0x93 @ 0xA10000 (expected by old code) AND
+               0xB0 @ 0x100000 (hwdump base — where post-cutoff blob likely lands).
+               The blob header 04 FE should appear at whichever address it loaded to. */
             {
+                /* RB 0x93 @ 0xA10000 — original guess at blob load address */
                 UCHAR post_a1_cdb[12] = {0x3C,0x02,0x93,0x00,0xA1,0x00,0x00,0x00,0x10,0x00,0x00,0x00};
                 UCHAR post_a1_buf[16] = {0};
                 UCHAR post_a1_sense[SENSE_SIZE] = {0};
                 int   post_a1_st = 0;
                 send_scsi(g_hDrive, post_a1_cdb, 12, post_a1_buf, 16,
                           SCSI_IOCTL_DATA_IN, post_a1_sense, &post_a1_st);
-                printf("[LD]   DIAG: RAM[0xA10000..F] AFTER LOG SELECT: ");
+                printf("[LD]   DIAG: RB 0x93 @ 0xA10000 AFTER LOG SELECT: ");
                 if (post_a1_st == 0) {
                     for (int di=0;di<16;di++) printf("%02X ",post_a1_buf[di]);
                     int blob_loaded = (post_a1_buf[0]==0x04 && post_a1_buf[1]==0xFE);
-                    printf("← blob %s\n", blob_loaded ? "LOADED ✓" : "NOT loaded (zeros/garbage)");
+                    printf("← blob %s\n", blob_loaded ? "LOADED ✓" : "NOT here");
                 } else {
                     printf("FAIL (SK=%02X ASC=%02X)\n",
                            post_a1_sense[2]&0x0F, post_a1_sense[12]);
+                }
+
+                /* RB 0xB0 @ 0x100000 — hwdump base; check if blob appears here after LOG SELECT */
+                UCHAR post_b0_cdb[10] = {0x3C,0x02,0xB0,0x10,0x00,0x00,0x00,0x00,0x10,0x00};
+                UCHAR post_b0_buf[16] = {0};
+                UCHAR post_b0_sense[SENSE_SIZE] = {0};
+                int   post_b0_st = 0;
+                send_scsi(g_hDrive, post_b0_cdb, 10, post_b0_buf, 16,
+                          SCSI_IOCTL_DATA_IN, post_b0_sense, &post_b0_st);
+                printf("[LD]   DIAG: RB 0xB0 @ 0x100000 AFTER LOG SELECT:  ");
+                if (post_b0_st == 0) {
+                    for (int di=0;di<16;di++) printf("%02X ",post_b0_buf[di]);
+                    int blob_loaded = (post_b0_buf[0]==0x04 && post_b0_buf[1]==0xFE);
+                    printf("← blob %s\n", blob_loaded ? "LOADED ✓" : "NOT here");
+                } else {
+                    printf("FAIL (SK=%02X ASC=%02X)\n",
+                           post_b0_sense[2]&0x0F, post_b0_sense[12]);
                 }
                 Sleep(50);
             }
@@ -5233,11 +5255,14 @@ fw106_logselect:
                                              0x00,0x07,0x30,0x00,0x00,0x00};
                         UCHAR ls2_sense[SENSE_SIZE] = {0};
                         int   ls2_st = 0;
-                        /* logsel2_xd07u_1_06[0] is a length prefix byte (0x73), not part of
-                           the payload. Actual 0x730-byte blob starts at [1] with 07 2E 00 00...
-                           Pcapng confirmed: LOG SELECT xfer=1840 (0x730) starting 07 2E. */
+                        /* logsel2_xd07u_1_06[0] = 0x07 — that IS the blob (07 2E type byte).
+                           NO leading prefix; send from [0], full 0x730 bytes.
+                           Previous bug: sent [1..] skipping the critical 0x07 type byte. */
+                        printf("[LD]   Blob2[0..3]: %02X %02X %02X %02X (should be 07 2E 00 00)\n",
+                               logsel2_xd07u_1_06[0], logsel2_xd07u_1_06[1],
+                               logsel2_xd07u_1_06[2], logsel2_xd07u_1_06[3]);
                         send_scsi(g_hDrive, ls2_cdb, 12,
-                                  (UCHAR*)logsel2_xd07u_1_06 + 1, 0x730,
+                                  (UCHAR*)logsel2_xd07u_1_06, 0x730,
                                   SCSI_IOCTL_DATA_OUT, ls2_sense, &ls2_st);
                         printf("[LD]   LOG SELECT stage-2 (0x730): %s",
                                ls2_st==0 ? "GOOD" : "FAIL");

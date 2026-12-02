@@ -4901,25 +4901,39 @@ fw106_logselect:
 
                     /* RB 0x77 @ 0x120200, len=4 — activation confirm.
                        CDB: 3C 02 77 12 02 00 00 00 04 00 00 00
-                       Per pcapng pkt#359: returns AA 0B E0 FF when fully active. */
+                       Per pcapng pkt#359: returns AA 0B E0 FF when fully active.
+                       Stage-2 may need a moment to init; retry up to 15× at 200ms. */
                     {
-                        UCHAR rb77_buf[4]   = {0};
-                        UCHAR rb77_sense[SENSE_SIZE] = {0};
-                        int   rb77_st = rb_data(0x77, 0x120200, rb77_buf, 4, rb77_sense);
-                        printf("[LD]   RB 0x77 @ 0x120200: %02X %02X %02X %02X",
-                               rb77_buf[0],rb77_buf[1],rb77_buf[2],rb77_buf[3]);
-                        if (rb77_st) printf(" [SK=%02X ASC=%02X]",
-                                            rb77_sense[2]&0x0F, rb77_sense[12]);
+                        int active = 0;
+                        int rb77_try;
+                        printf("[LD]   RB 0x77 @ 0x120200:");
+                        fflush(stdout);
+                        for (rb77_try = 0; rb77_try < 15; rb77_try++) {
+                            UCHAR rb77_buf[4]   = {0};
+                            UCHAR rb77_sense[SENSE_SIZE] = {0};
+                            int   rb77_st = rb_data(0x77, 0x120200, rb77_buf, 4, rb77_sense);
+                            if (rb77_try == 0)
+                                printf(" %02X %02X %02X %02X",
+                                       rb77_buf[0],rb77_buf[1],rb77_buf[2],rb77_buf[3]);
+                            if (rb77_st == 0 &&
+                                rb77_buf[0]==0xAA && rb77_buf[1]==0x0B &&
+                                rb77_buf[2]==0xE0 && rb77_buf[3]==0xFF) {
+                                active = 1;
+                                break;
+                            }
+                            if (rb77_st) printf(" [SK=%02X ASC=%02X retry %d]",
+                                                rb77_sense[2]&0x0F, rb77_sense[12],
+                                                rb77_try+1);
+                            else         printf(" [≠AA0BE0FF retry %d]", rb77_try+1);
+                            fflush(stdout);
+                            Sleep(200);
+                        }
                         printf("\n");
-
-                        int active = (rb77_st == 0 &&
-                                      rb77_buf[0]==0xAA && rb77_buf[1]==0x0B &&
-                                      rb77_buf[2]==0xE0 && rb77_buf[3]==0xFF);
                         if (active) {
                             printf("[LD] LibreDrive ACTIVE! (Pioneer LOG SELECT / stage-1+2)\n\n");
                             return 0;
                         }
-                        printf("[LD]   RB 0x77 ≠ AA 0B E0 FF — not yet active.\n");
+                        printf("[LD]   RB 0x77 ≠ AA 0B E0 FF after retries — not active.\n");
                     }
                 } /* end if stage1_ok */
             } /* end post-trigger verify */

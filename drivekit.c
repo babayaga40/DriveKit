@@ -6262,32 +6262,12 @@ static int cmd_ripuhd(void) {
         }
     }
 
-    /* Post-activation settle: wait for drive to reinitialize after LibreDrive
-       activation (especially FreeMKV hook path which resets encryption state).
-       Poll TEST UNIT READY up to 15s — drive may spin up and re-read disc TOC. */
-    {
-        int settle_i;
-        printf("  Settle    : waiting for drive to ready after activation...\n");
-        fflush(stdout);
-        for (settle_i = 0; settle_i < 30; settle_i++) {
-            UCHAR tur[6] = {0x00,0,0,0,0,0};
-            UCHAR tur_sense[64] = {0};
-            int tur_st = 0;
-            int tur_rc = send_scsi(g_hDrive, tur, 6, NULL, 0, SCSI_IOCTL_DATA_IN, tur_sense, &tur_st);
-            if (tur_rc == 0 && tur_st == 0) {
-                printf("  Settle    : drive ready (after %dms)\n", settle_i * 500);
-                break;
-            }
-            /* SK=02 ASC=04 = NOT READY, becoming ready — normal spin-up */
-            /* SK=02 ASC=3A = medium not present — no disc, fail early     */
-            UCHAR sk = tur_sense[2] & 0x0F, asc = tur_sense[12];
-            if (sk == 0x02 && asc == 0x3A) {
-                printf("  Settle    : no disc in drive\n");
-                break;
-            }
-            Sleep(500);
-        }
-    }
+    /* Post-activation settle: pcapng shows MakeMKV does NOT send TUR between
+       stage-2 and the first real READ. The stage-2 hook may intercept or stall
+       TUR while it finalises, causing a 35s timeout. Skip TUR polling for the
+       LibreDrive path and go straight to SET_CD_SPEED, matching MakeMKV exactly. */
+    printf("  Settle    : drive ready (LibreDrive path — skipping TUR poll)\n");
+    fflush(stdout);
 
     /* SET CD SPEED — request maximum read speed (replicates MakeMKV sequence).
        Byte 10 = 0x83 is a Pioneer vendor-specific flag to unlock full speed. */

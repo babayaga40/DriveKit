@@ -5121,12 +5121,16 @@ fw106_logselect:
             /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → hook entry point ----
                The trigger writes a function pointer to RAM[0xAA82].
                Blob1 stub polls that slot and calls the pointer when non-zero.
-               In the pcapng session blob1 loaded at 0xA10000, so the hook entry
-               at blob1_base+0x3E4 = 0xA103E4 was correct for THAT session.
-               For this drive (ID69/8D31) blob1 header[8..10]=C0 00 00 → loads at
-               0xC00000. Correct trigger = 0xC003E4 = 0xC00000 + 0x3E4. */
+               In the pcapng session: WR_BUF 3B 02 93 00 AA 82 → data 00 A1 03 E4.
+               That is 0x00A103E4 = blob1_base(0xA10000) + 0x3E4 (entry point offset).
+               Blob header[8..10]=C0 00 00 is a size/flags field, NOT the load address.
+               The blob loads into SRAM at 0xA10000 (confirmed: drive resets when that
+               address is called without blob loaded, meaning real code is there in SRAM).
+               Earlier runs with 0xA103E4 triggered a reset because the blob wasn't loaded
+               yet (prefix bug: sending array+1 skipped the 0x04 load descriptor).
+               Now that the blob loads correctly, 0xA103E4 IS the right trigger. */
             {
-                UCHAR trig_data[4] = {0x00, 0xC0, 0x03, 0xE4};  /* 0x00C003E4 = 0xC00000+0x3E4 */
+                UCHAR trig_data[4] = {0x00, 0xA1, 0x03, 0xE4};  /* 0x00A103E4 = blob1_base+0x3E4 (pcapng confirmed) */
                 UCHAR trig_cdb[10] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00};
                 UCHAR trig_sense[SENSE_SIZE] = {0};
                 int   trig_st = 0;
@@ -5149,7 +5153,7 @@ fw106_logselect:
                 if (post_aa82_st == 0) {
                     printf("%02X %02X %02X %02X",
                            post_aa82_buf[0],post_aa82_buf[1],post_aa82_buf[2],post_aa82_buf[3]);
-                    int trig_ok = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0xC0 &&
+                    int trig_ok = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0xA1 &&
                                    post_aa82_buf[2]==0x03 && post_aa82_buf[3]==0xE4);
                     printf(" %s\n", trig_ok ? "← trigger LANDED ✓" : "← trigger DID NOT LAND");
                 } else {

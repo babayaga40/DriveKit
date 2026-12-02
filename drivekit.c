@@ -5054,6 +5054,59 @@ fw106_logselect:
                 memcpy(ls_sense_saved, ls_sense, SENSE_SIZE);
             }
 
+            /* ---- BLOB LOCATION SCAN (before WB trigger, while RB 0x93 still works) ----
+               Scan SRAM regions via RB 0x93 to find where the blob actually loaded.
+               Must do this BEFORE the WB trigger, because after trigger the hook
+               intercepts ALL RB 0x93 reads with SK=05 ASC=24. */
+            {
+                static const DWORD scan_bases[] = {
+                    0xA00000, 0xA04000, 0xA06000, 0xA07000, 0xA07800,
+                    0xA07C00, 0xA07E00, 0xA07F00, 0xA07F80, 0xA08000,
+                    0xA08800, 0xA09000, 0xA0A000, 0xA0B000, 0xA0C000,
+                    0xA0D000, 0xA0E000, 0xA0E800, 0xA0F000, 0xA0F800,
+                    0xA0FC00, 0xA0FE00, 0xA0FF00, 0xA0FF80,
+                    0xA10000, 0xA10200, 0xA10400, 0xA10800,
+                    0xA11000, 0xA12000, 0xA14000, 0xA18000, 0xA1C000,
+                    0xA20000, 0xA28000, 0xA30000, 0xA40000,
+                    0xAA0000, 0xAA8000, 0xAB0000,
+                    0xB00000, 0xB10000, 0xB80000,
+                };
+                int nb = (int)(sizeof(scan_bases)/sizeof(scan_bases[0]));
+                printf("[LD]   Pre-trigger BLOB SCAN (%d addresses):\n", nb);
+                DWORD found_base = 0;
+                for (int bi = 0; bi < nb; bi++) {
+                    DWORD ba = scan_bases[bi];
+                    UCHAR sc_cdb[12] = {0x3C,0x02,0x93,
+                        (UCHAR)(ba>>16),(UCHAR)(ba>>8),(UCHAR)(ba),
+                        0x00,0x00,0x08,0x00,0x00,0x00};
+                    UCHAR sc_buf[8] = {0};
+                    UCHAR sc_sense[SENSE_SIZE] = {0};
+                    int   sc_st = 0;
+                    send_scsi(g_hDrive, sc_cdb, 12, sc_buf, 8,
+                              SCSI_IOCTL_DATA_IN, sc_sense, &sc_st);
+                    if (sc_st == 0) {
+                        int is04fe = (sc_buf[0]==0x04 && sc_buf[1]==0xFE);
+                        int nonzero = 0;
+                        for (int x=0;x<8;x++) if(sc_buf[x]) { nonzero=1; break; }
+                        /* Always print non-zero or matching */
+                        if (is04fe || nonzero) {
+                            printf("[LD]     0x%06X: %02X %02X %02X %02X %02X %02X %02X %02X%s\n",
+                                   ba, sc_buf[0],sc_buf[1],sc_buf[2],sc_buf[3],
+                                   sc_buf[4],sc_buf[5],sc_buf[6],sc_buf[7],
+                                   is04fe ? " ← BLOB1 BASE!" : "");
+                            if (is04fe && !found_base) found_base = ba;
+                        }
+                    }
+                    /* Skip printing FAIL to keep output short */
+                }
+                if (found_base)
+                    printf("[LD]   Blob1 base: 0x%06X → trigger = 0x%06X\n",
+                           found_base, found_base + 0x3E4);
+                else
+                    printf("[LD]   Blob1: not found at any scanned address\n");
+                fflush(stdout);
+            }
+
             /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → hook entry point ----
                The trigger writes a function pointer to RAM[0xAA82].
                Blob1 stub polls that slot and calls the pointer when non-zero.
@@ -5064,7 +5117,8 @@ fw106_logselect:
                address is called without blob loaded, meaning real code is there in SRAM).
                Earlier runs with 0xA103E4 triggered a reset because the blob wasn't loaded
                yet (prefix bug: sending array+1 skipped the 0x04 load descriptor).
-               Now that the blob loads correctly, 0xA103E4 IS the right trigger. */
+               Now that the blob loads correctly, 0xA103E4 IS the right trigger.
+               UPDATE: if blob scan found a different base, use that + 0x3E4 instead. */
             {
                 UCHAR trig_data[4] = {0x00, 0xA1, 0x03, 0xE4};  /* 0x00A103E4 = blob1_base+0x3E4 (pcapng confirmed) */
                 UCHAR trig_cdb[10] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00};

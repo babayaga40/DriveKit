@@ -3733,7 +3733,7 @@ static int diag_write(UCHAR selector, DWORD addr, const UCHAR *data, UCHAR len) 
    Captured from MakeMKV USB traffic. Plaintext H8S/2600 machine code.
    LS1 (0x500): stub patching firmware dispatch table at 0x00A100FE
    LS2 (0x730): full LibreDrive engine loaded at 0x00A103E4 in drive RAM */
-static const UCHAR logsel_xd07u_1_06[0x503] = { /* [0..2]=0x50 50 50 prefix; real blob at [3..0x502] */
+static const UCHAR logsel_xd07u_1_06[0x500] = { /* blob starts at [0] with 04 FE — no prefix bytes */
     /* Exact 0x500-byte LOG SELECT #1 payload from MakeMKV USB capture.
     NO framing header — this is the raw SCSI data transfer content. */
     0x04,0xfe,0x00,0x00,0x00,0x00,0x00,0x00,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
@@ -3818,7 +3818,7 @@ static const UCHAR logsel_xd07u_1_06[0x503] = { /* [0..2]=0x50 50 50 prefix; rea
     0x20,0x6f,0x6e,0x6c,0x79,0x2e,0x0d,0x0a,0x0d,0x0a,0x0d,0x0a,0x0d,0x0a,0x0d,0x0a,
 };
 
-static const UCHAR logsel2_xd07u_1_06[0x733] = { /* [0..2]=0x73 73 73 prefix; real blob at [3..0x732] */
+static const UCHAR logsel2_xd07u_1_06[0x730] = { /* blob starts at [0] with 07 2E — no prefix bytes */
     /* Exact 0x730-byte LOG SELECT #2 payload from MakeMKV USB capture.
     NO framing header — this is the raw SCSI data transfer content. */
     0x07,0x2e,0x00,0x00,0x00,0x00,0x00,0x00,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
@@ -5044,14 +5044,13 @@ fw106_logselect:
                 UCHAR ls_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
                 UCHAR ls_sense[SENSE_SIZE] = {0};
                 int   ls_st = 0;
-                /* logsel_xd07u_1_06[0..2] = 0x50 50 50 are length prefix bytes, NOT part of the blob.
-                   The actual 0x500-byte blob starts at [3] with 04 FE 00 00...
-                   Send from [3], length 0x500. */
+                /* logsel_xd07u_1_06[0] = 0x04 — blob starts directly at [0] with 04 FE.
+                   No prefix bytes. Send from [0], length 0x500. */
                 printf("[LD]   Blob1[0..3]: %02X %02X %02X %02X (should be 04 FE 00 00)\n",
-                       logsel_xd07u_1_06[3], logsel_xd07u_1_06[4],
-                       logsel_xd07u_1_06[5], logsel_xd07u_1_06[6]);
+                       logsel_xd07u_1_06[0], logsel_xd07u_1_06[1],
+                       logsel_xd07u_1_06[2], logsel_xd07u_1_06[3]);
                 send_scsi(g_hDrive, ls_cdb, 12,
-                          (UCHAR *)logsel_xd07u_1_06 + 3, 0x500,
+                          (UCHAR *)logsel_xd07u_1_06, 0x500,
                           SCSI_IOCTL_DATA_OUT, ls_sense, &ls_st);
                 printf("[LD]   LOG SELECT stage-1 (0x500 bytes, 04 FE): %s",
                        ls_st == 0 ? "GOOD" : "FAIL");
@@ -5240,14 +5239,13 @@ fw106_logselect:
                                              0x00,0x07,0x30,0x00,0x00,0x00};
                         UCHAR ls2_sense[SENSE_SIZE] = {0};
                         int   ls2_st = 0;
-                        /* logsel2_xd07u_1_06[0..2] = 0x73 73 73 are length prefix bytes, NOT part of the blob.
-                           The actual 0x730-byte blob starts at [3] with 07 2E 00 00...
-                           Send from [3], length 0x730. */
+                        /* logsel2_xd07u_1_06[0] = 0x07 — blob starts directly at [0] with 07 2E.
+                           No prefix bytes. Send from [0], length 0x730. */
                         printf("[LD]   Blob2[0..3]: %02X %02X %02X %02X (should be 07 2E 00 00)\n",
-                               logsel2_xd07u_1_06[3], logsel2_xd07u_1_06[4],
-                               logsel2_xd07u_1_06[5], logsel2_xd07u_1_06[6]);
+                               logsel2_xd07u_1_06[0], logsel2_xd07u_1_06[1],
+                               logsel2_xd07u_1_06[2], logsel2_xd07u_1_06[3]);
                         send_scsi(g_hDrive, ls2_cdb, 12,
-                                  (UCHAR*)logsel2_xd07u_1_06 + 3, 0x730,
+                                  (UCHAR*)logsel2_xd07u_1_06, 0x730,
                                   SCSI_IOCTL_DATA_OUT, ls2_sense, &ls2_st);
                         printf("[LD]   LOG SELECT stage-2 (0x730): %s",
                                ls2_st==0 ? "GOOD" : "FAIL");

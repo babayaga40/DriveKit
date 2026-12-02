@@ -5039,7 +5039,12 @@ fw106_logselect:
                IMPORTANT: logsel_xd07u_1_06[0] = 0x04 — that IS the blob.
                The array has NO leading length-prefix byte; it starts directly
                with 04 FE (H8S load descriptor). Send from [0], full 0x500 bytes.
-               Previous bug: sent [1..] skipping the critical 0x04 type byte. */
+               Previous bug: sent [1..] skipping the critical 0x04 type byte.
+               TIMING: do NOT printf/Sleep between LOG SELECT and WB trigger.
+               The blob1 stub polls RAM[0xAA82] briefly after loading (~1ms window
+               per pcapng). Defer all output until AFTER the trigger fires. */
+            int ls_st_saved = 0;
+            UCHAR ls_sense_saved[SENSE_SIZE] = {0};
             {
                 UCHAR ls_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
                 UCHAR ls_sense[SENSE_SIZE] = {0};
@@ -5049,14 +5054,13 @@ fw106_logselect:
                 printf("[LD]   Blob1[0..3]: %02X %02X %02X %02X (should be 04 FE 00 00)\n",
                        logsel_xd07u_1_06[0], logsel_xd07u_1_06[1],
                        logsel_xd07u_1_06[2], logsel_xd07u_1_06[3]);
+                fflush(stdout); /* flush before the timing-critical section */
                 send_scsi(g_hDrive, ls_cdb, 12,
                           (UCHAR *)logsel_xd07u_1_06, 0x500,
                           SCSI_IOCTL_DATA_OUT, ls_sense, &ls_st);
-                printf("[LD]   LOG SELECT stage-1 (0x500 bytes, 04 FE): %s",
-                       ls_st == 0 ? "GOOD" : "FAIL");
-                if (ls_st) printf(" (SK=%02X ASC=%02X)", ls_sense[2]&0x0F, ls_sense[12]);
-                printf("\n");
-                Sleep(10); /* minimal delay — blob1 stub polls AA82 briefly; go straight to trigger */
+                /* Save result — print AFTER trigger fires to minimize LOG SELECT→trigger gap */
+                ls_st_saved = ls_st;
+                memcpy(ls_sense_saved, ls_sense, SENSE_SIZE);
             }
 
             /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → hook entry point ----
@@ -5078,6 +5082,11 @@ fw106_logselect:
                 send_scsi(g_hDrive, trig_cdb, 10,
                           trig_data, 4,
                           SCSI_IOCTL_DATA_OUT, trig_sense, &trig_st);
+                /* Now safe to print — trigger already fired */
+                printf("[LD]   LOG SELECT stage-1 (0x500 bytes, 04 FE): %s",
+                       ls_st_saved == 0 ? "GOOD" : "FAIL");
+                if (ls_st_saved) printf(" (SK=%02X ASC=%02X)", ls_sense_saved[2]&0x0F, ls_sense_saved[12]);
+                printf("\n");
                 printf("[LD]   WRITE BUFFER trigger (3B 02 93 00 AA 82 → 00A103E4): %s",
                        trig_st == 0 ? "GOOD" : "FAIL");
                 if (trig_st) printf(" (SK=%02X ASC=%02X)", trig_sense[2]&0x0F, trig_sense[12]);

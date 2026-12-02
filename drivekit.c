@@ -5292,40 +5292,66 @@ fw106_logselect:
                         Sleep(200);
                     }
 
-                    /* RB 0x77 @ 0x120200 — activation confirm.
-                       Pcapng analysis: the drive returns 36 bytes total for this read,
-                       not 4. The first 32 bytes are a disc-state block; AA 0B E0 FF
-                       is at bytes[32..35] (offset 0x20 within the response).
-                       Requesting only 4 bytes gave us bytes[0..3] = 3E 2C 0D 01
-                       which is never the activation marker — wrong check.
-                       Fix: read 36 bytes, check buf[32..35] for AA 0B E0 FF.
-                       Also try offset 0x120220 (= 0x120200 + 0x20) for 4 bytes as
-                       a fallback in case the drive respects the offset correctly. */
+                    /* RB 0x77 — activation confirm.
+                       Probe multiple offsets; SK=05 ASC=24 on all means hook is
+                       intercepting 0x77 (stage-2 running) but we have wrong offset.
+                       Pcapng says 0x120200 / 4 bytes; also try 0x000000 and 0x120220. */
                     {
                         int active = 0;
-                        int rb77_try;
-                        /* RB 0x77 @ 0x120200: read 4 bytes, check buf[0..3] = AA 0B E0 FF.
-                           Reference dumpxd07.c confirms: 4-byte read, activation marker
-                           at bytes[0..3]. Earlier 36-byte/offset-32 theory was wrong. */
-                        printf("[LD]   RB 0x77 @ 0x120200 (4 bytes, checking [0:3]):\n");
+                        /* Try offset 0x120200 first (pcapng), then 0x000000, 0x120220 */
+                        static const struct { DWORD off; int len; const char *lbl; } rb77_probes[] = {
+                            { 0x120200, 4,  "0x120200 len=4 (pcapng)" },
+                            { 0x000000, 4,  "0x000000 len=4" },
+                            { 0x000000, 36, "0x000000 len=36 (check [32..35])" },
+                            { 0x120220, 4,  "0x120220 len=4" },
+                            { 0x120000, 4,  "0x120000 len=4" },
+                        };
+                        int np = (int)(sizeof(rb77_probes)/sizeof(rb77_probes[0]));
+                        printf("[LD]   RB 0x77 — probing multiple offsets:\n");
                         fflush(stdout);
-                        for (rb77_try = 0; rb77_try < 5; rb77_try++) {
-                            UCHAR rb77_buf[4]   = {0};
+                        for (int pi = 0; pi < np && !active; pi++) {
+                            UCHAR rb77_buf[36] = {0};
                             UCHAR rb77_sense[SENSE_SIZE] = {0};
-                            int   rb77_st = rb_data(0x77, 0x120200, rb77_buf, 4, rb77_sense);
-                            printf("[LD]     try %d: st=%d buf=%02X %02X %02X %02X",
-                                   rb77_try+1, rb77_st,
-                                   rb77_buf[0],rb77_buf[1],rb77_buf[2],rb77_buf[3]);
-                            if (rb77_st) printf(" SK=%02X ASC=%02X", rb77_sense[2]&0x0F, rb77_sense[12]);
-                            printf("\n");
-                            fflush(stdout);
-                            if (rb77_st == 0 &&
-                                rb77_buf[0]==0xAA && rb77_buf[1]==0x0B &&
-                                rb77_buf[2]==0xE0 && rb77_buf[3]==0xFF) {
-                                active = 1;
-                                break;
+                            int   rb77_st = rb_data(0x77, rb77_probes[pi].off,
+                                                    rb77_buf, rb77_probes[pi].len,
+                                                    rb77_sense);
+                            printf("[LD]     %s: st=%d", rb77_probes[pi].lbl, rb77_st);
+                            if (rb77_st == 0) {
+                                printf(" [");
+                                int show = rb77_probes[pi].len < 8 ? rb77_probes[pi].len : 8;
+                                for (int di=0;di<show;di++) printf("%02X ",rb77_buf[di]);
+                                printf("]");
+                                /* Check buf[0..3] */
+                                if (rb77_buf[0]==0xAA&&rb77_buf[1]==0x0B&&
+                                    rb77_buf[2]==0xE0&&rb77_buf[3]==0xFF) {
+                                    printf(" ← AA0BE0FF [0..3] ACTIVE ✓");
+                                    active = 1;
+                                }
+                                /* Check buf[32..35] for 36-byte read */
+                                if (!active && rb77_probes[pi].len >= 36 &&
+                                    rb77_buf[32]==0xAA&&rb77_buf[33]==0x0B&&
+                                    rb77_buf[34]==0xE0&&rb77_buf[35]==0xFF) {
+                                    printf(" ← AA0BE0FF [32..35] ACTIVE ✓");
+                                    active = 1;
+                                }
+                            } else {
+                                printf(" SK=%02X ASC=%02X", rb77_sense[2]&0x0F, rb77_sense[12]);
                             }
-                            Sleep(200);
+                            printf("\n"); fflush(stdout);
+                            Sleep(100);
+                        }
+                        /* Also dump full RB 0x77 @ 0x120200 len=36 for inspection */
+                        {
+                            UCHAR d77[36]={0}; UCHAR d77s[SENSE_SIZE]={0};
+                            int d77st = rb_data(0x77,0x120200,d77,36,d77s);
+                            printf("[LD]   RB 0x77 @ 0x120200 len=36 raw: st=%d\n",d77st);
+                            if (d77st==0) {
+                                for(int bi=0;bi<36;bi+=16){
+                                    printf("[LD]     %02X: ",bi);
+                                    for(int bj=0;bj<16&&bi+bj<36;bj++) printf("%02X ",d77[bi+bj]);
+                                    printf("\n");
+                                }
+                            } else printf("[LD]     SK=%02X ASC=%02X\n",d77s[2]&0x0F,d77s[12]);
                         }
                         if (active) {
                             printf("[LD] LibreDrive ACTIVE! (Pioneer LOG SELECT / stage-1+2)\n\n");

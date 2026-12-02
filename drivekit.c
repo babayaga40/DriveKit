@@ -5103,6 +5103,55 @@ fw106_logselect:
                     }
                 }
 
+                /* Scan multiple SRAM regions to find where blob actually loaded.
+                   We know it's NOT at 0xA10000 (reads as zeros). Try other bases. */
+                {
+                    static const struct { DWORD base; const char *lbl; } scan_bases[] = {
+                        { 0xA00000, "0xA00000" },
+                        { 0xA08000, "0xA08000" },
+                        { 0xA0C000, "0xA0C000" },
+                        { 0xA0E000, "0xA0E000" },
+                        { 0xA0F000, "0xA0F000" },
+                        { 0xA0F800, "0xA0F800" },
+                        { 0xA10200, "0xA10200" },
+                        { 0xA10400, "0xA10400" },
+                        { 0xA20000, "0xA20000" },
+                        { 0xA30000, "0xA30000" },
+                        { 0xAA0000, "0xAA0000" },
+                        { 0xB00000, "0xB00000" },
+                    };
+                    int nb = (int)(sizeof(scan_bases)/sizeof(scan_bases[0]));
+                    printf("[LD]   BLOB SCAN: searching for 04 FE in SRAM...\n");
+                    for (int bi = 0; bi < nb; bi++) {
+                        DWORD ba = scan_bases[bi].base;
+                        UCHAR sc_cdb[12] = {0x3C,0x02,0x93,
+                            (UCHAR)(ba>>16),(UCHAR)(ba>>8),(UCHAR)(ba),
+                            0x00,0x00,0x08,0x00,0x00,0x00};
+                        UCHAR sc_buf[8] = {0};
+                        UCHAR sc_sense[SENSE_SIZE] = {0};
+                        int   sc_st = 0;
+                        send_scsi(g_hDrive, sc_cdb, 12, sc_buf, 8,
+                                  SCSI_IOCTL_DATA_IN, sc_sense, &sc_st);
+                        if (sc_st == 0) {
+                            int is04fe = (sc_buf[0]==0x04 && sc_buf[1]==0xFE);
+                            int is072e = (sc_buf[0]==0x07 && sc_buf[1]==0x2E);
+                            int nonzero = 0;
+                            for (int x=0;x<8;x++) if(sc_buf[x]) { nonzero=1; break; }
+                            if (is04fe || is072e || nonzero) {
+                                printf("[LD]     %s: %02X %02X %02X %02X %02X %02X %02X %02X%s\n",
+                                       scan_bases[bi].lbl,
+                                       sc_buf[0],sc_buf[1],sc_buf[2],sc_buf[3],
+                                       sc_buf[4],sc_buf[5],sc_buf[6],sc_buf[7],
+                                       is04fe ? " ← BLOB1 (04 FE) !" :
+                                       is072e ? " ← BLOB2 (07 2E) !" : "");
+                            }
+                        } else {
+                            printf("[LD]     %s: FAIL (SK=%02X ASC=%02X)\n",
+                                   scan_bases[bi].lbl, sc_sense[2]&0x0F, sc_sense[12]);
+                        }
+                    }
+                }
+
                 /* Read back RAM[0xAA82] to confirm WB trigger actually wrote there */
                 UCHAR post_aa82_cdb[12] = {0x3C,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
                 UCHAR post_aa82_buf[4] = {0};

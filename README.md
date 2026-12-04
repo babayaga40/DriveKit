@@ -960,8 +960,8 @@ Counts depend on the capture. The menu is not a fixed list of supported commands
 | E | Toggle non-success filter |
 | H | Open cursor HEX editor from transaction details |
 | X | Open command-based workspace and export from details |
-| Esc / Enter | Return from details |
-| Esc (transaction list) | Return to command selection |
+| Left Arrow / Esc / Enter | Return from details, retaining selected row |
+| Left Arrow / Esc (transaction list) | Return to command selection |
 | Q | Quit transaction browser |
 
 Start with an opcode filter if desired:

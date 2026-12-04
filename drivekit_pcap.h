@@ -147,8 +147,8 @@ static int dkpc_choose(const dkpc_index *x,int current){
  for(;;){dkpc_clear();puts("SELECT SCSI COMMAND - PASS 009 - READ ONLY\nOpcode / Command / Count\n");
  start=at/12*12;
  for(i=start;i<n&&i-start<12;i++){printf("%c ",i==at?'>':' ');dkpc_menu_row(ops[i],ops[i]<0?x->n:counts[ops[i]]);}
- puts("\nUp/Down Select | PgUp/PgDn | Enter Apply | Esc Cancel");fflush(stdout);k=dkpc_key();
- if(k==27||k=='q'||k=='Q')return -2;if(k==13)return ops[at];
+ puts("\nUp/Down Select | PgUp/PgDn | Enter/Right Apply | Esc/Left Cancel");fflush(stdout);k=dkpc_key();
+ if(k==27||k==331||k=='q'||k=='Q')return -2;if(k==13||k==333)return ops[at];
  if(k==328&&at)at--;else if(k==336&&at+1<n)at++;else if(k==329)at=at>=12?at-12:0;else if(k==337)at=n-1-at<12?n-1:at+12;else if(k==327)at=0;else if(k==335)at=n-1;
  }
 }
@@ -162,11 +162,11 @@ static void dkpc_interactive(const char *path,dkpc_index *x,size_t *view,int opc
  if(opcode<0)printf("ALL");else printf("%02X",opcode);printf(" | %s%s\n\n",errors?"non-success":"all statuses",hide_poll?" | polling hidden":"");
  start=at/12*12;
  for(i=start;i<n&&i-start<12;i++){dkpc_record *r=&x->v[view[i]];HANDLE h=GetStdHandle(STD_OUTPUT_HANDLE);CONSOLE_SCREEN_BUFFER_INFO b;int hi=i==at&&GetConsoleScreenBufferInfo(h,&b);if(hi)SetConsoleTextAttribute(h,BACKGROUND_BLUE|FOREGROUND_RED|FOREGROUND_GREEN|FOREGROUND_BLUE|FOREGROUND_INTENSITY);printf("%c %5zu %8" PRIu64 " %02X %-22s %3s %8" PRIu64 " %s\n",i==at?'>':' ',i+1,r->tx.frame,r->tx.cdb[0],dkpc_name(r->tx.cdb[0]),r->tx.want?(r->tx.in?"IN":"OUT"):"-",r->tx.got,r->status==0?"GOOD":r->status<0?"INCOMPLETE":"FAILED");if(hi)SetConsoleTextAttribute(h,b.wAttributes);}
- puts("\nUp/Down Select | PgUp/PgDn Page | Home/End | Enter Inspect | F Filter | W Write | R Read | P Poll toggle | E Errors | Q Quit");fflush(stdout);k=dkpc_key();
+ puts("\nUp/Down Select | PgUp/PgDn Page | Home/End | Enter/Right Inspect | Left/Esc Back | F Filter | W Write | R Read | P Poll toggle | E Errors | Q Quit");fflush(stdout);k=dkpc_key();
  if(k=='q'||k=='Q')break;
- if(k==27){int selected=dkpc_choose(x,opcode);if(selected==-2)break;opcode=selected;errors=hide_poll=0;goto rebuild;}
+ if(k==27||k==331){int selected=dkpc_choose(x,opcode);if(selected==-2)break;opcode=selected;errors=hide_poll=0;goto rebuild;}
  if(k==328&&at)at--;else if(k==336&&at+1<n)at++;else if(k==329)at=at>=12?at-12:0;else if(k==337&&n)at=n-1-at<12?n-1:at+12;else if(k==327)at=0;else if(k==335&&n)at=n-1;
- else if(k==13&&n){dkpc_record *r=&x->v[view[at]];dkpc_clear();printf("Transaction %zu / %zu - %s\n\n",at+1,n,dkpc_name(r->tx.cdb[0]));dkpc_emit(stdout,&r->tx,-1,r->status,r->residue,r->end,1);puts("H: cursor HEX editor | X: command workspace/export | Esc or Enter: return to list");fflush(stdout);do{k=dkpc_key();if(k=='h'||k=='H'){dkpc_cursor_workspace(r);break;}if(k=='x'||k=='X'){dkpc_workspace(r);break;}}while(k!=27&&k!=13);}
+ else if((k==13||k==333)&&n){dkpc_record *r=&x->v[view[at]];dkpc_clear();printf("Transaction %zu / %zu - %s\n\n",at+1,n,dkpc_name(r->tx.cdb[0]));dkpc_emit(stdout,&r->tx,-1,r->status,r->residue,r->end,1);puts("H: cursor HEX editor | X: command workspace/export | Left/Esc/Enter: return to list");fflush(stdout);do{k=dkpc_key();if(k=='h'||k=='H'){dkpc_cursor_workspace(r);break;}if(k=='x'||k=='X'){dkpc_workspace(r);break;}}while(k!=27&&k!=13&&k!=331);}
  else if(k=='w'||k=='W'){opcode=0x3b;goto rebuild;}
  else if(k=='r'||k=='R'){opcode=0x3c;goto rebuild;}
  else if(k=='p'||k=='P'){hide_poll=!hide_poll;goto rebuild;}

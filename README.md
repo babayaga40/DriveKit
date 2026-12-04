@@ -948,6 +948,8 @@ Opcode / Command / Count
 
 Counts depend on the capture. The menu is not a fixed list of supported commands.
 
+![PCAP Explorer — SCSI command menu](images/pcap_command_menu.png)
+
 | Key | Action |
 | --- | --- |
 | Up / Down | Select command or transaction |
@@ -963,6 +965,8 @@ Counts depend on the capture. The menu is not a fixed list of supported commands
 | Left Arrow / Esc / Enter | Return from details, retaining selected row |
 | Left Arrow / Esc (transaction list) | Return to command selection |
 | Q | Quit transaction browser |
+
+![PCAP Explorer — transaction list (READ BUFFER filter)](images/pcap_transaction_list.png)
 
 Start with an opcode filter if desired:
 

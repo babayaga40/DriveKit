@@ -2,7 +2,7 @@
 ### Optical Drive Research Toolkit
 **by cPix / Razor 1911 (c) 2026**
 
-Combined optical drive & storage research toolkit for Windows and Linux, targeting Pioneer BD-R/BD-RE optical drives. All functionality is bundled into a single binary, with the operation selected via a command-line subcommand.
+Combined optical drive & storage research toolkit for Windows (Linux support planned), targeting Pioneer BD-R/BD-RE optical drives. All functionality is bundled into a single binary, with the operation selected via a command-line subcommand.
 
 ---
 
@@ -13,6 +13,7 @@ New to DriveKit? See **[USERGUIDE.md](USERGUIDE.md)** for step-by-step flashing 
 ---
 
 **December 2026 milestones:**
+- Added **PCAP Explorer (Pass 001–009)** — native offline PCAPNG/USBPcap SCSI transaction analysis, dynamic opcode selection, interactive transaction browsing, full captured payload inspection, and private HEX editing workspaces. No optical drive or Wireshark installation is required for offline analysis. See [PCAP Explorer](#pcap-explorer).
 - **LibreDrive activation fully reverse-engineered for both drive generations.** A 164 MB MakeMKV USB traffic capture (BDR-XD06U SAT 8B30/ID69, FW 1.11) was parsed to pin down the two distinct activation paths:
 
   **Pre-cutoff path (MODE SELECT + WB handler-patch):**
@@ -354,14 +355,15 @@ The key table should be treated as a cross-check rather than the sole source of 
 
 **Windows (MSVC Developer Command Prompt):**
 ```
-cl drivekit.c /Fe:drivekit.exe /utf-8
+cl.exe drivekit.c ^
+    zlib\adler32.c zlib\crc32.c zlib\zutil.c ^
+    zlib\inftrees.c zlib\inffast.c zlib\inflate.c zlib\uncompr.c ^
+    zlib_decomp_stubs.c /I zlib /D ZLIB_DLL= /Fe:drivekit.exe /utf-8
 ```
 
-**Linux (GCC):**
-```
-gcc drivekit.c -o drivekit -Wall -Wextra
-sudo ./drivekit info /dev/sg1
-```
+Use the complete source tree with existing disassembler dependencies, `drivekit_pcap.h`, zlib and `zlib_decomp_stubs.c`. PCAP pass archives are incremental updates; do not compile the standalone `test.c` harness into DriveKit.
+
+**Linux (GCC):** Full application support is planned; the offline PCAP parser is portable C99. The Windows keyboard explorer is not available in the portable build.
 
 ---
 
@@ -369,7 +371,11 @@ sudo ./drivekit info /dev/sg1
 
 ```
 drivekit <command> <drive_letter> [options]
+drivekit --pcapbrowse <capture.pcapng> [--opcode <hex>]
+drivekit --pcapanalyze <capture.pcapng> [--opcode <hex>] [--detail]
 ```
+
+Offline PCAP commands take a capture filename instead of a drive letter.
 
 ### Options
 
@@ -418,6 +424,8 @@ drivekit <command> <drive_letter> [options]
 | `decryptkernel` | Decode KernelFront XOR/rotate cipher on a Pioneer H8S kernel file; outputs raw plaintext body for IDA analysis. `--patch` additionally flips the generation marker (`0xFF→0x01`) and recomputes the body checksum |
 | `decodenormal` | Decrypt normal firmware envelope; reports UHD capability |
 | **`scankey`** | **Scan a decoded Normal firmware body for its update-entry unlock key; cross-check the internal key table** |
+| **`--pcapbrowse`** | **Offline PCAP Explorer — dynamic SCSI command menu, transaction inspection and HEX workspaces** |
+| **`--pcapanalyze`** | **Offline PCAPNG transaction report with optional opcode filter and detailed CDB/payload preview** |
 
 ### scankey command
 
@@ -913,7 +921,114 @@ Takes ~90 seconds (32KB chunks, ~5MB streamed).
 
 ---
 
+## PCAP Explorer
+
+
+### Browse captures offline
+
+```cmd
+drivekit --pcapbrowse ad07-firmware.pcapng
+```
+
+The Windows explorer starts with a dynamically generated menu of captured SCSI opcodes and transaction counts. Select a command type, then select an individual transaction to inspect its original CDB, transfer direction, status, decoded parameters and payload preview. Unknown opcodes remain selectable by their hexadecimal value.
+
+Example command menu (AD07 research capture):
+
+```text
+SELECT SCSI COMMAND - PASS 009 - READ ONLY
+Opcode / Command / Count
+> ALL  All commands               312
+  00   TEST UNIT READY              26
+  03   REQUEST SENSE                47
+  12   INQUIRY                       3
+  3B   WRITE BUFFER                 62
+  3C   READ BUFFER                   8
+  4A   GET EVENT STATUS            166
+```
+
+Counts depend on the capture. The menu is not a fixed list of supported commands.
+
+| Key | Action |
+| --- | --- |
+| Up / Down | Select command or transaction |
+| Page Up / Down | Navigate pages |
+| Home / End | First / last transaction |
+| Enter | Apply command selection or inspect transaction |
+| F | Open command menu |
+| W / R | WRITE BUFFER / READ BUFFER filter |
+| P | Toggle GET EVENT STATUS visibility |
+| E | Toggle non-success filter |
+| H | Open cursor HEX editor from transaction details |
+| X | Open command-based workspace and export from details |
+| Esc / Enter | Return from details |
+| Esc (transaction list) | Return to command selection |
+| Q | Quit transaction browser |
+
+Start with an opcode filter if desired:
+
+```cmd
+drivekit --pcapbrowse ad07-firmware.pcapng --opcode 3B
+```
+
+### Interactive HEX workspace
+
+Press H in transaction details to edit a private working copy of the CDB or captured payload. Full captured payloads are retained in the explorer; the ordinary detail display is still a preview of up to 256 bytes.
+
+| Key | Action |
+| --- | --- |
+| Arrow keys | Move cursor |
+| Page Up / Down | Navigate data pages |
+| Home / End | Beginning / end |
+| Tab | Switch CDB and payload |
+| 0-9, A-F | Edit hexadecimal nibbles |
+| U / Y | Undo / redo (one edit) |
+| Esc | Discard working copy and return |
+
+Modified bytes are marked with `*`. Decoded CDB fields update as the CDB working copy changes. The cursor workspace does not currently export edits.
+
+Press X instead for the separate command-based workspace:
+
+| Command | Action |
+| --- | --- |
+| `c` / `p` | Select CDB / payload |
+| `n` / `b` | Next / previous page |
+| `g 8000` | Jump to hex offset 0x8000 |
+| `e 10 FF` | Edit byte at hex offset 0x10 |
+| `s` | Export current working buffer to a new file (Windows) |
+| `q` | Discard and return |
+
+Export uses exclusive file creation and refuses to overwrite existing files. Edits in the H and X workspaces are independent. Neither workspace changes the original capture or sends commands to hardware.
+
+### Text analysis and reporting
+
+```cmd
+drivekit --pcapanalyze capture.pcapng
+drivekit --pcapanalyze capture.pcapng --opcode 3B --detail
+drivekit --pcapanalyze capture.pcapng --opcode 3C --detail > readbuffer.txt
+drivekit --pcapanalyze --help
+```
+
+The analyzer displays frame numbers, device identifiers, opcode, direction, captured and expected lengths, BOT completion status and relevant parameters. The summary counts all recognized commands even when an opcode filter is active. Detailed text output includes CDB bytes and a bounded HEX/ASCII preview.
+
+The parser reconstructs USBPcap bulk CBW/data/CSW transactions and matches completion tags. It reports incomplete transactions and data mismatches. `GOOD` denotes successful BOT completion, not independent verification of the command's intended effect. Buffer offsets are buffer-relative, not automatically CPU addresses.
+
+Decoded fields currently include READ/WRITE BUFFER, READ/WRITE(10), READ(12), GET EVENT STATUS, INQUIRY, REQUEST SENSE and MODE SELECT/SENSE(10). Other commands retain their raw CDBs. Sense key/ASC/ASCQ are shown for supported REQUEST SENSE response formats.
+
+### Current scope and limitations
+
+- PCAP support currently targets PCAPNG Enhanced Packet Blocks carrying USBPcap Bulk-Only Transport. UAS, arbitrary USB control traffic, other link types and a general raw USB browser are not implemented.
+- The parser tracks active BOT commands by bus/device; unusual concurrent or multi-interface traffic may require additional handling.
+- Full explorer payloads are stored in RAM. Large captures may require substantial memory. Text analysis uses bounded previews.
+- Captured bytes cannot restore data missing from the original capture. A matching CSW does not guarantee all payload bytes were captured.
+- Cursor HEX undo/redo is single-level. Global search, timestamps, bookmarks and cursor-workspace export remain future work.
+- Pass 009 command selection and inspection have been confirmed by the project author on Windows. Not every hardware command, export path or firmware family has been independently validated.
+A line-oriented browser is also available for redirected input and non-Windows parser builds. The native keyboard interface is Windows-specific.
+
+---
+
 ## Pending Research
+
+- **PCAP Explorer:** richer SCSI/MMC decoding, multi-level undo/redo, global HEX/ASCII search, bookmarks, timestamps, payload hashing, capture comparison, firmware transfer reconstruction with gap/overlap reporting, raw USB browsing and firmware-disassembly correlation.
 
 - ~~**Audit unlock-key table entries with `scankey`:** investigate the `S8800601.153` mismatch (`0x5CF2E094` extracted vs `0x6123789A` in the table)~~ **RESOLVED (Nov 2026):** Hardware test on BDR-211M (SAT 8800/ID60) confirmed `0x5CF2E094` rejected by drive; `0x6123789A` (universal) accepted and flash succeeded. `scankey` hit the fixed acceptance-signature constant (`9A 78 23 61`) rather than the actual key comparison — classic false extraction. Key table corrected; `0x6123789A` remains the universal key for 0x8800/ID60.
 - **Generalize the verified post→pre downgrade** beyond the tested BDR-XD07U SAT 8D31 / ID05 and 1.04 kernel; validate marker/checksum locations and transfer behavior for other kernel families before claiming support.

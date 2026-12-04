@@ -55,6 +55,7 @@
 #include "zlib/zlib.h"
 #include <process.h>
 #include <stdint.h>
+#include "drivekit_pcap.h"
 #include "drivekit_disasm.h"       /* madler/zlib — compile zlib/*.c alongside drivekit.c */
 
 /* =========================================================
@@ -9670,6 +9671,10 @@ static void print_help(void)
     printf("  triggerkernel Trigger kernel mode via READ BUFFER 0xB0\n");
     printf("  brutekey      Try all known Pioneer unlock keys\n");
     printf("  sendcdb       Send raw SCSI CDB to drive\n\n");
+    printf("Offline capture analysis (no drive letter required):\n");
+    printf("  --pcapbrowse <capture.pcapng> [--opcode <hex>]\n");
+    printf("  --pcapanalyze <capture.pcapng> [--opcode <hex>] [--detail]\n");
+    printf("       --help   Show capture analysis options\n\n");
     printf("Offline firmware analysis (no drive letter required):\n");
     printf("  --makeasm <firmware.bin> [options]  Export strict ASM and review reports\n");
     printf("       --out <file.asm>   Strict ASM output (default FUNCTIONS_LABELED.asm)\n");
@@ -11523,6 +11528,49 @@ static int dk_editor_command(int argc,char **argv)
     return dk_launch_editor(asm_path,fw);
 }
 
+static void dk_pcap_help(void)
+{
+    printf("Usage: drivekit --pcapbrowse <capture.pcapng> [--opcode <hex>]\n");
+    printf("Usage: drivekit --pcapanalyze <capture.pcapng> [--opcode <hex>] [--detail]\n");
+    printf("  --opcode 3B   WRITE BUFFER only\n");
+    printf("  --opcode 3C   READ BUFFER only\n");
+    printf("  Omit --opcode to display all commands. Summary always covers all commands.\n");
+    printf("  --detail      Show CDB and hex/ASCII payload previews.\n");
+    printf("  Offline USBPcap/BOT analysis; payload previews up to 256 bytes.\n");
+}
+
+static int dk_pcap_command(int argc, char **argv)
+{
+    const char *path = NULL;
+    int i, opcode = -1, detail = 0;
+    for (i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            dk_pcap_help(); return 0;
+        } else if (!strcmp(argv[i], "--detail")) {
+            detail = 1;
+        } else if (!strcmp(argv[i], "--opcode") && i + 1 < argc && opcode == -1) {
+            const char *p = argv[++i];
+            char *end;
+            unsigned long v;
+            if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+            if (!*p || strlen(p) > 2 || strspn(p, "0123456789abcdefABCDEF") != strlen(p)) {
+                fprintf(stderr, "Invalid opcode: %s\n", argv[i]); return 2;
+            }
+            v = strtoul(p, &end, 16);
+            if (*end || v > 255) return 2;
+            opcode = (int)v;
+        } else if (argv[i][0] != '-' && !path) {
+            path = argv[i];
+        } else {
+            fprintf(stderr, "Invalid PCAPNG argument: %s\n", argv[i]);
+            dk_pcap_help(); return 2;
+        }
+    }
+    if (!path) { dk_pcap_help(); return 2; }
+    if (!strcmp(argv[1], "--pcapbrowse")) return dk_pcap_browse(path, opcode);
+    return dk_pcap_analyze(path, opcode, stdout, detail);
+}
+
 int main(int argc, char *argv[])
 {
     int    ret = 0;
@@ -11541,6 +11589,12 @@ int main(int argc, char *argv[])
     if (argc < 2) { print_help(); return 0; }
 
     cmd = argv[1];
+    if (!strcmp(cmd,"drivekit") || !strcmp(cmd,"drivekit.exe")) {
+        fprintf(stderr,"Duplicate executable name. Use drivekit --pcapanalyze ...\n");
+        return 2;
+    }
+    if (!strcmp(cmd,"--pcapanalyze") || !strcmp(cmd,"pcapanalyze") || !strcmp(cmd,"--pcapbrowse"))
+        return dk_pcap_command(argc,argv);
     if (!strcmp(cmd,"--makeasm")) return dk_makeasm_command(argc,argv);
     if (!strcmp(cmd,"--editor")) return dk_editor_command(argc,argv);
     if (!strcmp(cmd,"disasm")) return dk_disasm_command(argc,argv);

@@ -968,6 +968,8 @@ Counts depend on the capture. The menu is not a fixed list of supported commands
 
 ![PCAP Explorer — transaction list (READ BUFFER filter)](images/pcap_transaction_list.png)
 
+![PCAP Explorer — transaction detail with CDB decode and payload](images/pcap_transaction_detail.png)
+
 Start with an opcode filter if desired:
 
 ```cmd

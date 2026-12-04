@@ -923,168 +923,73 @@ Takes ~90 seconds (32KB chunks, ~5MB streamed).
 
 ## PCAP Explorer
 
-**Introduced December 2026 — Pass 009, Windows verified**
 
-DriveKit includes a built-in interactive USB capture analyzer for investigating SCSI/ATAPI communication between host applications and optical drives. It reads Wireshark/USBPcap `.pcapng` capture files directly, without requiring Wireshark, external packet-processing libraries, or a connected optical drive.
-
-The PCAP Explorer is designed specifically for optical drive research, firmware update protocol analysis, vendor-specific command investigation, and comparison of captured drive behavior.
-
-### Opening a capture
-
-Interactive browser:
+### Browse captures offline
 
 ```cmd
 drivekit --pcapbrowse ad07-firmware.pcapng
 ```
 
-Command-line analysis:
+The Windows explorer starts with a dynamically generated menu of captured SCSI opcodes and transaction counts. Select a command type, then select an individual transaction to inspect its original CDB, transfer direction, status, decoded parameters and payload preview. Unknown opcodes remain selectable by their hexadecimal value.
 
-```cmd
-drivekit --pcapanalyze ad07-firmware.pcapng
-```
-
-Filter by SCSI opcode and display detailed command information:
-
-```cmd
-drivekit --pcapanalyze ad07-firmware.pcapng --opcode 3B --detail
-```
-
-No drive letter or Administrator privileges are required for offline capture analysis.
-
-### USB Bulk-Only Transport analysis
-
-Rather than displaying individual USB packets in isolation, DriveKit reconstructs SCSI transactions from USB Mass Storage Bulk-Only Transport (BOT) communication.
-
-The analyzer associates:
-
-- **CBW (Command Block Wrapper)** — contains the original SCSI Command Descriptor Block (CDB), transfer direction, expected transfer length and transaction tag.
-- **Data stage** — outgoing or incoming payload associated with the command.
-- **CSW (Command Status Wrapper)** — contains the corresponding transaction tag, transfer residue and completion status.
-
-This allows researchers to inspect a complete command transaction rather than manually locating and matching individual USB packets in Wireshark.
-
-Incomplete transactions and captured transfer-length discrepancies are retained for investigation.
-
-### Dynamic SCSI command discovery
-
-When opening a capture, DriveKit automatically builds a menu of the SCSI opcodes actually present in the file, together with their occurrence counts.
-
-There is no fixed list restricting which commands can be investigated. Unknown and vendor-specific opcodes remain accessible even when DriveKit does not have a predefined command name for them.
-
-Example from the analyzed `ad07-firmware.pcapng` capture (12,918 frames, 312 completed SCSI transactions, 0 incomplete):
-
-| Opcode | SCSI command | Occurrences |
-|---|---|---:|
-| `0x00` | TEST UNIT READY | 26 |
-| `0x03` | REQUEST SENSE | 47 |
-| `0x12` | INQUIRY | 3 |
-| `0x3B` | WRITE BUFFER | 62 |
-| `0x3C` | READ BUFFER | 8 |
-| `0x4A` | GET EVENT STATUS NOTIFICATION | 166 |
-| | **Total** | **312** |
-
-Selecting WRITE BUFFER, for example, immediately displays the corresponding 62 transactions without the surrounding polling traffic.
-
-### Interactive transaction browser
-
-The transaction browser displays captured commands in chronological order, allowing researchers to inspect the communication sequence used by firmware updaters, diagnostic utilities and other optical drive applications.
-
-Available information includes:
-
-- Original capture frame references
-- SCSI opcode and command name
-- Complete captured CDB bytes
-- Transfer direction
-- Expected and captured payload lengths
-- Transaction completion status and residue
-- Associated payload data
-- Decoded command fields where supported
-
-The browser supports filtering by opcode, read/write commands, error transactions and suppression of routine polling traffic.
-
-### Keyboard navigation
-
-The PCAP Explorer follows the same navigation conventions as DriveKit's H8S/2600 ASM Editor and Functions browser.
-
-| Key | Action |
-|---|---|
-| `↑` / `↓` | Select previous or next entry |
-| `Enter` / `→` | Open selected transaction |
-| `←` / `Esc` | Return to the previous browser level |
-| `Page Up` / `Page Down` | Navigate through larger lists |
-| `Home` / `End` | Jump to first or last entry |
-| `F` | Open SCSI opcode selection menu |
-| `W` | Filter write commands |
-| `R` | Filter read commands |
-| `P` | Hide routine polling commands |
-| `E` | Filter error transactions |
-| `H` | Open interactive HEX editor from transaction details |
-| `X` | Open command-based HEX workspace from transaction details |
-| `Q` | Quit browser |
-
-Returning from a CDB detail view preserves the selected transaction in the table. Researchers can therefore move rapidly between consecutive commands without restarting their search or losing their position.
+Example command menu (AD07 research capture):
 
 ```text
-              SCSI Opcode Selection
-                       |
-                Enter / Right
-                       |
-                       v
-               Transaction Table
-                       |
-                Enter / Right
-                       |
-                       v
-              CDB & Payload Details
-                   /       \
-                  H         X
-                 /           \
-                v             v
-          HEX Editor     HEX Workspace
+SELECT SCSI COMMAND - PASS 009 - READ ONLY
+Opcode / Command / Count
+> ALL  All commands               312
+  00   TEST UNIT READY              26
+  03   REQUEST SENSE                47
+  12   INQUIRY                       3
+  3B   WRITE BUFFER                 62
+  3C   READ BUFFER                   8
+  4A   GET EVENT STATUS            166
 ```
 
-Use Left Arrow or Escape to navigate back through the browser hierarchy.
-
-### CDB field decoding
-
-DriveKit provides preliminary field-level decoding for recognized SCSI commands, allowing researchers to examine command parameters without manually interpreting every byte.
-
-For READ BUFFER and WRITE BUFFER, the decoded fields include:
-
-- Operation code
-- Buffer mode
-- Buffer ID
-- 24-bit buffer offset
-- 24-bit transfer length
-- Control byte
-
-Additional preliminary decoding is available for READ/WRITE(10), READ(12), INQUIRY, REQUEST SENSE, MODE SELECT, MODE SENSE and GET EVENT STATUS NOTIFICATION. Original CDB bytes remain available alongside the decoded representation.
-
-Vendor-specific buffer offsets must not automatically be interpreted as physical flash or processor memory addresses. Their meaning depends on the drive firmware and command handler.
-
-### Interactive HEX editor
-
-Press `H` while inspecting a transaction to open the interactive HEX editor.
-
-Both the captured CDB and its associated payload can be inspected and edited independently. The editor retains a private working copy of the captured bytes, leaving the original capture unchanged.
+Counts depend on the capture. The menu is not a fixed list of supported commands.
 
 | Key | Action |
-|---|---|
-| `Tab` | Switch between CDB and payload |
-| Arrow keys | Navigate between bytes |
-| `Page Up` / `Page Down` | Navigate through 128-byte pages |
-| `Home` / `End` | Jump to beginning or end |
-| `0–9`, `A–F` | Edit hexadecimal digits |
-| `U` | Undo last edit |
-| `Y` | Redo last edit |
-| `Esc` | Exit editor and discard working changes |
+| --- | --- |
+| Up / Down | Select command or transaction |
+| Page Up / Down | Navigate pages |
+| Home / End | First / last transaction |
+| Enter | Apply command selection or inspect transaction |
+| F | Open command menu |
+| W / R | WRITE BUFFER / READ BUFFER filter |
+| P | Toggle GET EVENT STATUS visibility |
+| E | Toggle non-success filter |
+| H | Open cursor HEX editor from transaction details |
+| X | Open command-based workspace and export from details |
+| Left Arrow / Esc / Enter | Return from details, retaining selected row |
+| Left Arrow / Esc (transaction list) | Return to command selection |
+| Q | Quit transaction browser |
 
-Modified bytes are marked with `*`. Decoded CDB fields update live as the CDB working copy changes. Inside the HEX editor, Left Arrow moves the byte cursor rather than returning to the transaction table.
+Start with an opcode filter if desired:
 
-The separate command-based workspace (`X`) supports offset-based editing and binary export on Windows. It operates on its own working copy; modifications made in the `H` editor are not currently transferred to the `X` workspace.
+```cmd
+drivekit --pcapbrowse ad07-firmware.pcapng --opcode 3B
+```
+
+### Interactive HEX workspace
+
+Press H in transaction details to edit a private working copy of the CDB or captured payload. Full captured payloads are retained in the explorer; the ordinary detail display is still a preview of up to 256 bytes.
+
+| Key | Action |
+| --- | --- |
+| Arrow keys | Move cursor |
+| Page Up / Down | Navigate data pages |
+| Home / End | Beginning / end |
+| Tab | Switch CDB and payload |
+| 0-9, A-F | Edit hexadecimal nibbles |
+| U / Y | Undo / redo (one edit) |
+| Esc | Discard working copy and return |
+
+Modified bytes are marked with `*`. Decoded CDB fields update as the CDB working copy changes. The cursor workspace does not currently export edits.
+
+Press X instead for the separate command-based workspace:
 
 | Command | Action |
-|---|---|
+| --- | --- |
 | `c` / `p` | Select CDB / payload |
 | `n` / `b` | Next / previous page |
 | `g 8000` | Jump to hex offset 0x8000 |
@@ -1100,66 +1005,30 @@ Export uses exclusive file creation and refuses to overwrite existing files. Edi
 drivekit --pcapanalyze capture.pcapng
 drivekit --pcapanalyze capture.pcapng --opcode 3B --detail
 drivekit --pcapanalyze capture.pcapng --opcode 3C --detail > readbuffer.txt
+drivekit --pcapanalyze --help
 ```
 
 The analyzer displays frame numbers, device identifiers, opcode, direction, captured and expected lengths, BOT completion status and relevant parameters. The summary counts all recognized commands even when an opcode filter is active. Detailed text output includes CDB bytes and a bounded HEX/ASCII preview.
 
-### Research applications
+The parser reconstructs USBPcap bulk CBW/data/CSW transactions and matches completion tags. It reports incomplete transactions and data mismatches. `GOOD` denotes successful BOT completion, not independent verification of the command's intended effect. Buffer offsets are buffer-relative, not automatically CPU addresses.
 
-The PCAP Explorer provides a dedicated environment for:
-
-- Investigating optical drive firmware update protocols
-- Examining captured READ BUFFER and WRITE BUFFER operations
-- Studying vendor-specific SCSI commands
-- Comparing command parameters across drive generations
-- Investigating failed commands and associated sense responses
-- Inspecting captured firmware transfer payloads
-- Studying communication between optical drives and host applications
-- Sharing reproducible capture-based research within the optical drive community
-
-The long-term objective is to bring USB protocol analysis, firmware disassembly, memory inspection and binary editing together within a single native research toolkit.
-
-### Offline safety
-
-Unlike DriveKit's live SCSI diagnostic and flashing commands, the PCAP Explorer operates entirely offline. No optical drive connection is required, no SCSI commands are transmitted, no firmware is flashed, and the original capture file is never modified. HEX editing affects temporary working copies only.
+Decoded fields currently include READ/WRITE BUFFER, READ/WRITE(10), READ(12), GET EVENT STATUS, INQUIRY, REQUEST SENSE and MODE SELECT/SENSE(10). Other commands retain their raw CDBs. Sense key/ASC/ASCQ are shown for supported REQUEST SENSE response formats.
 
 ### Current scope and limitations
 
 - PCAP support currently targets PCAPNG Enhanced Packet Blocks carrying USBPcap Bulk-Only Transport. UAS, arbitrary USB control traffic, other link types and a general raw USB browser are not implemented.
 - The parser tracks active BOT commands by bus/device; unusual concurrent or multi-interface traffic may require additional handling.
-- Full explorer payloads are stored in RAM; large captures may require substantial memory. Text analysis uses bounded previews.
+- Full explorer payloads are stored in RAM. Large captures may require substantial memory. Text analysis uses bounded previews.
 - Captured bytes cannot restore data missing from the original capture. A matching CSW does not guarantee all payload bytes were captured.
-- Cursor HEX undo/redo is single-level. Global search, timestamps, bookmarks and cursor-workspace export are planned.
-- The native keyboard interface is Windows-specific. A line-oriented browser is available for redirected input and non-Windows builds.
-
-### Planned development
-
-- Extended SCSI CDB and response decoding with human-readable sense key / ASC / ASCQ descriptions
-- Global hexadecimal and ASCII payload searching
-- Transaction bookmarks and research annotations
-- Multi-level undo/redo and integrated HEX editor export
-- Firmware transfer reconstruction from captured payloads
-- Capture-to-capture comparison and timing analysis
-- Raw USB packet inspection
-- Integration with DriveKit's H8S/2600 disassembler and ASM editor
-- Community-maintained database of documented vendor-specific commands
-
-### Development status
-
-**Pass 009 — December 2026, Windows verified:**
-- Dynamic opcode discovery and selection ✓
-- READ BUFFER and WRITE BUFFER filtering ✓
-- Transaction and CDB inspection ✓
-- Interactive HEX workspace ✓
-- Left/Right Arrow hierarchical navigation ✓
-- Original capture preservation ✓
-- Offline operation independent of live drive access ✓
-
-Implemented in `drivekit_pcap.h`, integrated into `drivekit.c`. **No separate executable or Wireshark installation required.**
+- Cursor HEX undo/redo is single-level. Global search, timestamps, bookmarks and cursor-workspace export remain future work.
+- Pass 009 command selection and inspection have been confirmed by the project author on Windows. Not every hardware command, export path or firmware family has been independently validated.
+A line-oriented browser is also available for redirected input and non-Windows parser builds. The native keyboard interface is Windows-specific.
 
 ---
 
 ## Pending Research
+
+- **PCAP Explorer:** richer SCSI/MMC decoding, multi-level undo/redo, global HEX/ASCII search, bookmarks, timestamps, payload hashing, capture comparison, firmware transfer reconstruction with gap/overlap reporting, raw USB browsing and firmware-disassembly correlation.
 
 - ~~**Audit unlock-key table entries with `scankey`:** investigate the `S8800601.153` mismatch (`0x5CF2E094` extracted vs `0x6123789A` in the table)~~ **RESOLVED (Nov 2026):** Hardware test on BDR-211M (SAT 8800/ID60) confirmed `0x5CF2E094` rejected by drive; `0x6123789A` (universal) accepted and flash succeeded. `scankey` hit the fixed acceptance-signature constant (`9A 78 23 61`) rather than the actual key comparison — classic false extraction. Key table corrected; `0x6123789A` remains the universal key for 0x8800/ID60.
 - **Generalize the verified post→pre downgrade** beyond the tested BDR-XD07U SAT 8D31 / ID05 and 1.04 kernel; validate marker/checksum locations and transfer behavior for other kernel families before claiming support.

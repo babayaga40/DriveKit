@@ -227,6 +227,15 @@ Note: WRITE BUFFER offsets ≠ file offsets; they are not proven physical NAND a
 
 ## ✅ CONFIRMED WORKING
 
+**UHD Blu-ray drive-level LibreDrive rip — BDR-XD07U (December 2026, DriveKit verified):**
+- Drive: BDR-XD07U (SAT 8D31/ID69, firmware 1.06, post-cutoff / LibreDrive-capable via two-stage LOG SELECT)
+- Confirmed: `ripuhd` ripped a UHD Blu-ray (*The Running Man*, 79.95 GB) with drive-level decryption active
+- LibreDrive activation: full two-stage sequence (knock → blob1 → WB trigger `00 A1 03 E4` → blob2 → GET_EVENT → RB 0x77 = `AA 0B E0 FF` ✓)
+- Drive decrypts sectors transparently via firmware hook — no AACS key exchange required from host
+- Pre-rip sequence (pcapng-exact): SET_CD_SPEED → GET_EVENT → READ DVD STRUCTURE fmt=0x00 (seeds hook key material)
+- Rip speed: ~15 MB/s sustained, errors: 0
+- Output verified playable (first frame decoded in media player confirmed decryption working)
+
 **UHD Blu-ray decrypted rip — BDR-XD06U (December 2026, DriveKit verified):**
 - Drive: BDR-XD06U (SAT 8B30/ID69, firmware 1.11, pre-cutoff / LibreDrive-capable)
 - Confirmed: `ripuhd` ripped a UHD Blu-ray as a fully decrypted ISO
@@ -567,7 +576,8 @@ Progress updates every 2 seconds showing percentage, current LBA, read speed (MB
 - Sufficient free disk space — a full UHD disc is up to ~100 GB
 
 **Confirmed working (December 2026):**
-- Drive: BDR-XD06U (SAT 8B30/ID69, firmware 1.11, pre-cutoff) — full decrypted rip, `Mode: DECRYPTED (1 unit keys)`, VUK found in keydb
+- BDR-XD06U (SAT 8B30/ID69, firmware 1.11, pre-cutoff) — full decrypted rip, `Mode: DECRYPTED (1 unit keys)`, VUK found in keydb
+- BDR-XD07U (SAT 8D31/ID69, firmware 1.06) — drive-level LibreDrive decryption (`AA 0B E0 FF` ✓), ~15 MB/s, verified playable
 
 ---
 
@@ -884,6 +894,8 @@ drivekit asmedit --file pioneer_XD07U_ID05_8D31_1.06_kernel.bin
 ```
 
 Controls: arrow keys to scroll, `/` to search, `e` to edit a byte at the cursor, `q` to quit and optionally save. The editor operates on the binary in memory; changes are written back only on explicit save.
+
+![DriveKit ASM Editor](images/asm_editor_drivekit.png)
 
 Both commands were added in November 2026 (commit 1561315) alongside analysis pass infrastructure for automated structure detection and cross-reference in Pioneer H8S/2600 firmware.
 

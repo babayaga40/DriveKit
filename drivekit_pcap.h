@@ -2422,36 +2422,223 @@ static void dkpc_disasm_view(const dkpc_tx *tx,
            "  (%zu instructions est.)" C_HDR "   ║\n" C_RESET,
            (unsigned)disp_base, dis_n, dis_n / 2);
     printf(C_HDR "╚══════════════════════════════════════════════════════════╝\n" C_RESET);
-    printf("\n" C_DIM "  ADDR    BYTES              INSTRUCTION" C_RESET "\n");
+    /* ── Pass 1: collect branch targets → build label table ─────────────── */
+    /*
+     * We scan every instruction for a branch/jump displacement and record
+     * the absolute target address.  Targets are stored in a flat sorted
+     * array (duplicates removed).  Max 4096 unique labels per view — more
+     * than enough for a 64 KB kernel body (~32 K instructions).
+     */
+#define DKPC_MAX_LABELS 4096
+    {
+        uint32_t *lbl_addrs = NULL;
+        size_t    lbl_n = 0, lbl_cap = 0;
+        size_t    lbl_i;
 
-    while (off < dis_n) {
-        int    nbytes, j;
-        size_t remain = dis_n - off;
+        /* ── helper: insert address into sorted label set ── */
+#define LBL_INSERT(addr) do { \
+        uint32_t _a = (uint32_t)(addr); \
+        size_t   _lo = 0, _hi = lbl_n, _mid; \
+        while (_lo < _hi) { _mid = (_lo+_hi)/2; \
+            if (lbl_addrs[_mid] < _a) _lo=_mid+1; else _hi=_mid; } \
+        if (_lo < lbl_n && lbl_addrs[_lo] == _a) break; /* duplicate */ \
+        if (lbl_n < (size_t)DKPC_MAX_LABELS) { \
+            if (lbl_n >= lbl_cap) { \
+                size_t _nc = lbl_cap ? lbl_cap*2 : 256; \
+                uint32_t *_nb = (uint32_t*)realloc(lbl_addrs, _nc*sizeof(uint32_t)); \
+                if (!_nb) break; \
+                lbl_addrs = _nb; lbl_cap = _nc; } \
+            memmove(lbl_addrs+_lo+1, lbl_addrs+_lo, (lbl_n-_lo)*sizeof(uint32_t)); \
+            lbl_addrs[_lo] = _a; lbl_n++; } \
+    } while(0)
 
-        nbytes = dkpc_h8s_disasm(dis_buf + off, remain, mnem, sizeof(mnem));
-        if (nbytes < 1) nbytes = 1;
-        if ((size_t)nbytes > remain) nbytes = (int)remain;
+        /* ── helper: binary-search label index (SIZE_MAX = not found) ── */
+#define LBL_FIND(addr) dkpc_lbl_find(lbl_addrs, lbl_n, (uint32_t)(addr))
 
-        /* Address */
-        printf("  " C_CYAN "%06X" C_RESET "  ", (unsigned)(disp_base + off));
-
-        /* Raw bytes (up to 6, padded) */
-        for (j = 0; j < nbytes && j < 6; j++)
-            printf("%s%02X " C_RESET,
-                   nbytes <= 2 ? C_DIM : (nbytes <= 4 ? C_WHITE : C_BWHITE),
-                   dis_buf[off + (size_t)j]);
-        for (j = nbytes; j < 6; j++)
-            printf("   ");
-
-        /* Mnemonic — colour by class */
         {
-            const char *col = C_WHITE;
-            if      (mnem[0]=='B' || mnem[0]=='J' || mnem[0]=='R') col = C_BYELLOW;
-            else if (mnem[0]=='M' && mnem[1]=='O')                  col = C_BCYAN;
-            else if (mnem[0]=='P')                                   col = C_BMAGENTA;
-            else if (mnem[0]=='.' || mnem[0]=='?')                  col = C_DIM;
-            printf(" %s%s" C_RESET "\n", col, mnem);
+            size_t p1 = 0;
+            while (p1 < dis_n) {
+                char   tmp[64];
+                int    nb;
+                size_t rem = dis_n - p1;
+                uint32_t pc = (uint32_t)(disp_base + p1);
+                const unsigned char *b = dis_buf + p1;
+
+                nb = dkpc_h8s_disasm(b, rem, tmp, sizeof(tmp));
+                if (nb < 1) nb = 1;
+                if ((size_t)nb > rem) nb = (int)rem;
+
+                /* Detect branch/jump and compute target */
+                /* Bcc d:8   — b[0] = 0x40..0x4F */
+                if (b[0] >= 0x40 && b[0] <= 0x4F && rem >= 2) {
+                    int32_t d = (int32_t)(signed char)b[1];
+                    LBL_INSERT(pc + 2 + d);
+                }
+                /* Bcc d:16  — b[0]=0x58, b[1]=ccXX, b[2..3]=disp16 */
+                else if (b[0] == 0x58 && rem >= 4) {
+                    int32_t d = (int32_t)(short)(((unsigned)b[2]<<8)|b[3]);
+                    LBL_INSERT(pc + 4 + d);
+                }
+                /* BSR d:8   — 0x55 disp8 */
+                else if (b[0] == 0x55 && rem >= 2) {
+                    int32_t d = (int32_t)(signed char)b[1];
+                    LBL_INSERT(pc + 2 + d);
+                }
+                /* BSR d:16  — 0x5C 0x00 disp16 */
+                else if (b[0] == 0x5C && rem >= 4) {
+                    int32_t d = (int32_t)(short)(((unsigned)b[2]<<8)|b[3]);
+                    LBL_INSERT(pc + 4 + d);
+                }
+                /* JMP/JSR @aa:24 — 0x5A / 0x5E + 3-byte abs */
+                else if ((b[0] == 0x5A || b[0] == 0x5E) && rem >= 4) {
+                    uint32_t abs24 = ((uint32_t)b[1]<<16)|((uint32_t)b[2]<<8)|b[3];
+                    LBL_INSERT(abs24);
+                }
+
+                p1 += (size_t)nb;
+            }
         }
+
+        printf("\n" C_DIM "  ADDR    BYTES              INSTRUCTION" C_RESET "\n");
+
+        /* ── Pass 2: print with labels ──────────────────────────────────── */
+        while (off < dis_n) {
+            int    nbytes, j;
+            size_t remain = dis_n - off;
+            uint32_t pc   = (uint32_t)(disp_base + off);
+
+            /* Print label if this address is a branch target */
+            {
+                size_t lo = 0, hi = lbl_n, mid;
+                int found = 0;
+                while (lo < hi) {
+                    mid = (lo + hi) / 2;
+                    if      (lbl_addrs[mid] < pc) lo = mid + 1;
+                    else if (lbl_addrs[mid] > pc) hi = mid;
+                    else { found = 1; break; }
+                }
+                if (found) {
+                    /* find index for Lnnn label number */
+                    size_t idx = lo;
+                    for (lbl_i = 0; lbl_i < lbl_n; lbl_i++)
+                        if (lbl_addrs[lbl_i] == pc) { idx = lbl_i; break; }
+                    printf(C_BYELLOW "L_%04zu:" C_RESET "                              "
+                           C_DIM "; 0x%06X" C_RESET "\n",
+                           idx, (unsigned)pc);
+                }
+            }
+
+            nbytes = dkpc_h8s_disasm(dis_buf + off, remain, mnem, sizeof(mnem));
+            if (nbytes < 1) nbytes = 1;
+            if ((size_t)nbytes > remain) nbytes = (int)remain;
+
+            /* Address */
+            printf("  " C_CYAN "%06X" C_RESET "  ", (unsigned)pc);
+
+            /* Raw bytes (up to 6, padded) */
+            for (j = 0; j < nbytes && j < 6; j++)
+                printf("%s%02X " C_RESET,
+                       nbytes <= 2 ? C_DIM : (nbytes <= 4 ? C_WHITE : C_BWHITE),
+                       dis_buf[off + (size_t)j]);
+            for (j = nbytes; j < 6; j++)
+                printf("   ");
+
+            /* Substitute label names into branch operands */
+            {
+                const char *col = C_WHITE;
+                char  out[80];
+                int   substituted = 0;
+
+                /* Check if this is a branch/jump instruction and reformat */
+                if ((dis_buf[off] >= 0x40 && dis_buf[off] <= 0x4F && nbytes==2)
+                        || dis_buf[off] == 0x58) {
+                    /* Bcc — operand is a signed offset; compute target */
+                    uint32_t tgt;
+                    if (dis_buf[off] == 0x58 && nbytes == 4)
+                        tgt = pc + 4 + (uint32_t)(int32_t)(short)
+                              (((unsigned)dis_buf[off+2]<<8)|dis_buf[off+3]);
+                    else
+                        tgt = pc + 2 + (uint32_t)(int32_t)(signed char)dis_buf[off+1];
+                    /* find label index */
+                    {
+                        size_t lo=0, hi=lbl_n;
+                        while (lo<hi) {
+                            size_t mid=(lo+hi)/2;
+                            if (lbl_addrs[mid]<tgt) lo=mid+1;
+                            else hi=mid;
+                        }
+                        if (lo<lbl_n && lbl_addrs[lo]==tgt) {
+                            /* find sequential index */
+                            size_t idx = lo;
+                            size_t li;
+                            for (li=0;li<lbl_n;li++)
+                                if(lbl_addrs[li]==tgt){idx=li;break;}
+                            /* extract mnemonic (up to first space) */
+                            {
+                                char mnbuf[16]; int mi=0;
+                                while(mi<15 && mnem[mi] && mnem[mi]!=' ')
+                                    {mnbuf[mi]=mnem[mi];mi++;}
+                                mnbuf[mi]=0;
+                                sprintf(out, "%-6s  " C_BYELLOW "L_%04zu"
+                                        C_RESET C_DIM " ; 0x%06X" C_RESET,
+                                        mnbuf, idx, (unsigned)tgt);
+                            }
+                            substituted = 1;
+                        }
+                    }
+                    col = C_BYELLOW;
+                } else if (dis_buf[off]==0x55 && nbytes==2) {
+                    /* BSR d:8 */
+                    uint32_t tgt = pc + 2 + (uint32_t)(int32_t)(signed char)dis_buf[off+1];
+                    size_t lo=0, hi=lbl_n;
+                    while(lo<hi){size_t mid=(lo+hi)/2;if(lbl_addrs[mid]<tgt)lo=mid+1;else hi=mid;}
+                    if(lo<lbl_n && lbl_addrs[lo]==tgt) {
+                        size_t li, idx=lo;
+                        for(li=0;li<lbl_n;li++) if(lbl_addrs[li]==tgt){idx=li;break;}
+                        sprintf(out,"BSR     " C_BYELLOW "L_%04zu" C_RESET
+                                C_DIM " ; 0x%06X" C_RESET, idx, (unsigned)tgt);
+                        substituted=1; col=C_BYELLOW;
+                    }
+                } else if (dis_buf[off]==0x5C && nbytes==4) {
+                    /* BSR d:16 */
+                    uint32_t tgt = pc + 4 + (uint32_t)(int32_t)(short)
+                                   (((unsigned)dis_buf[off+2]<<8)|dis_buf[off+3]);
+                    size_t lo=0, hi=lbl_n;
+                    while(lo<hi){size_t mid=(lo+hi)/2;if(lbl_addrs[mid]<tgt)lo=mid+1;else hi=mid;}
+                    if(lo<lbl_n && lbl_addrs[lo]==tgt) {
+                        size_t li, idx=lo;
+                        for(li=0;li<lbl_n;li++) if(lbl_addrs[li]==tgt){idx=li;break;}
+                        sprintf(out,"BSR     " C_BYELLOW "L_%04zu" C_RESET
+                                C_DIM " ; 0x%06X" C_RESET, idx, (unsigned)tgt);
+                        substituted=1; col=C_BYELLOW;
+                    }
+                } else if ((dis_buf[off]==0x5A||dis_buf[off]==0x5E) && nbytes==4) {
+                    /* JMP/JSR @aa:24 */
+                    uint32_t tgt = ((uint32_t)dis_buf[off+1]<<16)
+                                 | ((uint32_t)dis_buf[off+2]<<8)
+                                 |  (uint32_t)dis_buf[off+3];
+                    size_t lo=0, hi=lbl_n;
+                    while(lo<hi){size_t mid=(lo+hi)/2;if(lbl_addrs[mid]<tgt)lo=mid+1;else hi=mid;}
+                    if(lo<lbl_n && lbl_addrs[lo]==tgt) {
+                        size_t li, idx=lo;
+                        for(li=0;li<lbl_n;li++) if(lbl_addrs[li]==tgt){idx=li;break;}
+                        sprintf(out,"%s     " C_BYELLOW "L_%04zu" C_RESET
+                                C_DIM " ; 0x%06X" C_RESET,
+                                dis_buf[off]==0x5A?"JMP":"JSR", idx, (unsigned)tgt);
+                        substituted=1; col=C_BYELLOW;
+                    }
+                }
+
+                if (!substituted) {
+                    if      (mnem[0]=='B'||mnem[0]=='J'||mnem[0]=='R') col=C_BYELLOW;
+                    else if (mnem[0]=='M'&&mnem[1]=='O')                col=C_BCYAN;
+                    else if (mnem[0]=='P')                              col=C_BMAGENTA;
+                    else if (mnem[0]=='.'||mnem[0]=='?')                col=C_DIM;
+                    printf(" %s%s" C_RESET "\n", col, mnem);
+                } else {
+                    printf(" %s\n", out);
+                }
+            }
 
         off += (size_t)nbytes;
         row++;
@@ -2489,11 +2676,18 @@ static void dkpc_disasm_view(const dkpc_tx *tx,
             (void)0; /* dummy — _WIN32 block already closed above */
 #endif
         }
-    }
+    } /* end pass-2 while loop */
+
 done:
+    free(lbl_addrs);
+    } /* end label-tracking block */
+
     printf("\n" C_DIM "(%u instructions decoded, %zu bytes)" C_RESET "\n",
            row, dis_n);
     if (plain) free(plain);
+#undef DKPC_MAX_LABELS
+#undef LBL_INSERT
+#undef LBL_FIND
 }
 
 /* ── HEX workspace (line-mode) ───────────────────────────────────────────── */

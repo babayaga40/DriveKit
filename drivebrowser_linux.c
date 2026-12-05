@@ -818,12 +818,12 @@ static void on_about(GtkMenuItem *mi, gpointer data)
 {
     static const char *about_text =
         "Razor 1911 presents..\n"
-        "DriveBrowser v1.0\n"
+        "DriveBrowser v2.0\n"
         "Pioneer BD Drive Firmware Database Browser\n"
         "\n"
         "By BabaYaga / Razor 1911\n"
         "\n"
-        "Companion tool to DriveKit v1.0\n"
+        "Companion tool to DriveKit v2.0\n"
         "\n"
         "Thank you for the inspiration and help from:\n"
         "MrPenguin, cxplay, Sayaka, Coppervid,\n"

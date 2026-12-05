@@ -1346,12 +1346,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case IDM_ABOUT:
             MessageBoxA(hwnd,
                 "Razor 1911 presents..\r\n"
-                "DriveBrowser v1.0\r\n"
+                "DriveBrowser v2.0\r\n"
                 "Pioneer BD Drive Firmware Database Browser\r\n"
                 "\r\n"
                 "By BabaYaga / Razor 1911\r\n"
                 "\r\n"
-                "Companion tool to DriveKit v1.0\r\n"
+                "Companion tool to DriveKit v2.0\r\n"
                 "\r\n"
                 "Thank you for the inspiration and help from:\r\n"
                 "MrPenguin, cxplay, Sayaka, Coppervid,\r\n"

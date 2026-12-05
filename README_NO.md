@@ -1,4 +1,4 @@
-# DriveKit v1.0
+# DriveKit v2.0
 
 > **Norsk utgave (bokmål).** Oversatt fra den engelske README-en. Kommandoer, kode, måleverdier og teststatus er beholdt fra originalen.
 ### Verktøykasse for forskning på optiske stasjoner
@@ -708,7 +708,7 @@ Pat LaVarre, >NIL<, Agent Smith, Liggy, Mike Chen, ala42, czary2mary, jadburner,
 
 Kun til forskning og opplæring.
 
-*DriveKit v1.0 — cPix / Razor 1911 (c) 2026*
+*DriveKit v2.0 — cPix / Razor 1911 (c) 2026*
 
 ```
           /\

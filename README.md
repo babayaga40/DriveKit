@@ -1,4 +1,4 @@
-# DriveKit v1.0
+# DriveKit v2.0
 ### Optical Drive Research Toolkit
 **by cPix / Razor 1911 (c) 2026**
 
@@ -1217,7 +1217,7 @@ Pat LaVarre, >NIL<, Agent Smith, Liggy, Mike Chen, ala42, czary2mary, jadburner,
 
 Research and educational purposes only.
 
-*DriveKit v1.0 — cPix / Razor 1911 (c) 2026*
+*DriveKit v2.0 — cPix / Razor 1911 (c) 2026*
 
 ```
           /\

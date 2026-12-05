@@ -1,1126 +1,2404 @@
 #ifndef DRIVEKIT_PCAP_H
 #define DRIVEKIT_PCAP_H
-/* Pass 012: offline PCAPNG / USBPcap / Bulk-Only Transport. MIT.
+/*
+ * drivekit_pcap.h  —  Pass 012: offline PCAPNG / USBPcap / Bulk-Only Transport
+ * MIT licence.
+ *
  * New in Pass 012:
- *  - Analysis: timeline histogram (opcodes/100ms), gap detector, dup-tag detector
- *  - Export: CSV/TSV dump (D key), payload save (S in detail), annotated PCAPNG write-back (A key)
- *  - HEX editor: / search (hex or ASCII), two-transaction diff (space=mark, V=diff)
- *  - Visual: ASCII progress bar in FW reconstruction, field-colored WB payload hex dump
- * Pass 010/011 features retained.
- * No hardware access. Call dk_pcap_analyze(path,opcode,output).  opcode=-1 = all. */
+ *   - Analysis  : timeline histogram (opcodes/100ms), gap detector, dup-tag detector
+ *   - Export    : CSV/TSV dump (D key), payload save (S in detail), annotated PCAPNG (A key)
+ *   - HEX editor: / search (hex or ASCII), two-transaction diff (Space=mark, V=diff)
+ *   - Visual    : ASCII progress bar in FW reconstruction, field-coloured WB payload hex dump
+ *
+ * Pass 010/011 features retained.  No hardware access.
+ * Public API: dk_pcap_analyze(path, opcode, output)  — opcode -1 = all.
+ *             dk_pcap_browse(path, opcode)
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <inttypes.h>
+
 #if defined(_WIN32) && !defined(DKPC_NO_WIN32)
 #include <conio.h>
 #include <windows.h>
 #include <io.h>
 #endif
-#define DKPC_MAX_BLOCK (64u*1024u*1024u)
-#define DKPC_PREVIEW 256u
+
+#define DKPC_MAX_BLOCK  (64u * 1024u * 1024u)
+#define DKPC_PREVIEW    256u
 
 /* ── ANSI colour macros ──────────────────────────────────────────────────── */
-#define C_RESET    "\x1b[0m"
-#define C_BOLD     "\x1b[1m"
-#define C_DIM      "\x1b[2m"
-#define C_RED      "\x1b[31m"
-#define C_GREEN    "\x1b[32m"
-#define C_YELLOW   "\x1b[33m"
-#define C_BLUE     "\x1b[34m"
-#define C_MAGENTA  "\x1b[35m"
-#define C_CYAN     "\x1b[36m"
-#define C_WHITE    "\x1b[37m"
-#define C_BRED     "\x1b[1;31m"
-#define C_BGREEN   "\x1b[1;32m"
-#define C_BYELLOW  "\x1b[1;33m"
-#define C_BBLUE    "\x1b[1;34m"
-#define C_BMAGENTA "\x1b[1;35m"
-#define C_BCYAN    "\x1b[1;36m"
-#define C_BWHITE   "\x1b[1;37m"
-#define C_SEL      "\x1b[1;37;44m"
-#define C_HDR      "\x1b[1;36m"
-#define C_HINT     "\x1b[2;37m"
+#define C_RESET     "\x1b[0m"
+#define C_BOLD      "\x1b[1m"
+#define C_DIM       "\x1b[2m"
+#define C_RED       "\x1b[31m"
+#define C_GREEN     "\x1b[32m"
+#define C_YELLOW    "\x1b[33m"
+#define C_BLUE      "\x1b[34m"
+#define C_MAGENTA   "\x1b[35m"
+#define C_CYAN      "\x1b[36m"
+#define C_WHITE     "\x1b[37m"
+#define C_BRED      "\x1b[1;31m"
+#define C_BGREEN    "\x1b[1;32m"
+#define C_BYELLOW   "\x1b[1;33m"
+#define C_BBLUE     "\x1b[1;34m"
+#define C_BMAGENTA  "\x1b[1;35m"
+#define C_BCYAN     "\x1b[1;36m"
+#define C_BWHITE    "\x1b[1;37m"
+#define C_SEL       "\x1b[1;37;44m"
+#define C_HDR       "\x1b[1;36m"
+#define C_HINT      "\x1b[2;37m"
 /* Field highlight colours for WB payload */
-#define C_FIELD_MODEL "\x1b[1;33;40m"   /* bold yellow on black — model string */
-#define C_FIELD_KEY   "\x1b[1;31;40m"   /* bold red on black   — key bytes    */
+#define C_FIELD_MODEL  "\x1b[1;33;40m"   /* bold yellow on black — model string */
+#define C_FIELD_KEY    "\x1b[1;31;40m"   /* bold red   on black  — key bytes    */
 
+/* ── Core transaction struct ─────────────────────────────────────────────── */
 typedef struct dkpc_tx {
- unsigned bus,dev,ep,in,clen; uint32_t tag,want; uint64_t frame,got;
- uint64_t ts_usec;
- unsigned char cdb[16],preview[DKPC_PREVIEW]; size_t used;
- unsigned char *full; size_t full_n;
- int gap; struct dkpc_tx *next;
+    unsigned       bus, dev, ep, in, clen;
+    uint32_t       tag, want;
+    uint64_t       frame, got;
+    uint64_t       ts_usec;
+    unsigned char  cdb[16];
+    unsigned char  preview[DKPC_PREVIEW];
+    size_t         used;
+    unsigned char *full;
+    size_t         full_n;
+    int            gap;
+    struct dkpc_tx *next;
 } dkpc_tx;
 
-static uint32_t dkpc_u32(const unsigned char *p,int be){return be?((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3]:((uint32_t)p[3]<<24)|((uint32_t)p[2]<<16)|((uint32_t)p[1]<<8)|p[0];}
-static unsigned dkpc_u16(const unsigned char *p,int be){return be?(p[0]<<8)|p[1]:(p[1]<<8)|p[0];}
-static unsigned dkpc_be24(const unsigned char *p){return ((unsigned)p[0]<<16)|((unsigned)p[1]<<8)|p[2];}
-static uint64_t dkpc_u64le(const unsigned char *p){return (uint64_t)p[0]|((uint64_t)p[1]<<8)|((uint64_t)p[2]<<16)|((uint64_t)p[3]<<24)|((uint64_t)p[4]<<32)|((uint64_t)p[5]<<40)|((uint64_t)p[6]<<48)|((uint64_t)p[7]<<56);}
-static uint64_t dkpc_u64be(const unsigned char *p){return (uint64_t)p[7]|((uint64_t)p[6]<<8)|((uint64_t)p[5]<<16)|((uint64_t)p[4]<<24)|((uint64_t)p[3]<<32)|((uint64_t)p[2]<<40)|((uint64_t)p[1]<<48)|((uint64_t)p[0]<<56);}
-
-static const char *dkpc_op_color(unsigned op){
- switch(op){
- case 0x3b: case 0x3c: return C_BMAGENTA;
- case 0xa3: case 0xa4: return C_MAGENTA;
- case 0x28: case 0x2a: case 0xa8: return C_BCYAN;
- case 0x03: return C_YELLOW;
- case 0x00: return C_DIM;
- case 0x4a: return C_DIM;
- default:   return C_WHITE;}}
-
-static const char *dkpc_name(unsigned op){switch(op){
-case 0:return "TEST UNIT READY";case 3:return "REQUEST SENSE";case 0x12:return "INQUIRY";
-case 0x25:return "READ CAPACITY";case 0x28:return "READ(10)";case 0x2a:return "WRITE(10)";
-case 0x3b:return "WRITE BUFFER";case 0x3c:return "READ BUFFER";case 0x43:return "READ TOC";
-case 0x46:return "GET CONFIGURATION";case 0x4a:return "GET EVENT STATUS";
-case 0x4c:return "LOG SELECT";case 0x4d:return "LOG SENSE";
-case 0x55:return "MODE SELECT(10)";case 0x5a:return "MODE SENSE(10)";
-case 0xa3:return "SEND KEY";case 0xa4:return "REPORT KEY";
-case 0xa8:return "READ(12)";case 0xad:return "READ DISC STRUCTURE";default:return "OTHER";}}
-
-static const char *dkpc_sense_key(unsigned sk){
- switch(sk&0xf){
- case 0:return "NO SENSE";      case 1:return "RECOVERED ERROR";
- case 2:return "NOT READY";     case 3:return "MEDIUM ERROR";
- case 4:return "HARDWARE ERROR";case 5:return "ILLEGAL REQUEST";
- case 6:return "UNIT ATTENTION";case 7:return "DATA PROTECT";
- case 8:return "BLANK CHECK";   case 9:return "VENDOR SPECIFIC";
- case 0xa:return "COPY ABORTED";case 0xb:return "ABORTED COMMAND";
- case 0xd:return "VOLUME OVERFLOW";case 0xe:return "MISCOMPARE";
- default:return "RESERVED";}}
-
-static const char *dkpc_sk_color(unsigned sk){
- switch(sk&0xf){
- case 0:return C_DIM;
- case 1:case 6:return C_BYELLOW;
- case 2:case 3:case 4:case 5:case 0xb:return C_BRED;
- default:return C_BMAGENTA;}}
-
-static const char *dkpc_asc(unsigned asc,unsigned ascq){
- switch((asc<<8)|ascq){
- case 0x0000:return "NO ADDITIONAL SENSE";
- case 0x0400:return "NOT READY - CAUSE NOT REPORTABLE";
- case 0x0401:return "NOT READY - IN PROGRESS OF BECOMING READY";
- case 0x0402:return "NOT READY - INITIALIZING COMMAND REQUIRED";
- case 0x0403:return "NOT READY - MANUAL INTERVENTION REQUIRED";
- case 0x0900:return "TRACK FOLLOWING ERROR";
- case 0x1100:return "UNRECOVERED READ ERROR";
- case 0x1106:return "CIRC UNRECOVERED ERROR";
- case 0x1a00:return "PARAMETER LIST LENGTH ERROR";
- case 0x2000:return "INVALID COMMAND OPERATION CODE";
- case 0x2100:return "LOGICAL BLOCK ADDRESS OUT OF RANGE";
- case 0x2400:return "INVALID FIELD IN CDB";
- case 0x2500:return "LOGICAL UNIT NOT SUPPORTED";
- case 0x2600:return "INVALID FIELD IN PARAMETER LIST";
- case 0x2700:return "WRITE PROTECTED";
- case 0x2800:return "NOT READY TO READY CHANGE / MEDIUM MAY HAVE CHANGED";
- case 0x2900:return "POWER ON / RESET / BUS DEVICE RESET";
- case 0x2a00:return "PARAMETERS CHANGED";
- case 0x2c00:return "COMMAND SEQUENCE ERROR";
- case 0x3000:return "INCOMPATIBLE MEDIUM INSTALLED";
- case 0x3a00:return "MEDIUM NOT PRESENT";
- case 0x3f01:return "MICROCODE HAS BEEN CHANGED";
- case 0x4400:return "INTERNAL TARGET FAILURE";
- case 0x4700:return "SCSI PARITY ERROR";
- case 0x4c00:return "LOGICAL UNIT FAILED SELF-CONFIGURATION";
- case 0x6900:return "WRITE BUFFER NOT AVAILABLE";
- case 0x6f00:return "COPY PROTECTION KEY EXCHANGE FAILURE - AUTHENTICATION FAILURE";
- case 0x6f01:return "COPY PROTECTION KEY EXCHANGE FAILURE - KEY NOT PRESENT";
- case 0x6f02:return "COPY PROTECTION KEY EXCHANGE FAILURE - KEY NOT ESTABLISHED";
- case 0x6f03:return "READ OF SCRAMBLED SECTOR WITHOUT AUTHENTICATION";
- case 0x6f04:return "MEDIA REGION CODE IS MISMATCHED TO LOGICAL UNIT REGION";
- case 0x6f05:return "DRIVE REGION MUST BE PERMANENT / REGION RESET COUNT ERROR";
- case 0x7200:return "SESSION FIXATION ERROR";
- case 0x7300:return "CD CONTROL ERROR";
- default:break;}
- switch(asc){
- case 0x40:return "DIAGNOSTIC FAILURE ON COMPONENT";
- default:return NULL;}}
-
-/* ── WB payload field-colored hex dump ───────────────────────────────────── */
-/* Classify byte offset within a WB trigger payload (bufID=0xFF, mode=04/05) */
-static const char *dkpc_wb_byte_color(size_t off){
- if(off<16)return C_FIELD_MODEL;
- if(off>=0x10&&off<0x14)return C_FIELD_KEY;
- return C_WHITE;}
-
-static void dkpc_wb_annotate(FILE *o,const unsigned char *cdb,size_t clen,const unsigned char *pay,size_t pay_n){
- unsigned bufid,mode,offset;
- if(clen<10||cdb[0]!=0x3b)return;
- mode=cdb[1]&31; bufid=cdb[2]; offset=dkpc_be24(cdb+3);
- if(mode==0x04||mode==0x05){
-  if(bufid==0xFF&&pay_n>=0x14){
-   char mdl[17]={0}; unsigned i;
-   for(i=0;i<16;i++)mdl[i]=(pay[i]>=32&&pay[i]<=126)?pay[i]:'.';
-   fprintf(o,C_BMAGENTA"  WB Trigger"C_RESET": model=\""C_FIELD_MODEL"%.16s"C_RESET"\"  key="C_FIELD_KEY"%02X%02X%02X%02X"C_RESET
-     " (LE DWORD 0x%02X%02X%02X%02X)\n",
-    mdl,pay[0x10],pay[0x11],pay[0x12],pay[0x13],
-    pay[0x13],pay[0x12],pay[0x11],pay[0x10]);
-   fprintf(o,"  %s\n",mode==0x04?
-    C_YELLOW"  -> UNLOCK trigger (mode=04)"C_RESET:
-    C_BRED"  -> COMMIT/EXECUTE trigger (mode=05)"C_RESET);
-  } else {
-   fprintf(o,C_MAGENTA"  WB Trigger"C_RESET" (bufID=%02X mode=%02X)\n",bufid,mode);
-  }
- } else if(mode==0x07){
-  unsigned len=dkpc_be24(cdb+6);
-  if(bufid==0xFE)
-   fprintf(o,C_BCYAN"  WB Kernel chunk"C_RESET": offset="C_CYAN"0x%06X"C_RESET" len=%u (0x%X)\n",offset,len,len);
-  else if(bufid==0xF0)
-   fprintf(o,C_BMAGENTA"  WB Normal FW chunk"C_RESET": offset="C_CYAN"0x%06X"C_RESET" len=%u (0x%X)\n",offset,len,len);
-  else
-   fprintf(o,C_MAGENTA"  WB Data chunk"C_RESET": bufID=%02X offset=0x%06X len=%u\n",bufid,offset,len);
-  (void)pay;(void)pay_n;
- }
+/* ── Byte-order helpers ──────────────────────────────────────────────────── */
+static uint32_t dkpc_u32(const unsigned char *p, int be)
+{
+    if (be)
+        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
+             | ((uint32_t)p[2] <<  8) |  (uint32_t)p[3];
+    return ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[1] <<  8) |  (uint32_t)p[0];
 }
 
+static unsigned dkpc_u16(const unsigned char *p, int be)
+{
+    return be ? (p[0] << 8) | p[1] : (p[1] << 8) | p[0];
+}
+
+static unsigned dkpc_be24(const unsigned char *p)
+{
+    return ((unsigned)p[0] << 16) | ((unsigned)p[1] << 8) | p[2];
+}
+
+static uint64_t dkpc_u64le(const unsigned char *p)
+{
+    return  (uint64_t)p[0]        | ((uint64_t)p[1] <<  8)
+         | ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24)
+         | ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40)
+         | ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+}
+
+static uint64_t dkpc_u64be(const unsigned char *p)
+{
+    return  (uint64_t)p[7]        | ((uint64_t)p[6] <<  8)
+         | ((uint64_t)p[5] << 16) | ((uint64_t)p[4] << 24)
+         | ((uint64_t)p[3] << 32) | ((uint64_t)p[2] << 40)
+         | ((uint64_t)p[1] << 48) | ((uint64_t)p[0] << 56);
+}
+
+/* ── SCSI opcode helpers ─────────────────────────────────────────────────── */
+static const char *dkpc_op_color(unsigned op)
+{
+    switch (op) {
+    case 0x3b: case 0x3c:            return C_BMAGENTA;
+    case 0xa3: case 0xa4:            return C_MAGENTA;
+    case 0x28: case 0x2a: case 0xa8: return C_BCYAN;
+    case 0x03:                       return C_YELLOW;
+    case 0x00: case 0x4a:            return C_DIM;
+    default:                         return C_WHITE;
+    }
+}
+
+static const char *dkpc_name(unsigned op)
+{
+    switch (op) {
+    case 0x00: return "TEST UNIT READY";
+    case 0x03: return "REQUEST SENSE";
+    case 0x12: return "INQUIRY";
+    case 0x25: return "READ CAPACITY";
+    case 0x28: return "READ(10)";
+    case 0x2a: return "WRITE(10)";
+    case 0x3b: return "WRITE BUFFER";
+    case 0x3c: return "READ BUFFER";
+    case 0x43: return "READ TOC";
+    case 0x46: return "GET CONFIGURATION";
+    case 0x4a: return "GET EVENT STATUS";
+    case 0x4c: return "LOG SELECT";
+    case 0x4d: return "LOG SENSE";
+    case 0x55: return "MODE SELECT(10)";
+    case 0x5a: return "MODE SENSE(10)";
+    case 0xa3: return "SEND KEY";
+    case 0xa4: return "REPORT KEY";
+    case 0xa8: return "READ(12)";
+    case 0xad: return "READ DISC STRUCTURE";
+    default:   return "OTHER";
+    }
+}
+
+/* ── SCSI sense helpers ──────────────────────────────────────────────────── */
+static const char *dkpc_sense_key(unsigned sk)
+{
+    switch (sk & 0xf) {
+    case 0x0: return "NO SENSE";
+    case 0x1: return "RECOVERED ERROR";
+    case 0x2: return "NOT READY";
+    case 0x3: return "MEDIUM ERROR";
+    case 0x4: return "HARDWARE ERROR";
+    case 0x5: return "ILLEGAL REQUEST";
+    case 0x6: return "UNIT ATTENTION";
+    case 0x7: return "DATA PROTECT";
+    case 0x8: return "BLANK CHECK";
+    case 0x9: return "VENDOR SPECIFIC";
+    case 0xa: return "COPY ABORTED";
+    case 0xb: return "ABORTED COMMAND";
+    case 0xd: return "VOLUME OVERFLOW";
+    case 0xe: return "MISCOMPARE";
+    default:  return "RESERVED";
+    }
+}
+
+static const char *dkpc_sk_color(unsigned sk)
+{
+    switch (sk & 0xf) {
+    case 0x0:                              return C_DIM;
+    case 0x1: case 0x6:                   return C_BYELLOW;
+    case 0x2: case 0x3: case 0x4:
+    case 0x5: case 0xb:                   return C_BRED;
+    default:                              return C_BMAGENTA;
+    }
+}
+
+static const char *dkpc_asc(unsigned asc, unsigned ascq)
+{
+    switch ((asc << 8) | ascq) {
+    case 0x0000: return "NO ADDITIONAL SENSE";
+    case 0x0400: return "NOT READY - CAUSE NOT REPORTABLE";
+    case 0x0401: return "NOT READY - IN PROGRESS OF BECOMING READY";
+    case 0x0402: return "NOT READY - INITIALIZING COMMAND REQUIRED";
+    case 0x0403: return "NOT READY - MANUAL INTERVENTION REQUIRED";
+    case 0x0900: return "TRACK FOLLOWING ERROR";
+    case 0x1100: return "UNRECOVERED READ ERROR";
+    case 0x1106: return "CIRC UNRECOVERED ERROR";
+    case 0x1a00: return "PARAMETER LIST LENGTH ERROR";
+    case 0x2000: return "INVALID COMMAND OPERATION CODE";
+    case 0x2100: return "LOGICAL BLOCK ADDRESS OUT OF RANGE";
+    case 0x2400: return "INVALID FIELD IN CDB";
+    case 0x2500: return "LOGICAL UNIT NOT SUPPORTED";
+    case 0x2600: return "INVALID FIELD IN PARAMETER LIST";
+    case 0x2700: return "WRITE PROTECTED";
+    case 0x2800: return "NOT READY TO READY CHANGE / MEDIUM MAY HAVE CHANGED";
+    case 0x2900: return "POWER ON / RESET / BUS DEVICE RESET";
+    case 0x2a00: return "PARAMETERS CHANGED";
+    case 0x2c00: return "COMMAND SEQUENCE ERROR";
+    case 0x3000: return "INCOMPATIBLE MEDIUM INSTALLED";
+    case 0x3a00: return "MEDIUM NOT PRESENT";
+    case 0x3f01: return "MICROCODE HAS BEEN CHANGED";
+    case 0x4400: return "INTERNAL TARGET FAILURE";
+    case 0x4700: return "SCSI PARITY ERROR";
+    case 0x4c00: return "LOGICAL UNIT FAILED SELF-CONFIGURATION";
+    case 0x6900: return "WRITE BUFFER NOT AVAILABLE";
+    case 0x6f00: return "COPY PROTECTION KEY EXCHANGE FAILURE - AUTHENTICATION FAILURE";
+    case 0x6f01: return "COPY PROTECTION KEY EXCHANGE FAILURE - KEY NOT PRESENT";
+    case 0x6f02: return "COPY PROTECTION KEY EXCHANGE FAILURE - KEY NOT ESTABLISHED";
+    case 0x6f03: return "READ OF SCRAMBLED SECTOR WITHOUT AUTHENTICATION";
+    case 0x6f04: return "MEDIA REGION CODE IS MISMATCHED TO LOGICAL UNIT REGION";
+    case 0x6f05: return "DRIVE REGION MUST BE PERMANENT / REGION RESET COUNT ERROR";
+    case 0x7200: return "SESSION FIXATION ERROR";
+    case 0x7300: return "CD CONTROL ERROR";
+    default: break;
+    }
+    switch (asc) {
+    case 0x40: return "DIAGNOSTIC FAILURE ON COMPONENT";
+    default:   return NULL;
+    }
+}
+
+/* ── WB payload field-coloured hex dump ──────────────────────────────────── */
+/* Classify byte offset within a WB trigger payload (bufID=0xFF, mode=04/05).
+ * Bytes 0x00–0x0F = model string (bold yellow)
+ * Bytes 0x10–0x13 = key (bold red) */
+static const char *dkpc_wb_byte_color(size_t off)
+{
+    if (off < 0x10)                     return C_FIELD_MODEL;
+    if (off >= 0x10 && off < 0x14)     return C_FIELD_KEY;
+    return C_WHITE;
+}
+
+static void dkpc_wb_annotate(FILE *o, const unsigned char *cdb, size_t clen,
+                              const unsigned char *pay, size_t pay_n)
+{
+    unsigned bufid, mode, offset, len;
+    if (clen < 10 || cdb[0] != 0x3b)
+        return;
+    mode   = cdb[1] & 31;
+    bufid  = cdb[2];
+    offset = dkpc_be24(cdb + 3);
+
+    if (mode == 0x04 || mode == 0x05) {
+        if (bufid == 0xFF && pay_n >= 0x14) {
+            char mdl[17] = {0};
+            unsigned i;
+            for (i = 0; i < 16; i++)
+                mdl[i] = (pay[i] >= 32 && pay[i] <= 126) ? pay[i] : '.';
+            fprintf(o,
+                C_BMAGENTA "  WB Trigger" C_RESET
+                ": model=\"" C_FIELD_MODEL "%.16s" C_RESET "\""
+                "  key=" C_FIELD_KEY "%02X%02X%02X%02X" C_RESET
+                " (LE DWORD 0x%02X%02X%02X%02X)\n",
+                mdl,
+                pay[0x10], pay[0x11], pay[0x12], pay[0x13],
+                pay[0x13], pay[0x12], pay[0x11], pay[0x10]);
+            fprintf(o, "  %s\n",
+                mode == 0x04
+                    ? C_YELLOW   "  -> UNLOCK trigger (mode=04)"   C_RESET
+                    : C_BRED     "  -> COMMIT/EXECUTE trigger (mode=05)" C_RESET);
+        } else {
+            fprintf(o,
+                C_MAGENTA "  WB Trigger" C_RESET " (bufID=%02X mode=%02X)\n",
+                bufid, mode);
+        }
+    } else if (mode == 0x07) {
+        len = dkpc_be24(cdb + 6);
+        if (bufid == 0xFE)
+            fprintf(o,
+                C_BCYAN "  WB Kernel chunk" C_RESET
+                ": offset=" C_CYAN "0x%06X" C_RESET " len=%u (0x%X)\n",
+                offset, len, len);
+        else if (bufid == 0xF0)
+            fprintf(o,
+                C_BMAGENTA "  WB Normal FW chunk" C_RESET
+                ": offset=" C_CYAN "0x%06X" C_RESET " len=%u (0x%X)\n",
+                offset, len, len);
+        else
+            fprintf(o,
+                C_MAGENTA "  WB Data chunk" C_RESET
+                ": bufID=%02X offset=0x%06X len=%u\n",
+                bufid, offset, len);
+        (void)pay; (void)pay_n;
+    }
+}
+
+/* ── Index types ─────────────────────────────────────────────────────────── */
 typedef struct { dkpc_tx tx; int status; uint32_t residue; uint64_t end; } dkpc_record;
-typedef struct { dkpc_record *v; size_t n,cap; int failed; } dkpc_index;
+typedef struct { dkpc_record *v; size_t n, cap; int failed; }              dkpc_index;
 
-static void dkpc_collect(dkpc_index *x,dkpc_tx *t,int status,uint32_t residue,uint64_t end){
- if(x->failed)return;
- if(x->n==x->cap){size_t c=x->cap?x->cap*2:256;dkpc_record *v;
- if(c<x->cap||c>SIZE_MAX/sizeof(*v)){x->failed=1;return;}
- v=(dkpc_record*)realloc(x->v,c*sizeof(*v));if(!v){x->failed=1;return;}x->v=v;x->cap=c;}
- x->v[x->n].tx=*t;t->full=NULL;x->v[x->n].tx.next=NULL;
- x->v[x->n].status=status;x->v[x->n].residue=residue;x->v[x->n++].end=end;
-}
-
-static void dkpc_fields(FILE *o,const unsigned char *c,size_t n){
- if(!n)return;
- fprintf(o,"  "C_DIM"Decoded:"C_RESET" %s%s"C_RESET" (0x%02X)\n",dkpc_op_color(c[0]),dkpc_name(c[0]),c[0]);
- if(n>=10&&(c[0]==0x3b||c[0]==0x3c))
-  fprintf(o,"  Mode=%02X Buffer="C_BCYAN"%02X"C_RESET" Offset="C_CYAN"0x%06X"C_RESET" Length=%u Control=%02X\n",
-   c[1]&31,c[2],dkpc_be24(c+3),dkpc_be24(c+6),c[9]);
- else if(n>=10&&(c[0]==0x28||c[0]==0x2a))
-  fprintf(o,"  LBA="C_CYAN"%" PRIu32 C_RESET" Blocks=%u Control=%02X\n",dkpc_u32(c+2,1),dkpc_u16(c+7,1),c[9]);
- else if(n>=12&&c[0]==0xa8)
-  fprintf(o,"  LBA="C_CYAN"%" PRIu32 C_RESET" Blocks=%" PRIu32 "\n",dkpc_u32(c+2,1),dkpc_u32(c+6,1));
- else if(n>=10&&c[0]==0x4a)
-  fprintf(o,"  Immediate=%u Class mask=%02X Allocation=%u\n",c[1]&1,c[4],dkpc_u16(c+7,1));
- else if(n>=6&&c[0]==0x12)
-  fprintf(o,"  EVPD=%u Page=%02X Allocation=%u\n",c[1]&1,c[2],dkpc_u16(c+3,1));
- else if(n>=6&&c[0]==3)
-  fprintf(o,"  Descriptor=%u Allocation=%u\n",c[1]&1,c[4]);
- else if(n>=10&&(c[0]==0x55||c[0]==0x5a))
-  fprintf(o,"  Flags=%02X Parameter/allocation length=%u\n",c[1],dkpc_u16(c+7,1));
-}
-
-static void dkpc_sense_decode(FILE *o,const unsigned char *pay,size_t n){
- unsigned sk,asc,ascq,r; const char *desc;
- if(!n)return;
- r=pay[0]&127;
- if((r==0x70||r==0x71)&&n>=14){sk=pay[2]&0xf;asc=pay[12];ascq=pay[13];}
- else if((r==0x72||r==0x73)&&n>=4){sk=pay[1]&0xf;asc=pay[2];ascq=pay[3];}
- else return;
- fprintf(o,"  %sSense:%s SK=%s%02X (%s)%s  ASC=%02X  ASCQ=%02X",
-  C_BOLD,C_RESET,dkpc_sk_color(sk),sk,dkpc_sense_key(sk),C_RESET,asc,ascq);
- desc=dkpc_asc(asc,ascq);
- if(desc)fprintf(o,"  "C_BYELLOW"-> %s"C_RESET,desc);
- fprintf(o,"\n");
-}
-
-static const char *dkpc_status_color(int status){
- if(status==0)return C_BGREEN;
- if(status<0)return C_BYELLOW;
- return C_BRED;}
-
-/* ── Hex dump with optional WB field coloring ────────────────────────────── */
-static void dkpc_hexdump(FILE *o,const unsigned char *data,size_t n,
-                          int wb_trigger /* 1 = apply WB field colors */){
- size_t i,j;
- for(i=0;i<n;i+=16){
-  fprintf(o,"    "C_CYAN"%04X"C_RESET"  ",(unsigned)i);
-  for(j=0;j<16;j++){
-   if(i+j<n){
-    unsigned ch=data[i+j];
-    const char *col=wb_trigger?dkpc_wb_byte_color(i+j):(ch>=32&&ch<=126?C_WHITE:C_DIM);
-    fprintf(o,"%s%02X "C_RESET,col,ch);
-   }else fprintf(o,"   ");
-  }
-  fprintf(o," "C_DIM"|"C_RESET);
-  for(j=0;j<16&&i+j<n;j++){
-   unsigned ch=data[i+j];
-   const char *col=wb_trigger?dkpc_wb_byte_color(i+j):(ch>=32&&ch<=126?C_WHITE:C_DIM);
-   fprintf(o,"%s%c"C_RESET,col,ch>=32&&ch<=126?(int)ch:'.');
-  }
-  fprintf(o,C_DIM"|"C_RESET"\n");
- }
-}
-
-static void dkpc_emit(FILE *o,dkpc_tx *t,int filter,int status,uint32_t residue,
-                      uint64_t end,int detail,uint64_t base_us){
- size_t i; const char *state; uint64_t rel_us,rel_ms,frac;
- state=status<0?"INCOMPLETE":status==0?"GOOD":status==1?"FAILED":"PHASE ERROR";
- if(filter>=0&&t->cdb[0]!=filter)return;
- rel_us=(t->ts_usec>=base_us)?(t->ts_usec-base_us):0;
- rel_ms=rel_us/1000; frac=(rel_us%1000)/10;
- fprintf(o,C_DIM"%8" PRIu64 " %8" PRIu64 C_RESET
-   " "C_DIM"%6" PRIu64 ".%02" PRIu64 "ms"C_RESET
-   " %3u:%-3u "
-   "%s%02X %-22s"C_RESET
-   " %-3s %10" PRIu64 " %10" PRIu32 "  %s%s"C_RESET,
-  t->frame,end,rel_ms,frac,t->bus,t->dev,
-  dkpc_op_color(t->cdb[0]),t->cdb[0],dkpc_name(t->cdb[0]),
-  t->want?(t->in?"IN":"OUT"):"-",t->got,t->want,
-  dkpc_status_color(status),state);
- if(t->gap||(status>=0&&(residue>t->want||t->got!=(uint64_t)t->want-residue)))
-  fprintf(o,C_BRED" [DATA MISMATCH]"C_RESET);
- if(t->clen>=10&&(t->cdb[0]==0x3b||t->cdb[0]==0x3c))
-  fprintf(o,C_DIM"  ID="C_RESET C_BCYAN"%02X"C_RESET C_DIM" mode=%02X offset=%06X len=%u"C_RESET,
-   t->cdb[2],t->cdb[1]&31,dkpc_be24(t->cdb+3),dkpc_be24(t->cdb+6));
- if(t->cdb[0]==3&&t->used>=4){
-  unsigned r2=t->preview[0]&127,sk=0,a=0,aq=0;
-  if((r2==0x70||r2==0x71)&&t->used>=14){sk=t->preview[2]&15;a=t->preview[12];aq=t->preview[13];}
-  else if(r2==0x72||r2==0x73){sk=t->preview[1]&15;a=t->preview[2];aq=t->preview[3];}
-  if(a||aq||sk)fprintf(o,"  %sSENSE=%02X/%02X/%02X"C_RESET,dkpc_sk_color(sk),sk,a,aq);
- }
- fprintf(o,"\n"); if(!detail)return;
- fprintf(o,"  Tag: "C_CYAN"%08X"C_RESET"  Residue: ",(unsigned)t->tag);
- if(status<0)fprintf(o,"unknown");else fprintf(o,"%" PRIu32,residue);
- fprintf(o,"  Time: "C_CYAN"+%" PRIu64 ".%02" PRIu64 "ms"C_RESET"\n",rel_ms,frac);
- fprintf(o,"  "C_DIM"CDB:"C_RESET);
- for(i=0;i<t->clen;i++)fprintf(o," "C_BWHITE"%02X"C_RESET,t->cdb[i]);
- fprintf(o,"\n");
- dkpc_fields(o,t->cdb,t->clen);
- if(t->cdb[0]==0x3b&&t->clen>=10)dkpc_wb_annotate(o,t->cdb,t->clen,t->preview,t->used);
- if(t->cdb[0]==0x03&&t->used>=4)dkpc_sense_decode(o,t->preview,t->used);
- if(t->used){
-  /* Determine if WB trigger with known field layout */
-  int wb_trig=(t->cdb[0]==0x3b&&t->clen>=10&&t->cdb[2]==0xFF&&
-               ((t->cdb[1]&31)==0x04||(t->cdb[1]&31)==0x05)&&t->used>=0x14);
-  fprintf(o,"  "C_DIM"Payload"C_RESET" (%u of "C_DIM"%" PRIu64 C_RESET" captured bytes)%s:\n",
-   (unsigned)t->used,t->got,wb_trig?" "C_FIELD_MODEL"[model 00-0F]"C_RESET" "C_FIELD_KEY"[key 10-13]"C_RESET:"");
-  dkpc_hexdump(o,t->preview,t->used,wb_trig);
- }
- fprintf(o,"\n");
-}
-
-/* ── Analysis: gap detector, dup-tag detector ────────────────────────────── */
-static void dkpc_analyze(const dkpc_index *x,uint64_t base_us){
- size_t i; uint64_t prev_end_us=0,cmd_us;
- /* Gap threshold: flag inter-command gaps > 500ms */
- int any_gap=0,any_dup=0;
- const uint64_t GAP_THRESH_US=500000;
-
- printf(C_HDR"\n=== ANALYSIS REPORT ==="C_RESET"\n\n");
-
- /* 1. Gap detector */
- printf(C_BCYAN"Inter-command gaps > 500ms:"C_RESET"\n");
- for(i=0;i<x->n;i++){
-  const dkpc_record *r=&x->v[i];
-  if(r->tx.ts_usec<base_us)continue;
-  cmd_us=r->tx.ts_usec-base_us;
-  if(i>0&&prev_end_us&&cmd_us>prev_end_us+GAP_THRESH_US){
-   uint64_t gap_ms=(cmd_us-prev_end_us)/1000;
-   printf("  "C_YELLOW"GAP"C_RESET" %6" PRIu64 "ms between frame "C_DIM"%" PRIu64 C_RESET
-    " and "C_DIM"%" PRIu64 C_RESET" (before %s%s"C_RESET")\n",
-    gap_ms,x->v[i-1].tx.frame,r->tx.frame,
-    dkpc_op_color(r->tx.cdb[0]),dkpc_name(r->tx.cdb[0]));
-   any_gap=1;
-  }
-  prev_end_us=cmd_us+(r->tx.ts_usec?1000:0); /* rough end estimate */
- }
- if(!any_gap)printf("  "C_BGREEN"None found."C_RESET"\n");
-
- /* 2. Duplicate tag detector */
- printf(C_BCYAN"\nDuplicate BOT tags:"C_RESET"\n");
- {
-  /* Use a simple open-addressing hashtable: tag -> first frame */
-  typedef struct { uint32_t tag; uint64_t frame; int used; } tagent;
-  tagent *ht=NULL; size_t hsz=1024,hused=0;
-  while(hsz<x->n*2)hsz*=2;
-  ht=(tagent*)calloc(hsz,sizeof(*ht));
-  if(ht){
-   for(i=0;i<x->n;i++){
-    const dkpc_record *r=&x->v[i];
-    uint32_t tag=r->tx.tag;
-    size_t slot=((size_t)(tag*2654435761u))&(hsz-1);
-    while(ht[slot].used&&ht[slot].tag!=tag)slot=(slot+1)&(hsz-1);
-    if(!ht[slot].used){ht[slot].tag=tag;ht[slot].frame=r->tx.frame;ht[slot].used=1;hused++;}
-    else{
-     printf("  "C_BRED"DUP TAG"C_RESET" %08X: first frame "C_DIM"%" PRIu64 C_RESET
-      ", reused at frame "C_DIM"%" PRIu64 C_RESET"\n",
-      tag,ht[slot].frame,r->tx.frame);
-     any_dup=1;
+static void dkpc_collect(dkpc_index *x, dkpc_tx *t, int status,
+                          uint32_t residue, uint64_t end)
+{
+    dkpc_record *v;
+    size_t c;
+    if (x->failed)
+        return;
+    if (x->n == x->cap) {
+        c = x->cap ? x->cap * 2 : 256;
+        if (c < x->cap || c > SIZE_MAX / sizeof(*v)) { x->failed = 1; return; }
+        v = (dkpc_record *)realloc(x->v, c * sizeof(*v));
+        if (!v) { x->failed = 1; return; }
+        x->v   = v;
+        x->cap = c;
     }
-   }
-   free(ht);
-  }
- }
- if(!any_dup)printf("  "C_BGREEN"None found."C_RESET"\n");
+    x->v[x->n].tx         = *t;
+    t->full               = NULL;
+    x->v[x->n].tx.next    = NULL;
+    x->v[x->n].status     = status;
+    x->v[x->n].residue    = residue;
+    x->v[x->n++].end      = end;
+}
 
- /* 3. Timeline histogram: opcodes per 100ms bucket */
- printf(C_BCYAN"\nTimeline histogram (commands per 100ms):"C_RESET"\n");
- if(x->n>0){
-  uint64_t total_us,first_us,last_us,boff;
-  size_t nbuckets,maxb,b; unsigned *bkt; int bar,q;
-  const int W=40;
-  first_us=x->v[0].tx.ts_usec; last_us=x->v[0].tx.ts_usec;
-  for(i=0;i<x->n;i++){
-   if(x->v[i].tx.ts_usec<first_us)first_us=x->v[i].tx.ts_usec;
-   if(x->v[i].tx.ts_usec>last_us)last_us=x->v[i].tx.ts_usec;
-  }
-  total_us=last_us-first_us;
-  if(total_us>0){
-   nbuckets=(size_t)(total_us/100000)+1;
-   if(nbuckets>500)nbuckets=500; /* cap display at 50s */
-   bkt=(unsigned*)calloc(nbuckets,sizeof(unsigned));
-   if(bkt){
-    maxb=0;
-    for(i=0;i<x->n;i++){
-     boff=x->v[i].tx.ts_usec>=first_us?x->v[i].tx.ts_usec-first_us:0;
-     b=(size_t)(boff/100000);if(b>=nbuckets)b=nbuckets-1;
-     bkt[b]++;if(bkt[b]>maxb)maxb=bkt[b];
+/* ── CDB field decoder ───────────────────────────────────────────────────── */
+static void dkpc_fields(FILE *o, const unsigned char *c, size_t n)
+{
+    if (!n)
+        return;
+    fprintf(o, "  " C_DIM "Decoded:" C_RESET " %s%s" C_RESET " (0x%02X)\n",
+            dkpc_op_color(c[0]), dkpc_name(c[0]), c[0]);
+
+    if (n >= 10 && (c[0] == 0x3b || c[0] == 0x3c)) {
+        fprintf(o,
+            "  Mode=%02X Buffer=" C_BCYAN "%02X" C_RESET
+            " Offset=" C_CYAN "0x%06X" C_RESET " Length=%u Control=%02X\n",
+            c[1] & 31, c[2], dkpc_be24(c + 3), dkpc_be24(c + 6), c[9]);
+    } else if (n >= 10 && (c[0] == 0x28 || c[0] == 0x2a)) {
+        fprintf(o,
+            "  LBA=" C_CYAN "%" PRIu32 C_RESET " Blocks=%u Control=%02X\n",
+            dkpc_u32(c + 2, 1), dkpc_u16(c + 7, 1), c[9]);
+    } else if (n >= 12 && c[0] == 0xa8) {
+        fprintf(o,
+            "  LBA=" C_CYAN "%" PRIu32 C_RESET " Blocks=%" PRIu32 "\n",
+            dkpc_u32(c + 2, 1), dkpc_u32(c + 6, 1));
+    } else if (n >= 10 && c[0] == 0x4a) {
+        fprintf(o,
+            "  Immediate=%u Class mask=%02X Allocation=%u\n",
+            c[1] & 1, c[4], dkpc_u16(c + 7, 1));
+    } else if (n >= 6 && c[0] == 0x12) {
+        fprintf(o,
+            "  EVPD=%u Page=%02X Allocation=%u\n",
+            c[1] & 1, c[2], dkpc_u16(c + 3, 1));
+    } else if (n >= 6 && c[0] == 3) {
+        fprintf(o,
+            "  Descriptor=%u Allocation=%u\n",
+            c[1] & 1, c[4]);
+    } else if (n >= 10 && (c[0] == 0x55 || c[0] == 0x5a)) {
+        fprintf(o,
+            "  Flags=%02X Parameter/allocation length=%u\n",
+            c[1], dkpc_u16(c + 7, 1));
     }
-    /* Print bar chart, W chars wide */
-    for(b=0;b<nbuckets;b++){
-     if(!bkt[b]&&b+1<nbuckets&&!bkt[b+1])continue; /* skip empty interior */
-     bar=(int)(bkt[b]*(size_t)W/(maxb?maxb:1));
-     printf("  "C_DIM"%4.1fs"C_RESET" [",(double)(b*100)/1000.0);
-     for(q=0;q<W;q++)printf(q<bar?C_BGREEN"#"C_RESET:C_DIM"."C_RESET);
-     printf("] "C_CYAN"%3u"C_RESET"\n",bkt[b]);
+}
+
+/* ── Sense-data decoder ──────────────────────────────────────────────────── */
+static void dkpc_sense_decode(FILE *o, const unsigned char *pay, size_t n)
+{
+    unsigned sk, asc, ascq, r;
+    const char *desc;
+    if (!n)
+        return;
+    r = pay[0] & 127;
+    if ((r == 0x70 || r == 0x71) && n >= 14) {
+        sk   = pay[2]  & 0xf;
+        asc  = pay[12];
+        ascq = pay[13];
+    } else if ((r == 0x72 || r == 0x73) && n >= 4) {
+        sk   = pay[1] & 0xf;
+        asc  = pay[2];
+        ascq = pay[3];
+    } else {
+        return;
     }
-    free(bkt);
-   }
-  } else printf("  (single-timestamp capture)\n");
- } else printf("  (no transactions)\n");
- printf("\n");
+    fprintf(o,
+        "  %sSense:%s SK=%s%02X (%s)%s  ASC=%02X  ASCQ=%02X",
+        C_BOLD, C_RESET,
+        dkpc_sk_color(sk), sk, dkpc_sense_key(sk), C_RESET,
+        asc, ascq);
+    desc = dkpc_asc(asc, ascq);
+    if (desc)
+        fprintf(o, "  " C_BYELLOW "-> %s" C_RESET, desc);
+    fprintf(o, "\n");
+}
+
+static const char *dkpc_status_color(int status)
+{
+    if (status == 0)  return C_BGREEN;
+    if (status <  0)  return C_BYELLOW;
+    return C_BRED;
+}
+
+/* ── Hex dump with optional WB field colouring ───────────────────────────── */
+static void dkpc_hexdump(FILE *o, const unsigned char *data, size_t n,
+                          int wb_trigger)   /* 1 = apply WB field colours */
+{
+    size_t i, j;
+    for (i = 0; i < n; i += 16) {
+        fprintf(o, "    " C_CYAN "%04X" C_RESET "  ", (unsigned)i);
+
+        /* Hex column */
+        for (j = 0; j < 16; j++) {
+            if (i + j < n) {
+                unsigned ch      = data[i + j];
+                const char *col  = wb_trigger
+                    ? dkpc_wb_byte_color(i + j)
+                    : (ch >= 32 && ch <= 126 ? C_WHITE : C_DIM);
+                fprintf(o, "%s%02X " C_RESET, col, ch);
+            } else {
+                fprintf(o, "   ");
+            }
+        }
+
+        /* ASCII column */
+        fprintf(o, " " C_DIM "|" C_RESET);
+        for (j = 0; j < 16 && i + j < n; j++) {
+            unsigned ch     = data[i + j];
+            const char *col = wb_trigger
+                ? dkpc_wb_byte_color(i + j)
+                : (ch >= 32 && ch <= 126 ? C_WHITE : C_DIM);
+            fprintf(o, "%s%c" C_RESET, col, ch >= 32 && ch <= 126 ? (int)ch : '.');
+        }
+        fprintf(o, C_DIM "|" C_RESET "\n");
+    }
+}
+
+/* ── Single-transaction emitter ──────────────────────────────────────────── */
+static void dkpc_emit(FILE *o, dkpc_tx *t, int filter, int status,
+                       uint32_t residue, uint64_t end, int detail,
+                       uint64_t base_us)
+{
+    size_t      i;
+    const char *state;
+    uint64_t    rel_us, rel_ms, frac;
+    int         wb_trig;
+
+    state  = status < 0 ? "INCOMPLETE"
+           : status == 0 ? "GOOD"
+           : status == 1 ? "FAILED" : "PHASE ERROR";
+
+    if (filter >= 0 && t->cdb[0] != (unsigned)filter)
+        return;
+
+    rel_us = (t->ts_usec >= base_us) ? (t->ts_usec - base_us) : 0;
+    rel_ms = rel_us / 1000;
+    frac   = (rel_us % 1000) / 10;
+
+    fprintf(o,
+        C_DIM  "%8"  PRIu64 " %8" PRIu64 C_RESET
+        " " C_DIM "%6" PRIu64 ".%02" PRIu64 "ms" C_RESET
+        " %3u:%-3u "
+        "%s%02X %-22s" C_RESET
+        " %-3s %10" PRIu64 " %10" PRIu32 "  %s%s" C_RESET,
+        t->frame, end, rel_ms, frac,
+        t->bus, t->dev,
+        dkpc_op_color(t->cdb[0]), t->cdb[0], dkpc_name(t->cdb[0]),
+        t->want ? (t->in ? "IN" : "OUT") : "-",
+        t->got, t->want,
+        dkpc_status_color(status), state);
+
+    /* Data-mismatch flag */
+    if (t->gap || (status >= 0 && (residue > t->want ||
+            t->got != (uint64_t)t->want - residue)))
+        fprintf(o, C_BRED " [DATA MISMATCH]" C_RESET);
+
+    /* WRITE/READ BUFFER inline annotation */
+    if (t->clen >= 10 && (t->cdb[0] == 0x3b || t->cdb[0] == 0x3c))
+        fprintf(o,
+            C_DIM "  ID=" C_RESET C_BCYAN "%02X" C_RESET
+            C_DIM " mode=%02X offset=%06X len=%u" C_RESET,
+            t->cdb[2], t->cdb[1] & 31,
+            dkpc_be24(t->cdb + 3), dkpc_be24(t->cdb + 6));
+
+    /* REQUEST SENSE inline summary */
+    if (t->cdb[0] == 3 && t->used >= 4) {
+        unsigned r2 = t->preview[0] & 127;
+        unsigned sk = 0, a = 0, aq = 0;
+        if ((r2 == 0x70 || r2 == 0x71) && t->used >= 14) {
+            sk = t->preview[2]  & 15;
+            a  = t->preview[12];
+            aq = t->preview[13];
+        } else if (r2 == 0x72 || r2 == 0x73) {
+            sk = t->preview[1] & 15;
+            a  = t->preview[2];
+            aq = t->preview[3];
+        }
+        if (a || aq || sk)
+            fprintf(o, "  %sSENSE=%02X/%02X/%02X" C_RESET,
+                    dkpc_sk_color(sk), sk, a, aq);
+    }
+
+    fprintf(o, "\n");
+    if (!detail)
+        return;
+
+    /* Detailed view */
+    fprintf(o, "  Tag: " C_CYAN "%08X" C_RESET "  Residue: ", (unsigned)t->tag);
+    if (status < 0)
+        fprintf(o, "unknown");
+    else
+        fprintf(o, "%" PRIu32, residue);
+    fprintf(o,
+        "  Time: " C_CYAN "+%" PRIu64 ".%02" PRIu64 "ms" C_RESET "\n",
+        rel_ms, frac);
+
+    fprintf(o, "  " C_DIM "CDB:" C_RESET);
+    for (i = 0; i < t->clen; i++)
+        fprintf(o, " " C_BWHITE "%02X" C_RESET, t->cdb[i]);
+    fprintf(o, "\n");
+
+    dkpc_fields(o, t->cdb, t->clen);
+
+    if (t->cdb[0] == 0x3b && t->clen >= 10)
+        dkpc_wb_annotate(o, t->cdb, t->clen, t->preview, t->used);
+
+    if (t->cdb[0] == 0x03 && t->used >= 4)
+        dkpc_sense_decode(o, t->preview, t->used);
+
+    if (t->used) {
+        wb_trig = (t->cdb[0] == 0x3b && t->clen >= 10 && t->cdb[2] == 0xFF
+                   && ((t->cdb[1] & 31) == 0x04 || (t->cdb[1] & 31) == 0x05)
+                   && t->used >= 0x14);
+        fprintf(o,
+            "  " C_DIM "Payload" C_RESET " (%u of " C_DIM "%" PRIu64 C_RESET
+            " captured bytes)%s:\n",
+            (unsigned)t->used, t->got,
+            wb_trig
+                ? " " C_FIELD_MODEL "[model 00-0F]" C_RESET
+                  " " C_FIELD_KEY   "[key 10-13]"   C_RESET
+                : "");
+        dkpc_hexdump(o, t->preview, t->used, wb_trig);
+    }
+
+    fprintf(o, "\n");
+}
+
+/* ── Analysis: gap detector, dup-tag detector, timeline histogram ─────────── */
+static void dkpc_analyze(const dkpc_index *x, uint64_t base_us)
+{
+    size_t   i;
+    uint64_t prev_end_us = 0, cmd_us;
+    int      any_gap = 0, any_dup = 0;
+    const uint64_t GAP_THRESH_US = 500000;   /* 500 ms */
+
+    printf(C_HDR "\n=== ANALYSIS REPORT ===" C_RESET "\n\n");
+
+    /* ── 1. Gap detector ─────────────────────────────────────────────────── */
+    printf(C_BCYAN "Inter-command gaps > 500ms:" C_RESET "\n");
+    for (i = 0; i < x->n; i++) {
+        const dkpc_record *r = &x->v[i];
+        if (r->tx.ts_usec < base_us)
+            continue;
+        cmd_us = r->tx.ts_usec - base_us;
+        if (i > 0 && prev_end_us && cmd_us > prev_end_us + GAP_THRESH_US) {
+            uint64_t gap_ms = (cmd_us - prev_end_us) / 1000;
+            printf(
+                "  " C_YELLOW "GAP" C_RESET " %6" PRIu64 "ms between frame "
+                C_DIM "%" PRIu64 C_RESET " and "
+                C_DIM "%" PRIu64 C_RESET " (before %s%s" C_RESET ")\n",
+                gap_ms, x->v[i - 1].tx.frame, r->tx.frame,
+                dkpc_op_color(r->tx.cdb[0]), dkpc_name(r->tx.cdb[0]));
+            any_gap = 1;
+        }
+        prev_end_us = cmd_us + (r->tx.ts_usec ? 1000 : 0); /* rough end estimate */
+    }
+    if (!any_gap)
+        printf("  " C_BGREEN "None found." C_RESET "\n");
+
+    /* ── 2. Duplicate BOT tag detector ───────────────────────────────────── */
+    printf(C_BCYAN "\nDuplicate BOT tags:" C_RESET "\n");
+    {
+        typedef struct { uint32_t tag; uint64_t frame; int used; } tagent;
+        tagent *ht;
+        size_t  hsz = 1024, hused = 0, slot;
+        while (hsz < x->n * 2)
+            hsz *= 2;
+        ht = (tagent *)calloc(hsz, sizeof(*ht));
+        if (ht) {
+            for (i = 0; i < x->n; i++) {
+                const dkpc_record *r = &x->v[i];
+                uint32_t tag = r->tx.tag;
+                slot = ((size_t)(tag * 2654435761u)) & (hsz - 1);
+                while (ht[slot].used && ht[slot].tag != tag)
+                    slot = (slot + 1) & (hsz - 1);
+                if (!ht[slot].used) {
+                    ht[slot].tag   = tag;
+                    ht[slot].frame = r->tx.frame;
+                    ht[slot].used  = 1;
+                    hused++;
+                } else {
+                    printf(
+                        "  " C_BRED "DUP TAG" C_RESET " %08X: first frame "
+                        C_DIM "%" PRIu64 C_RESET ", reused at frame "
+                        C_DIM "%" PRIu64 C_RESET "\n",
+                        tag, ht[slot].frame, r->tx.frame);
+                    any_dup = 1;
+                }
+            }
+            free(ht);
+        }
+        (void)hused;
+    }
+    if (!any_dup)
+        printf("  " C_BGREEN "None found." C_RESET "\n");
+
+    /* ── 3. Timeline histogram (commands per 100ms bucket) ───────────────── */
+    printf(C_BCYAN "\nTimeline histogram (commands per 100ms):" C_RESET "\n");
+    if (x->n > 0) {
+        uint64_t  total_us, first_us, last_us, boff;
+        size_t    nbuckets, maxb, b;
+        unsigned *bkt;
+        int       bar, q;
+        const int W = 40;
+
+        first_us = x->v[0].tx.ts_usec;
+        last_us  = x->v[0].tx.ts_usec;
+        for (i = 0; i < x->n; i++) {
+            if (x->v[i].tx.ts_usec < first_us) first_us = x->v[i].tx.ts_usec;
+            if (x->v[i].tx.ts_usec > last_us)  last_us  = x->v[i].tx.ts_usec;
+        }
+        total_us = last_us - first_us;
+
+        if (total_us > 0) {
+            nbuckets = (size_t)(total_us / 100000) + 1;
+            if (nbuckets > 500)
+                nbuckets = 500;   /* cap at 50 s */
+
+            bkt = (unsigned *)calloc(nbuckets, sizeof(unsigned));
+            if (bkt) {
+                maxb = 0;
+                for (i = 0; i < x->n; i++) {
+                    boff = x->v[i].tx.ts_usec >= first_us
+                         ? x->v[i].tx.ts_usec - first_us : 0;
+                    b = (size_t)(boff / 100000);
+                    if (b >= nbuckets) b = nbuckets - 1;
+                    bkt[b]++;
+                    if (bkt[b] > maxb) maxb = bkt[b];
+                }
+                for (b = 0; b < nbuckets; b++) {
+                    if (!bkt[b] && b + 1 < nbuckets && !bkt[b + 1])
+                        continue;   /* skip empty interior */
+                    bar = (int)(bkt[b] * (size_t)W / (maxb ? maxb : 1));
+                    printf("  " C_DIM "%4.1fs" C_RESET " [",
+                           (double)(b * 100) / 1000.0);
+                    for (q = 0; q < W; q++)
+                        printf(q < bar ? C_BGREEN "#" C_RESET
+                                       : C_DIM    "." C_RESET);
+                    printf("] " C_CYAN "%3u" C_RESET "\n", bkt[b]);
+                }
+                free(bkt);
+            }
+        } else {
+            printf("  (single-timestamp capture)\n");
+        }
+    } else {
+        printf("  (no transactions)\n");
+    }
+    printf("\n");
 }
 
 /* ── Export: CSV dump of filtered view ───────────────────────────────────── */
-static void dkpc_export_csv(const dkpc_index *x,const size_t *view,size_t n,
-                             uint64_t base_us,const char *path){
- FILE *f=fopen(path,"w");
- if(!f){printf(C_BRED"Cannot create %s"C_RESET"\n",path);return;}
- fprintf(f,"row,frame,end_frame,rel_ms,bus,dev,opcode,command,dir,captured,expected,status,residue,tag");
- fprintf(f,",wb_bufid,wb_mode,wb_offset,wb_len,sense_sk,sense_asc,sense_ascq\n");
- {size_t i;
- for(i=0;i<n;i++){
-  const dkpc_record *r=&x->v[view[i]];
-  uint64_t rel_us=(r->tx.ts_usec>=base_us)?(r->tx.ts_usec-base_us):0;
-  const char *st=r->status<0?"INCOMPLETE":r->status==0?"GOOD":r->status==1?"FAILED":"PHASE_ERROR";
-  fprintf(f,"%zu,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%u,%u,%02X,%s,%s,%" PRIu64 ",%" PRIu32 ",%s,%" PRIu32 ",%08X",
-   i+1,r->tx.frame,r->end,rel_us/1000,r->tx.bus,r->tx.dev,
-   r->tx.cdb[0],dkpc_name(r->tx.cdb[0]),
-   r->tx.want?(r->tx.in?"IN":"OUT"):"-",r->tx.got,r->tx.want,
-   st,r->residue,(unsigned)r->tx.tag);
-  if(r->tx.clen>=10&&(r->tx.cdb[0]==0x3b||r->tx.cdb[0]==0x3c))
-   fprintf(f,",%02X,%02X,%06X,%u",r->tx.cdb[2],r->tx.cdb[1]&31,
-    dkpc_be24(r->tx.cdb+3),dkpc_be24(r->tx.cdb+6));
-  else fprintf(f,",,,,");
-  if(r->tx.cdb[0]==3&&r->tx.used>=4){
-   unsigned rv=r->tx.preview[0]&127,sk=0,a=0,aq=0;
-   if((rv==0x70||rv==0x71)&&r->tx.used>=14){sk=r->tx.preview[2]&15;a=r->tx.preview[12];aq=r->tx.preview[13];}
-   else if(rv==0x72||rv==0x73){sk=r->tx.preview[1]&15;a=r->tx.preview[2];aq=r->tx.preview[3];}
-   fprintf(f,",%02X,%02X,%02X",sk,a,aq);
-  }else fprintf(f,",,,");
-  fprintf(f,"\n");
- }}
- fclose(f);
- printf(C_BGREEN"CSV exported to %s (%zu rows)"C_RESET"\n",path,n);
+static void dkpc_export_csv(const dkpc_index *x, const size_t *view, size_t n,
+                             uint64_t base_us, const char *path)
+{
+    size_t  i;
+    FILE   *f = fopen(path, "w");
+    if (!f) {
+        printf(C_BRED "Cannot create %s" C_RESET "\n", path);
+        return;
+    }
+
+    fprintf(f, "row,frame,end_frame,rel_ms,bus,dev,opcode,command,dir,"
+               "captured,expected,status,residue,tag,"
+               "wb_bufid,wb_mode,wb_offset,wb_len,"
+               "sense_sk,sense_asc,sense_ascq\n");
+
+    for (i = 0; i < n; i++) {
+        const dkpc_record *r  = &x->v[view[i]];
+        uint64_t rel_us       = (r->tx.ts_usec >= base_us)
+                                ? (r->tx.ts_usec - base_us) : 0;
+        const char *st        = r->status < 0  ? "INCOMPLETE"
+                              : r->status == 0  ? "GOOD"
+                              : r->status == 1  ? "FAILED" : "PHASE_ERROR";
+
+        fprintf(f,
+            "%zu,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%u,%u,"
+            "%02X,%s,%s,%" PRIu64 ",%" PRIu32 ",%s,%" PRIu32 ",%08X",
+            i + 1, r->tx.frame, r->end, rel_us / 1000,
+            r->tx.bus, r->tx.dev,
+            r->tx.cdb[0], dkpc_name(r->tx.cdb[0]),
+            r->tx.want ? (r->tx.in ? "IN" : "OUT") : "-",
+            r->tx.got, r->tx.want,
+            st, r->residue, (unsigned)r->tx.tag);
+
+        if (r->tx.clen >= 10 && (r->tx.cdb[0] == 0x3b || r->tx.cdb[0] == 0x3c))
+            fprintf(f, ",%02X,%02X,%06X,%u",
+                    r->tx.cdb[2], r->tx.cdb[1] & 31,
+                    dkpc_be24(r->tx.cdb + 3), dkpc_be24(r->tx.cdb + 6));
+        else
+            fprintf(f, ",,,,");
+
+        if (r->tx.cdb[0] == 3 && r->tx.used >= 4) {
+            unsigned rv = r->tx.preview[0] & 127;
+            unsigned sk = 0, a = 0, aq = 0;
+            if ((rv == 0x70 || rv == 0x71) && r->tx.used >= 14) {
+                sk = r->tx.preview[2]  & 15;
+                a  = r->tx.preview[12];
+                aq = r->tx.preview[13];
+            } else if (rv == 0x72 || rv == 0x73) {
+                sk = r->tx.preview[1] & 15;
+                a  = r->tx.preview[2];
+                aq = r->tx.preview[3];
+            }
+            fprintf(f, ",%02X,%02X,%02X", sk, a, aq);
+        } else {
+            fprintf(f, ",,,");
+        }
+        fprintf(f, "\n");
+    }
+
+    fclose(f);
+    printf(C_BGREEN "CSV exported to %s (%zu rows)" C_RESET "\n", path, n);
 }
 
 /* ── Export: save raw payload to file ────────────────────────────────────── */
-static void dkpc_save_payload(const dkpc_record *r){
- char name[128];
- if(!r->tx.full_n){puts(C_YELLOW"No full payload captured for this transaction."C_RESET);return;}
- printf("Save payload (%zu bytes) — filename: ",r->tx.full_n);fflush(stdout);
- if(!fgets(name,sizeof(name),stdin))return;
- {char *nl=strchr(name,'\n');if(nl)*nl=0;}
- if(!name[0])return;
+static void dkpc_save_payload(const dkpc_record *r)
+{
+    char name[128];
+
+    if (!r->tx.full_n) {
+        puts(C_YELLOW "No full payload captured for this transaction." C_RESET);
+        return;
+    }
+    printf("Save payload (%zu bytes) — filename: ", r->tx.full_n);
+    fflush(stdout);
+    if (!fgets(name, sizeof(name), stdin))
+        return;
+    { char *nl = strchr(name, '\n'); if (nl) *nl = 0; }
+    if (!name[0])
+        return;
+
 #ifdef _WIN32
- {HANDLE h=CreateFileA(name,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
-  if(h==INVALID_HANDLE_VALUE){puts(C_BRED"Cannot create file (already exists?)"C_RESET);return;}
-  {size_t written=0;
-   while(written<r->tx.full_n){DWORD done=0,w=(DWORD)((r->tx.full_n-written)>65536?65536:r->tx.full_n-written);
-    if(!WriteFile(h,r->tx.full+written,w,&done,NULL)||done!=w)break;written+=done;}
-   puts(written==r->tx.full_n?C_BGREEN"Saved."C_RESET:C_BRED"Save incomplete."C_RESET);}
-  CloseHandle(h);}
+    {
+        HANDLE h = CreateFileA(name, GENERIC_WRITE, 0, NULL,
+                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            puts(C_BRED "Cannot create file (already exists?)" C_RESET);
+            return;
+        }
+        {
+            size_t written = 0;
+            while (written < r->tx.full_n) {
+                DWORD done = 0;
+                DWORD w    = (DWORD)((r->tx.full_n - written) > 65536
+                                     ? 65536 : r->tx.full_n - written);
+                if (!WriteFile(h, r->tx.full + written, w, &done, NULL)
+                        || done != w)
+                    break;
+                written += done;
+            }
+            puts(written == r->tx.full_n
+                 ? C_BGREEN "Saved."     C_RESET
+                 : C_BRED   "Save incomplete." C_RESET);
+        }
+        CloseHandle(h);
+    }
 #else
- {FILE *f=fopen(name,"wb");
-  if(!f){puts(C_BRED"Cannot create file."C_RESET);return;}
-  fwrite(r->tx.full,1,r->tx.full_n,f);fclose(f);
-  printf(C_BGREEN"Saved %zu bytes to %s"C_RESET"\n",r->tx.full_n,name);}
+    {
+        FILE *f = fopen(name, "wb");
+        if (!f) {
+            puts(C_BRED "Cannot create file." C_RESET);
+            return;
+        }
+        fwrite(r->tx.full, 1, r->tx.full_n, f);
+        fclose(f);
+        printf(C_BGREEN "Saved %zu bytes to %s" C_RESET "\n",
+               r->tx.full_n, name);
+    }
 #endif
 }
 
 /* ── Export: annotated PCAPNG write-back ─────────────────────────────────── */
 /* Writes a new .pcapng file with epb_comment option on each EPB that
-   matches a completed SCSI transaction.  Comment text: "OP SK/ASC/ASCQ STATUS". */
-static void dkpc_export_pcapng(const char *src,const dkpc_index *x,const char *dst){
- FILE *in,*out;
- unsigned char *buf,h[12]; size_t bufsz,n,prefix,ri; uint64_t epbframe;
- int be,section; uint32_t len,type;
- const dkpc_record *match; char cmt[128]; int clen2;
- unsigned sk,asc2,ascq,padcmt,newlen; unsigned char *nb,*op; int r2;
- in=fopen(src,"rb"); out=NULL;
- if(!in){printf(C_BRED"Cannot open source: %s"C_RESET"\n",src);return;}
- out=fopen(dst,"wb");
- if(!out){fclose(in);printf(C_BRED"Cannot create: %s"C_RESET"\n",dst);return;}
- buf=NULL; bufsz=0; epbframe=0; be=0; section=0;
- while((n=fread(h,1,8,in))!=0){
-  prefix=8; if(n!=8)break;
-  if(!memcmp(h,"\x0a\x0d\x0d\x0a",4)){
-   if(fread(h+8,1,4,in)!=4)break;
-   prefix=12;
-   if(!memcmp(h+8,"\x1a\x2b\x3c\x4d",4))be=1;
-   else if(!memcmp(h+8,"\x4d\x3c\x2b\x1a",4))be=0; else break;
-   section=1;
-  }else if(!section)break;
-  len=dkpc_u32(h+4,be); type=dkpc_u32(h,be);
-  if(len<prefix+4||len>DKPC_MAX_BLOCK||(len&3))break;
-  if(bufsz<len){unsigned char *p=(unsigned char*)realloc(buf,len);if(!p)break;buf=p;bufsz=len;}
-  memcpy(buf,h,prefix);
-  if(fread(buf+prefix,1,len-prefix,in)!=len-prefix)break;
-  if(type==6){
-   epbframe++;
-   /* Find record for this frame */
-   match=NULL;
-   for(ri=0;ri<x->n;ri++)if(x->v[ri].tx.frame==epbframe||x->v[ri].end==epbframe){match=&x->v[ri];break;}
-   if(match){
-    /* Build comment string */
-    sk=0;asc2=0;ascq=0;
-    if(match->tx.cdb[0]==3&&match->tx.used>=4){
-     unsigned rv=match->tx.preview[0]&127;
-     if((rv==0x70||rv==0x71)&&match->tx.used>=14){sk=match->tx.preview[2]&15;asc2=match->tx.preview[12];ascq=match->tx.preview[13];}
-     else if(rv==0x72||rv==0x73){sk=match->tx.preview[1]&15;asc2=match->tx.preview[2];ascq=match->tx.preview[3];}
+   matches a completed SCSI transaction.  Comment: "OP SK/ASC/ASCQ STATUS". */
+static void dkpc_export_pcapng(const char *src, const dkpc_index *x,
+                                const char *dst)
+{
+    FILE         *in, *out;
+    unsigned char *buf, h[12];
+    size_t         bufsz, n, prefix, ri;
+    uint64_t       epbframe;
+    int            be, section, r2;
+    uint32_t       len, type;
+    const dkpc_record *match;
+    char           cmt[128];
+    int            clen2;
+    unsigned       sk, asc2, ascq, padcmt, newlen;
+    unsigned char *nb, *op;
+
+    in  = fopen(src, "rb");
+    out = NULL;
+    if (!in) {
+        printf(C_BRED "Cannot open source: %s" C_RESET "\n", src);
+        return;
     }
-    clen2=(int)strlen(dkpc_name(match->tx.cdb[0]));
-    sprintf(cmt,"%s %s%s%s",
-     dkpc_name(match->tx.cdb[0]),
-     match->status==0?"GOOD":match->status<0?"INCOMPLETE":"FAILED",
-     sk?" SK=":"",sk?dkpc_sense_key(sk):"");
-    clen2=(int)strlen(cmt);
-    if(asc2||ascq){r2=sprintf(cmt+strlen(cmt)," ASC=%02X/%02X",asc2,ascq);clen2+=(r2>0?r2:0);}
-    /* Append epb_comment option (code=1) to EPB before trailing length */
-    /* Pad comment to 4-byte boundary */
-    padcmt=(((unsigned)clen2)+3)&~3u;
-    newlen=len+4+4+padcmt; /* opt_code+opt_len+padded value */
-    /* Write modified block */
-    nb=(unsigned char*)malloc(newlen);
-    if(nb){
-      memcpy(nb,buf,len-4); /* everything except trailing length */
-      /* option: code=1 (epb_comment), len=clen2, value=cmt padded */
-      op=nb+len-4;
-      op[0]=be?0:1; op[1]=be?1:0; /* code=1 LE */
-      op[2]=be?(unsigned char)(clen2>>8):(unsigned char)(clen2&255);
-      op[3]=be?(unsigned char)(clen2&255):(unsigned char)(clen2>>8);
-      memcpy(op+4,cmt,(size_t)clen2);
-      memset(op+4+clen2,0,padcmt-(unsigned)clen2);
-      /* opt_endofopt */
-      op[4+padcmt]=op[4+padcmt+1]=op[4+padcmt+2]=op[4+padcmt+3]=0;
-      /* trailing block total length */
-      {unsigned char *tl=nb+newlen-4;
-       tl[0]=be?(unsigned char)(newlen>>24):(unsigned char)(newlen&255);
-       tl[1]=be?(unsigned char)((newlen>>16)&255):(unsigned char)((newlen>>8)&255);
-       tl[2]=be?(unsigned char)((newlen>>8)&255):(unsigned char)((newlen>>16)&255);
-       tl[3]=be?(unsigned char)(newlen&255):(unsigned char)(newlen>>24);}
-      /* patch block total length field at bytes 4-7 */
-      {unsigned char *bl=nb+4;
-       bl[0]=be?(unsigned char)(newlen>>24):(unsigned char)(newlen&255);
-       bl[1]=be?(unsigned char)((newlen>>16)&255):(unsigned char)((newlen>>8)&255);
-       bl[2]=be?(unsigned char)((newlen>>8)&255):(unsigned char)((newlen>>16)&255);
-       bl[3]=be?(unsigned char)(newlen&255):(unsigned char)(newlen>>24);}
-      fwrite(nb,1,newlen,out);free(nb);
-    }else fwrite(buf,1,len,out);
-    continue;
-   }
-  }
-  fwrite(buf,1,len,out);
- }
- free(buf);fclose(in);fclose(out);
- printf(C_BGREEN"Annotated PCAPNG written to %s"C_RESET"\n",dst);
+    out = fopen(dst, "wb");
+    if (!out) {
+        fclose(in);
+        printf(C_BRED "Cannot create: %s" C_RESET "\n", dst);
+        return;
+    }
+
+    buf      = NULL;
+    bufsz    = 0;
+    epbframe = 0;
+    be       = 0;
+    section  = 0;
+
+    while ((n = fread(h, 1, 8, in)) != 0) {
+        prefix = 8;
+        if (n != 8)
+            break;
+
+        if (!memcmp(h, "\x0a\x0d\x0d\x0a", 4)) {
+            if (fread(h + 8, 1, 4, in) != 4)
+                break;
+            prefix = 12;
+            if      (!memcmp(h + 8, "\x1a\x2b\x3c\x4d", 4)) be = 1;
+            else if (!memcmp(h + 8, "\x4d\x3c\x2b\x1a", 4)) be = 0;
+            else break;
+            section = 1;
+        } else if (!section) {
+            break;
+        }
+
+        len  = dkpc_u32(h + 4, be);
+        type = dkpc_u32(h,     be);
+        if (len < prefix + 4 || len > DKPC_MAX_BLOCK || (len & 3))
+            break;
+
+        if (bufsz < len) {
+            unsigned char *p = (unsigned char *)realloc(buf, len);
+            if (!p) break;
+            buf   = p;
+            bufsz = len;
+        }
+        memcpy(buf, h, prefix);
+        if (fread(buf + prefix, 1, len - prefix, in) != len - prefix)
+            break;
+
+        /* Only annotate Enhanced Packet Blocks (type 6) */
+        if (type == 6) {
+            epbframe++;
+            match = NULL;
+            for (ri = 0; ri < x->n; ri++) {
+                if (x->v[ri].tx.frame == epbframe ||
+                        x->v[ri].end == epbframe) {
+                    match = &x->v[ri];
+                    break;
+                }
+            }
+
+            if (match) {
+                /* Build comment string */
+                sk   = 0; asc2 = 0; ascq = 0;
+                if (match->tx.cdb[0] == 3 && match->tx.used >= 4) {
+                    unsigned rv = match->tx.preview[0] & 127;
+                    if ((rv == 0x70 || rv == 0x71) && match->tx.used >= 14) {
+                        sk   = match->tx.preview[2]  & 15;
+                        asc2 = match->tx.preview[12];
+                        ascq = match->tx.preview[13];
+                    } else if (rv == 0x72 || rv == 0x73) {
+                        sk   = match->tx.preview[1] & 15;
+                        asc2 = match->tx.preview[2];
+                        ascq = match->tx.preview[3];
+                    }
+                }
+                sprintf(cmt, "%s %s%s%s",
+                    dkpc_name(match->tx.cdb[0]),
+                    match->status == 0 ? "GOOD"
+                        : match->status < 0 ? "INCOMPLETE" : "FAILED",
+                    sk ? " SK=" : "",
+                    sk ? dkpc_sense_key(sk) : "");
+                clen2 = (int)strlen(cmt);
+                if (asc2 || ascq) {
+                    r2 = sprintf(cmt + strlen(cmt), " ASC=%02X/%02X", asc2, ascq);
+                    clen2 += (r2 > 0 ? r2 : 0);
+                }
+
+                /* Pad comment to 4-byte boundary, then append opt_endofopt */
+                padcmt = (((unsigned)clen2) + 3) & ~3u;
+                newlen = len + 4 + 4 + padcmt;   /* opt_code + opt_len + value */
+
+                nb = (unsigned char *)malloc(newlen);
+                if (nb) {
+                    memcpy(nb, buf, len - 4);   /* everything except trailing length */
+
+                    /* option: code=1 (epb_comment), len=clen2 */
+                    op     = nb + len - 4;
+                    op[0]  = be ? 0 : 1;
+                    op[1]  = be ? 1 : 0;
+                    op[2]  = be ? (unsigned char)(clen2 >> 8)
+                                : (unsigned char)(clen2 & 255);
+                    op[3]  = be ? (unsigned char)(clen2 & 255)
+                                : (unsigned char)(clen2 >> 8);
+                    memcpy(op + 4, cmt, (size_t)clen2);
+                    memset(op + 4 + clen2, 0, padcmt - (unsigned)clen2);
+
+                    /* opt_endofopt (four zero bytes) */
+                    op[4 + padcmt]     = 0;
+                    op[4 + padcmt + 1] = 0;
+                    op[4 + padcmt + 2] = 0;
+                    op[4 + padcmt + 3] = 0;
+
+                    /* Trailing block total length */
+                    {
+                        unsigned char *tl = nb + newlen - 4;
+                        tl[0] = be ? (unsigned char)(newlen >> 24) : (unsigned char)(newlen & 255);
+                        tl[1] = be ? (unsigned char)((newlen >> 16) & 255) : (unsigned char)((newlen >> 8)  & 255);
+                        tl[2] = be ? (unsigned char)((newlen >>  8) & 255) : (unsigned char)((newlen >> 16) & 255);
+                        tl[3] = be ? (unsigned char)(newlen & 255)  : (unsigned char)(newlen >> 24);
+                    }
+                    /* Patch block total length field at bytes 4-7 */
+                    {
+                        unsigned char *bl = nb + 4;
+                        bl[0] = be ? (unsigned char)(newlen >> 24) : (unsigned char)(newlen & 255);
+                        bl[1] = be ? (unsigned char)((newlen >> 16) & 255) : (unsigned char)((newlen >> 8)  & 255);
+                        bl[2] = be ? (unsigned char)((newlen >>  8) & 255) : (unsigned char)((newlen >> 16) & 255);
+                        bl[3] = be ? (unsigned char)(newlen & 255)  : (unsigned char)(newlen >> 24);
+                    }
+                    fwrite(nb, 1, newlen, out);
+                    free(nb);
+                } else {
+                    fwrite(buf, 1, len, out);
+                }
+                continue;
+            }
+        }
+
+        fwrite(buf, 1, len, out);
+    }
+
+    free(buf);
+    fclose(in);
+    fclose(out);
+    printf(C_BGREEN "Annotated PCAPNG written to %s" C_RESET "\n", dst);
 }
 
-/* ── FW reconstruction with ASCII progress bar ───────────────────────────── */
-static void dkpc_reconstruct_fw(const dkpc_index *x,unsigned bufid,const char *label){
- typedef struct { uint32_t offset; uint32_t len; size_t idx; } chunk_t;
- chunk_t *chunks=NULL; size_t nchunks=0,cap=0,i; uint32_t total_end=0;
- for(i=0;i<x->n;i++){
-  const dkpc_record *r=&x->v[i];
-  if(r->tx.cdb[0]!=0x3b||r->tx.clen<10)continue;
-  if((r->tx.cdb[1]&31)!=0x07||r->tx.cdb[2]!=bufid)continue;
-  if(nchunks==cap){size_t c=cap?cap*2:16;chunk_t *p=(chunk_t*)realloc(chunks,c*sizeof(*p));if(!p){free(chunks);puts("OOM");return;}chunks=p;cap=c;}
-  chunks[nchunks].offset=dkpc_be24(r->tx.cdb+3);
-  chunks[nchunks].len=dkpc_be24(r->tx.cdb+6);
-  chunks[nchunks].idx=i;nchunks++;
- }
- if(!nchunks){printf(C_YELLOW"No mode=07 WRITE BUFFER transactions found for bufID=%02X"C_RESET"\n",bufid);free(chunks);return;}
- {size_t a,b2;for(a=1;a<nchunks;a++){chunk_t tmp=chunks[a];for(b2=a;b2&&chunks[b2-1].offset>tmp.offset;b2--)chunks[b2]=chunks[b2-1];chunks[b2]=tmp;}}
- printf("\n"C_HDR"=== FIRMWARE TRANSFER RECONSTRUCTION: bufID=%02X (%s) ==="C_RESET"\n",bufid,label);
- printf("Chunks: "C_BCYAN"%zu"C_RESET"\n",nchunks);
- for(i=0;i<nchunks;i++){
-  const dkpc_record *r=&x->v[chunks[i].idx];
-  uint32_t off=chunks[i].offset,len=chunks[i].len;
-  printf("  "C_DIM"[%3zu]"C_RESET" frame="C_DIM"%8" PRIu64 C_RESET
-   " offset="C_CYAN"0x%06X"C_RESET" len="C_CYAN"0x%X"C_RESET" captured=%" PRIu64,
-   i+1,r->tx.frame,(unsigned)off,(unsigned)len,r->tx.full_n);
-  if(i&&off<chunks[i-1].offset+chunks[i-1].len)printf(C_BRED"  ** OVERLAP **"C_RESET);
-  else if(i&&off>chunks[i-1].offset+chunks[i-1].len)printf(C_YELLOW"  ** GAP at 0x%06X **"C_RESET,chunks[i-1].offset+chunks[i-1].len);
-  puts("");
-  if(off+len>total_end)total_end=off+len;
- }
- printf("Reconstructed span: 0x000000 - "C_CYAN"0x%06X"C_RESET" (%u bytes)\n",(unsigned)total_end,(unsigned)total_end);
+/* ── Firmware reconstruction with ASCII progress bar ────────────────────── */
+static void dkpc_reconstruct_fw(const dkpc_index *x, unsigned bufid,
+                                 const char *label)
+{
+    typedef struct { uint32_t offset; uint32_t len; size_t idx; } chunk_t;
 
- /* ASCII progress bar: 64 cells, each cell = total_end/64 bytes
-    filled=green #, gap=yellow ., overlap=red O */
- if(total_end>0){
-  const int W=64;
-  /* Build a byte-resolution fill map (too large -> sample) */
-  /* cell coverage: scan chunks per cell */
-  printf(C_DIM"Coverage: ["C_RESET);
-  {int c2;for(c2=0;c2<W;c2++){
-   uint32_t lo=(uint32_t)((uint64_t)c2*total_end/W);
-   uint32_t hi=(uint32_t)((uint64_t)(c2+1)*total_end/W);
-   int filled=0,overlap=0;
-   for(i=0;i<nchunks;i++){
-    uint32_t co=chunks[i].offset,cl=chunks[i].len;
-    if(co<hi&&co+cl>lo){
-     if(filled)overlap=1;
-     filled=1;
+    chunk_t *chunks = NULL;
+    size_t   nchunks = 0, cap = 0, i;
+    uint32_t total_end = 0;
+
+    /* Collect matching WRITE BUFFER mode=07 transactions */
+    for (i = 0; i < x->n; i++) {
+        const dkpc_record *r = &x->v[i];
+        if (r->tx.cdb[0] != 0x3b || r->tx.clen < 10)
+            continue;
+        if ((r->tx.cdb[1] & 31) != 0x07 || r->tx.cdb[2] != bufid)
+            continue;
+        if (nchunks == cap) {
+            size_t   c  = cap ? cap * 2 : 16;
+            chunk_t *p  = (chunk_t *)realloc(chunks, c * sizeof(*p));
+            if (!p) { free(chunks); puts("OOM"); return; }
+            chunks = p;
+            cap    = c;
+        }
+        chunks[nchunks].offset = dkpc_be24(r->tx.cdb + 3);
+        chunks[nchunks].len    = dkpc_be24(r->tx.cdb + 6);
+        chunks[nchunks].idx    = i;
+        nchunks++;
     }
-   }
-   if(overlap)printf(C_BRED"O"C_RESET);
-   else if(filled)printf(C_BGREEN"#"C_RESET);
-   else printf(C_YELLOW"."C_RESET);
-  }}
-  printf(C_DIM"]"C_RESET"\n");
- }
 
+    if (!nchunks) {
+        printf(C_YELLOW "No mode=07 WRITE BUFFER transactions found for bufID=%02X"
+               C_RESET "\n", bufid);
+        free(chunks);
+        return;
+    }
+
+    /* Insertion-sort by offset */
+    {
+        size_t a, b2;
+        for (a = 1; a < nchunks; a++) {
+            chunk_t tmp = chunks[a];
+            for (b2 = a; b2 && chunks[b2 - 1].offset > tmp.offset; b2--)
+                chunks[b2] = chunks[b2 - 1];
+            chunks[b2] = tmp;
+        }
+    }
+
+    printf("\n" C_HDR "=== FIRMWARE TRANSFER RECONSTRUCTION: bufID=%02X (%s) ==="
+           C_RESET "\n", bufid, label);
+    printf("Chunks: " C_BCYAN "%zu" C_RESET "\n", nchunks);
+
+    for (i = 0; i < nchunks; i++) {
+        const dkpc_record *r   = &x->v[chunks[i].idx];
+        uint32_t off           = chunks[i].offset;
+        uint32_t len           = chunks[i].len;
+
+        printf("  " C_DIM "[%3zu]" C_RESET
+               " frame=" C_DIM "%8" PRIu64 C_RESET
+               " offset=" C_CYAN "0x%06X" C_RESET
+               " len=" C_CYAN "0x%X" C_RESET
+               " captured=%" PRIu64,
+               i + 1, r->tx.frame, (unsigned)off, (unsigned)len,
+               r->tx.full_n);
+
+        if (i && off < chunks[i-1].offset + chunks[i-1].len)
+            printf(C_BRED "  ** OVERLAP **" C_RESET);
+        else if (i && off > chunks[i-1].offset + chunks[i-1].len)
+            printf(C_YELLOW "  ** GAP at 0x%06X **" C_RESET,
+                   chunks[i-1].offset + chunks[i-1].len);
+        puts("");
+
+        if (off + len > total_end)
+            total_end = off + len;
+    }
+
+    printf("Reconstructed span: 0x000000 - " C_CYAN "0x%06X" C_RESET
+           " (%u bytes)\n", (unsigned)total_end, (unsigned)total_end);
+
+    /* ASCII progress bar: 64 cells
+     *   # (green)  = covered
+     *   . (yellow) = gap
+     *   O (red)    = overlap */
+    if (total_end > 0) {
+        const int W = 64;
+        int c2;
+        printf(C_DIM "Coverage: [" C_RESET);
+        for (c2 = 0; c2 < W; c2++) {
+            uint32_t lo       = (uint32_t)((uint64_t)c2       * total_end / W);
+            uint32_t hi       = (uint32_t)((uint64_t)(c2 + 1) * total_end / W);
+            int      filled   = 0, overlap = 0;
+            for (i = 0; i < nchunks; i++) {
+                uint32_t co = chunks[i].offset;
+                uint32_t cl = chunks[i].len;
+                if (co < hi && co + cl > lo) {
+                    if (filled) overlap = 1;
+                    filled = 1;
+                }
+            }
+            if (overlap)       printf(C_BRED   "O" C_RESET);
+            else if (filled)   printf(C_BGREEN  "#" C_RESET);
+            else               printf(C_YELLOW  "." C_RESET);
+        }
+        printf(C_DIM "]" C_RESET "\n");
+    }
+
+    /* Binary export */
 #ifdef _WIN32
- {char name[128]; printf("Export to file? Enter filename (blank to cancel): ");fflush(stdout);
-  if(!fgets(name,sizeof(name),stdin))goto done;
-  {char *nl=strchr(name,'\n');if(nl)*nl=0;} if(!name[0])goto done;
-  {HANDLE h=CreateFileA(name,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
-   if(h==INVALID_HANDLE_VALUE){puts(C_BRED"Cannot create file (already exists?)"C_RESET);goto done;}
-   {unsigned char *buf=(unsigned char*)calloc(total_end,1);
-    if(!buf){CloseHandle(h);puts("OOM");goto done;}
-    for(i=0;i<nchunks;i++){const dkpc_record *r=&x->v[chunks[i].idx];uint32_t off=chunks[i].offset;size_t take=r->tx.full_n;if(off+take>total_end)take=total_end-off;if(r->tx.full)memcpy(buf+off,r->tx.full,take);}
-    {size_t written=0;while(written<total_end){DWORD done=0,w=(DWORD)((total_end-written)>65536?65536:total_end-written);if(!WriteFile(h,buf+written,w,&done,NULL)||done!=w)break;written+=done;}
-     puts(written==total_end?C_BGREEN"Exported successfully"C_RESET:C_BRED"Export incomplete (truncated)"C_RESET);}
-    free(buf);}
-   CloseHandle(h);}}
+    {
+        char name[128];
+        printf("Export to file? Enter filename (blank to cancel): ");
+        fflush(stdout);
+        if (!fgets(name, sizeof(name), stdin))
+            goto done;
+        { char *nl = strchr(name, '\n'); if (nl) *nl = 0; }
+        if (!name[0])
+            goto done;
+        {
+            HANDLE h = CreateFileA(name, GENERIC_WRITE, 0, NULL,
+                                   CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (h == INVALID_HANDLE_VALUE) {
+                puts(C_BRED "Cannot create file (already exists?)" C_RESET);
+                goto done;
+            }
+            {
+                unsigned char *fbuf = (unsigned char *)calloc(total_end, 1);
+                if (!fbuf) { CloseHandle(h); puts("OOM"); goto done; }
+                for (i = 0; i < nchunks; i++) {
+                    const dkpc_record *r2 = &x->v[chunks[i].idx];
+                    uint32_t off          = chunks[i].offset;
+                    size_t   take         = r2->tx.full_n;
+                    if (off + take > total_end) take = total_end - off;
+                    if (r2->tx.full) memcpy(fbuf + off, r2->tx.full, take);
+                }
+                {
+                    size_t written = 0;
+                    while (written < total_end) {
+                        DWORD done = 0;
+                        DWORD w    = (DWORD)((total_end - written) > 65536
+                                             ? 65536 : total_end - written);
+                        if (!WriteFile(h, fbuf + written, w, &done, NULL)
+                                || done != w)
+                            break;
+                        written += done;
+                    }
+                    puts(written == total_end
+                         ? C_BGREEN "Exported successfully" C_RESET
+                         : C_BRED   "Export incomplete (truncated)" C_RESET);
+                }
+                free(fbuf);
+            }
+            CloseHandle(h);
+        }
+    }
 done:;
 #else
- {char name[128]; printf("Export to file? Enter filename (blank to cancel): ");fflush(stdout);
-  if(!fgets(name,sizeof(name),stdin))goto done2;
-  {char *nl=strchr(name,'\n');if(nl)*nl=0;} if(!name[0])goto done2;
-  {FILE *fout=fopen(name,"wb");
-   if(!fout){puts(C_BRED"Cannot create file."C_RESET);goto done2;}
-   {unsigned char *fbuf=(unsigned char*)calloc(total_end,1);
-    if(!fbuf){fclose(fout);puts("OOM");goto done2;}
-    for(i=0;i<nchunks;i++){const dkpc_record *r=&x->v[chunks[i].idx];uint32_t off=chunks[i].offset;size_t take=r->tx.full_n;if(off+take>total_end)take=total_end-off;if(r->tx.full)memcpy(fbuf+off,r->tx.full,take);}
-    fwrite(fbuf,1,total_end,fout);fclose(fout);
-    printf(C_BGREEN"Exported %u bytes to %s"C_RESET"\n",(unsigned)total_end,name);
-    free(fbuf);}}
-done2:;}
+    {
+        char name[128];
+        printf("Export to file? Enter filename (blank to cancel): ");
+        fflush(stdout);
+        if (!fgets(name, sizeof(name), stdin))
+            goto done2;
+        { char *nl = strchr(name, '\n'); if (nl) *nl = 0; }
+        if (!name[0])
+            goto done2;
+        {
+            FILE *fout = fopen(name, "wb");
+            if (!fout) { puts(C_BRED "Cannot create file." C_RESET); goto done2; }
+            {
+                unsigned char *fbuf = (unsigned char *)calloc(total_end, 1);
+                if (!fbuf) { fclose(fout); puts("OOM"); goto done2; }
+                for (i = 0; i < nchunks; i++) {
+                    const dkpc_record *r2 = &x->v[chunks[i].idx];
+                    uint32_t off          = chunks[i].offset;
+                    size_t   take         = r2->tx.full_n;
+                    if (off + take > total_end) take = total_end - off;
+                    if (r2->tx.full) memcpy(fbuf + off, r2->tx.full, take);
+                }
+                fwrite(fbuf, 1, total_end, fout);
+                fclose(fout);
+                printf(C_BGREEN "Exported %u bytes to %s" C_RESET "\n",
+                       (unsigned)total_end, name);
+                free(fbuf);
+            }
+        }
+done2:;
+    }
 #endif
- free(chunks);
+    free(chunks);
 }
 
-static int dkpc_parse(const char *path,int filter,FILE *out,int detail,dkpc_index *index){
- FILE *f;unsigned char h[12],*b=NULL;size_t capacity=0,n;uint32_t len,type,cap,id;
- unsigned links[1024],ni=0,tsres[1024]={0};int be=0,section=0,rc=0;
- uint64_t frame=0,commands=0,completed=0,incomplete=0,counts[256]={0};
- uint64_t base_us=0;int base_set=0;
- dkpc_tx *head=NULL,*t,**slot;
- if((!out&&!index)||filter<-1||filter>255)return 1;
- f=fopen(path,"rb");if(!f){perror(path);return 1;}
- if(out)fprintf(out,C_HDR"=== DRIVEKIT PCAPNG / USB BOT ==="C_RESET"\nCapture: %s\nOrder: completion\n\n",path);
- if(out)fprintf(out,C_DIM"   START      END       TIME DEVICE  OP COMMAND                DIR   CAPTURED   EXPECTED  STATUS"C_RESET"\n");
- while((n=fread(h,1,8,f))!=0){size_t prefix=8;if(n!=8){rc=1;break;}
-  if(!memcmp(h,"\x0a\x0d\x0d\x0a",4)){
-   if(fread(h+8,1,4,f)!=4){rc=1;break;}prefix=12;
-   if(!memcmp(h+8,"\x1a\x2b\x3c\x4d",4))be=1;
-   else if(!memcmp(h+8,"\x4d\x3c\x2b\x1a",4))be=0;
-   else{rc=1;break;}section=1;
-  }else if(!section){rc=1;break;}
-  len=dkpc_u32(h+4,be);type=dkpc_u32(h,be);
-  if(len<prefix+4||len>DKPC_MAX_BLOCK||(len&3)){rc=1;break;}
-  if(capacity<len){unsigned char *p=(unsigned char*)realloc(b,len);if(!p){rc=1;break;}b=p;capacity=len;}
-  memcpy(b,h,prefix);
-  if(fread(b+prefix,1,len-prefix,f)!=len-prefix||dkpc_u32(b+len-4,be)!=len){rc=1;break;}
-  if(type==0x0a0d0d0a){
-   while(head){t=head;head=t->next;if(index)dkpc_collect(index,t,-1,0,0);if(out)dkpc_emit(out,t,filter,-1,0,0,detail,base_us);free(t->full);free(t);incomplete++;}
-   ni=0;memset(tsres,0,sizeof(tsres));continue;
-  }
-  if(type==1){
-   if(len<20||ni==1024){rc=1;break;}
-   links[ni]=dkpc_u16(b+8,be);tsres[ni]=1000000;
-   {size_t off=16;while(off+4<=len-4){
-    uint16_t oc=dkpc_u16(b+off,be);uint16_t ol=dkpc_u16(b+off+2,be);
-    if(oc==0)break;
-    if(oc==9&&ol>=1){unsigned char v=b[off+4];if(v&0x80){unsigned p=v&0x7f;tsres[ni]=1;while(p--)tsres[ni]*=2;}else{unsigned p=v&0x7f;tsres[ni]=1;while(p--)tsres[ni]*=10;}}
-    off+=4+((ol+3)&~3u);}}
-   ni++;continue;
-  }
-  if(type!=6)continue;
-  frame++;if(len<32){rc=1;break;}
-  id=dkpc_u32(b+8,be);cap=dkpc_u32(b+20,be);
-  if(id>=ni||cap>len-32){rc=1;break;}
-  if(links[id]!=249||cap<27)continue;
-  {uint64_t ts_hi=dkpc_u32(b+12,be),ts_lo=dkpc_u32(b+16,be);
-   uint64_t ts_ticks=(ts_hi<<32)|ts_lo;
-   uint64_t res=tsres[id]?tsres[id]:1000000;
-   uint64_t ts_us=res>=1000000?ts_ticks*(res/1000000):ts_ticks*1000000/res;
-   if(!base_set){base_us=ts_us;base_set=1;}
-   {const unsigned char *p=b+28,*d;unsigned hl=dkpc_u16(p,0),bus=dkpc_u16(p+17,0),dev=dkpc_u16(p+19,0),ep=p[21];
-    uint32_t dl=dkpc_u32(p+23,0);int in=(ep&128)!=0,truncated=0;
-    if(hl<27||hl>cap||p[22]!=3)continue;
-    if(dl>cap-hl){dl=cap-hl;truncated=1;}if(!dl)continue;d=p+hl;
-    if(((p[16]&1)!=0)!=in)continue;
-    slot=&head;while(*slot&&((*slot)->bus!=bus||(*slot)->dev!=dev))slot=&(*slot)->next;t=*slot;
-    if(in&&dl==13&&!memcmp(d,"USBS",4)&&t&&dkpc_u32(d+4,0)==t->tag&&d[12]<=2){
-     if(index)dkpc_collect(index,t,d[12],dkpc_u32(d+8,0),frame);
-     if(out)dkpc_emit(out,t,filter,d[12],dkpc_u32(d+8,0),frame,detail,base_us);
-     *slot=t->next;free(t->full);free(t);completed++;continue;}
-    if(!in&&dl==31&&!memcmp(d,"USBC",4)&&d[14]>=1&&d[14]<=16&&(d[12]&127)==0&&d[13]<=15&&(!t||t->in||t->got>=t->want)){
-     if(t){if(index)dkpc_collect(index,t,-1,0,0);if(out)dkpc_emit(out,t,filter,-1,0,0,detail,base_us);*slot=t->next;free(t->full);free(t);incomplete++;}
-     t=(dkpc_tx*)calloc(1,sizeof(*t));if(!t){rc=1;break;}
-     t->next=*slot;*slot=t;t->bus=bus;t->dev=dev;t->ep=ep;t->in=(d[12]&128)!=0;
-     t->clen=d[14];t->tag=dkpc_u32(d+4,0);t->want=dkpc_u32(d+8,0);t->frame=frame;t->ts_usec=ts_us;
-     memcpy(t->cdb,d+15,t->clen);commands++;counts[t->cdb[0]]++;continue;}
-    if(t&&t->in==(unsigned)in){
-     size_t take=dl;if(take>DKPC_PREVIEW-t->used)take=DKPC_PREVIEW-t->used;
-     memcpy(t->preview+t->used,d,take);t->used+=take;
-     if(index){unsigned char *q=NULL;if(dl<=SIZE_MAX-t->full_n)q=(unsigned char*)realloc(t->full,t->full_n+dl);if(!q){rc=1;break;}t->full=q;memcpy(q+t->full_n,d,dl);t->full_n+=dl;}
-     t->got+=dl;if(truncated||dkpc_u32(p+10,0)!=0)t->gap=1;}
-   }}
- }
- if(ferror(f))rc=1;
- while(head){t=head;head=t->next;if(index)dkpc_collect(index,t,-1,0,0);if(out)dkpc_emit(out,t,filter,-1,0,0,detail,base_us);free(t->full);free(t);incomplete++;}
- if(out){
-  fprintf(out,"\n"C_HDR"=== CAPTURE SUMMARY ==="C_RESET"\n"
-   "EPB frames="C_CYAN"%" PRIu64 C_RESET" commands="C_CYAN"%" PRIu64 C_RESET
-   " completed="C_BGREEN"%" PRIu64 C_RESET" incomplete="C_BYELLOW"%" PRIu64 C_RESET"\n",
-   frame,commands,completed,incomplete);
-  for(id=0;id<256;id++)if(counts[id])fprintf(out,"%s%02X"C_RESET" %-24s "C_CYAN"%" PRIu64 C_RESET"\n",dkpc_op_color(id),id,dkpc_name(id),counts[id]);
- }
- if(rc)fprintf(stderr,C_BRED"PCAPNG parse stopped at frame %" PRIu64 C_RESET"\n",frame);
- free(b);fclose(f);return rc||(out&&ferror(out))||(index&&index->failed);
+/* ── PCAPNG parser ───────────────────────────────────────────────────────── */
+static int dkpc_parse(const char *path, int filter, FILE *out,
+                       int detail, dkpc_index *index)
+{
+    FILE         *f;
+    unsigned char h[12], *b = NULL;
+    size_t        capacity = 0, n;
+    uint32_t      len, type, cap, id;
+    unsigned      links[1024], ni = 0, tsres[1024];
+    int           be = 0, section = 0, rc = 0, base_set = 0;
+    uint64_t      frame = 0, commands = 0, completed = 0, incomplete = 0;
+    uint64_t      counts[256];
+    uint64_t      base_us = 0;
+    dkpc_tx      *head = NULL, *t, **slot;
+
+    memset(tsres,  0, sizeof(tsres));
+    memset(counts, 0, sizeof(counts));
+
+    if ((!out && !index) || filter < -1 || filter > 255)
+        return 1;
+    f = fopen(path, "rb");
+    if (!f) { perror(path); return 1; }
+
+    if (out)
+        fprintf(out,
+            C_HDR "=== DRIVEKIT PCAPNG / USB BOT ===" C_RESET
+            "\nCapture: %s\nOrder: completion\n\n", path);
+    if (out)
+        fprintf(out,
+            C_DIM "   START      END       TIME DEVICE  OP COMMAND"
+            "                DIR   CAPTURED   EXPECTED  STATUS" C_RESET "\n");
+
+    while ((n = fread(h, 1, 8, f)) != 0) {
+        size_t prefix = 8;
+        if (n != 8) { rc = 1; break; }
+
+        if (!memcmp(h, "\x0a\x0d\x0d\x0a", 4)) {
+            if (fread(h + 8, 1, 4, f) != 4) { rc = 1; break; }
+            prefix = 12;
+            if      (!memcmp(h + 8, "\x1a\x2b\x3c\x4d", 4)) be = 1;
+            else if (!memcmp(h + 8, "\x4d\x3c\x2b\x1a", 4)) be = 0;
+            else { rc = 1; break; }
+            section = 1;
+        } else if (!section) {
+            rc = 1; break;
+        }
+
+        len  = dkpc_u32(h + 4, be);
+        type = dkpc_u32(h,     be);
+        if (len < prefix + 4 || len > DKPC_MAX_BLOCK || (len & 3)) { rc = 1; break; }
+
+        if (capacity < len) {
+            unsigned char *p = (unsigned char *)realloc(b, len);
+            if (!p) { rc = 1; break; }
+            b        = p;
+            capacity = len;
+        }
+        memcpy(b, h, prefix);
+        if (fread(b + prefix, 1, len - prefix, f) != len - prefix
+                || dkpc_u32(b + len - 4, be) != len) {
+            rc = 1; break;
+        }
+
+        /* Section Header Block — flush pending transactions */
+        if (type == 0x0a0d0d0a) {
+            while (head) {
+                t = head; head = t->next;
+                if (index) dkpc_collect(index, t, -1, 0, 0);
+                if (out)   dkpc_emit(out, t, filter, -1, 0, 0, detail, base_us);
+                free(t->full); free(t);
+                incomplete++;
+            }
+            ni = 0;
+            memset(tsres, 0, sizeof(tsres));
+            continue;
+        }
+
+        /* Interface Description Block */
+        if (type == 1) {
+            if (len < 20 || ni == 1024) { rc = 1; break; }
+            links[ni]  = dkpc_u16(b + 8, be);
+            tsres[ni]  = 1000000;
+            {
+                size_t off = 16;
+                while (off + 4 <= len - 4) {
+                    uint16_t oc = dkpc_u16(b + off,     be);
+                    uint16_t ol = dkpc_u16(b + off + 2, be);
+                    if (oc == 0) break;
+                    if (oc == 9 && ol >= 1) {
+                        unsigned char v = b[off + 4];
+                        if (v & 0x80) {
+                            unsigned p2 = v & 0x7f;
+                            tsres[ni] = 1;
+                            while (p2--) tsres[ni] *= 2;
+                        } else {
+                            unsigned p2 = v & 0x7f;
+                            tsres[ni] = 1;
+                            while (p2--) tsres[ni] *= 10;
+                        }
+                    }
+                    off += 4 + ((ol + 3) & ~3u);
+                }
+            }
+            ni++;
+            continue;
+        }
+
+        /* Only process Enhanced Packet Blocks */
+        if (type != 6)
+            continue;
+
+        frame++;
+        if (len < 32) { rc = 1; break; }
+
+        id  = dkpc_u32(b +  8, be);
+        cap = dkpc_u32(b + 20, be);
+        if (id >= ni || cap > len - 32) { rc = 1; break; }
+
+        /* Require USBPcap link type (249) with at least a 27-byte header */
+        if (links[id] != 249 || cap < 27)
+            continue;
+
+        {
+            uint64_t ts_hi   = dkpc_u32(b + 12, be);
+            uint64_t ts_lo   = dkpc_u32(b + 16, be);
+            uint64_t ts_ticks = (ts_hi << 32) | ts_lo;
+            uint64_t res     = tsres[id] ? tsres[id] : 1000000;
+            uint64_t ts_us   = res >= 1000000
+                             ? ts_ticks * (res / 1000000)
+                             : ts_ticks * 1000000 / res;
+
+            if (!base_set) { base_us = ts_us; base_set = 1; }
+
+            {
+                const unsigned char *p  = b + 28, *d;
+                unsigned hl   = dkpc_u16(p,      0);
+                unsigned bus  = dkpc_u16(p + 17, 0);
+                unsigned dev  = dkpc_u16(p + 19, 0);
+                unsigned ep   = p[21];
+                uint32_t dl   = dkpc_u32(p + 23, 0);
+                int      in   = (ep & 128) != 0;
+                int      truncated = 0;
+
+                if (hl < 27 || hl > cap || p[22] != 3)
+                    continue;
+                if (dl > cap - hl) { dl = cap - hl; truncated = 1; }
+                if (!dl) continue;
+                d = p + hl;
+                if (((p[16] & 1) != 0) != in)
+                    continue;
+
+                /* Find or create a pending transaction for this device */
+                slot = &head;
+                while (*slot && ((*slot)->bus != bus || (*slot)->dev != dev))
+                    slot = &(*slot)->next;
+                t = *slot;
+
+                /* CSW — Command Status Wrapper */
+                if (in && dl == 13 && !memcmp(d, "USBS", 4)
+                        && t && dkpc_u32(d + 4, 0) == t->tag && d[12] <= 2) {
+                    if (index) dkpc_collect(index, t, d[12], dkpc_u32(d + 8, 0), frame);
+                    if (out)   dkpc_emit(out, t, filter, d[12], dkpc_u32(d + 8, 0),
+                                         frame, detail, base_us);
+                    *slot = t->next;
+                    free(t->full); free(t);
+                    completed++;
+                    continue;
+                }
+
+                /* CBW — Command Block Wrapper */
+                if (!in && dl == 31 && !memcmp(d, "USBC", 4)
+                        && d[14] >= 1 && d[14] <= 16
+                        && (d[12] & 127) == 0 && d[13] <= 15
+                        && (!t || t->in || t->got >= t->want)) {
+                    if (t) {
+                        if (index) dkpc_collect(index, t, -1, 0, 0);
+                        if (out)   dkpc_emit(out, t, filter, -1, 0, 0, detail, base_us);
+                        *slot = t->next;
+                        free(t->full); free(t);
+                        incomplete++;
+                    }
+                    t = (dkpc_tx *)calloc(1, sizeof(*t));
+                    if (!t) { rc = 1; break; }
+                    t->next  = *slot; *slot = t;
+                    t->bus   = bus;  t->dev = dev; t->ep = ep;
+                    t->in    = (d[12] & 128) != 0;
+                    t->clen  = d[14];
+                    t->tag   = dkpc_u32(d + 4, 0);
+                    t->want  = dkpc_u32(d + 8, 0);
+                    t->frame = frame;
+                    t->ts_usec = ts_us;
+                    memcpy(t->cdb, d + 15, t->clen);
+                    commands++;
+                    counts[t->cdb[0]]++;
+                    continue;
+                }
+
+                /* Data packet */
+                if (t && t->in == (unsigned)in) {
+                    size_t take = dl;
+                    if (take > DKPC_PREVIEW - t->used)
+                        take = DKPC_PREVIEW - t->used;
+                    memcpy(t->preview + t->used, d, take);
+                    t->used += take;
+                    if (index) {
+                        unsigned char *q = NULL;
+                        if (dl <= SIZE_MAX - t->full_n)
+                            q = (unsigned char *)realloc(t->full, t->full_n + dl);
+                        if (!q) { rc = 1; break; }
+                        t->full = q;
+                        memcpy(q + t->full_n, d, dl);
+                        t->full_n += dl;
+                    }
+                    t->got += dl;
+                    if (truncated || dkpc_u32(p + 10, 0) != 0)
+                        t->gap = 1;
+                }
+            }
+        }
+    } /* while blocks */
+
+    if (ferror(f))
+        rc = 1;
+
+    /* Flush remaining open transactions */
+    while (head) {
+        t = head; head = t->next;
+        if (index) dkpc_collect(index, t, -1, 0, 0);
+        if (out)   dkpc_emit(out, t, filter, -1, 0, 0, detail, base_us);
+        free(t->full); free(t);
+        incomplete++;
+    }
+
+    if (out) {
+        fprintf(out,
+            "\n" C_HDR "=== CAPTURE SUMMARY ===" C_RESET "\n"
+            "EPB frames=" C_CYAN "%" PRIu64 C_RESET
+            " commands="  C_CYAN "%" PRIu64 C_RESET
+            " completed=" C_BGREEN "%" PRIu64 C_RESET
+            " incomplete=" C_BYELLOW "%" PRIu64 C_RESET "\n",
+            frame, commands, completed, incomplete);
+        for (id = 0; id < 256; id++) {
+            if (counts[id])
+                fprintf(out,
+                    "%s%02X" C_RESET " %-24s " C_CYAN "%" PRIu64 C_RESET "\n",
+                    dkpc_op_color(id), id, dkpc_name(id), counts[id]);
+        }
+    }
+
+    if (rc)
+        fprintf(stderr,
+            C_BRED "PCAPNG parse stopped at frame %" PRIu64 C_RESET "\n",
+            frame);
+
+    free(b);
+    fclose(f);
+    return rc || (out && ferror(out)) || (index && index->failed);
 }
-static int dk_pcap_analyze(const char *path,int filter,FILE *out,int detail){return dkpc_parse(path,filter,out,detail,NULL);}
-static void dkpc_free_index(dkpc_index *x){size_t i;for(i=0;i<x->n;i++)free(x->v[i].tx.full);free(x->v);}
-static int dkpc_order(const void *a,const void *b){uint64_t x=((const dkpc_record*)a)->tx.frame,y=((const dkpc_record*)b)->tx.frame;return x<y?-1:x>y;}
-static size_t dkpc_menu(const dkpc_index *x,int *ops,size_t *counts){
- size_t i,n=1;memset(counts,0,256*sizeof(*counts));ops[0]=-1;
- for(i=0;i<x->n;i++)counts[x->v[i].tx.cdb[0]]++;
- for(i=0;i<256;i++)if(counts[i])ops[n++]=(int)i;
- return n;
+
+/* ── Public non-interactive API ──────────────────────────────────────────── */
+static int dk_pcap_analyze(const char *path, int filter, FILE *out, int detail)
+{
+    return dkpc_parse(path, filter, out, detail, NULL);
 }
-static void dkpc_menu_row(int op,size_t count){
- if(op<0)printf(C_BWHITE"ALL"C_RESET"  All commands               "C_CYAN"%zu"C_RESET"\n",count);
- else printf("%s%02X"C_RESET"   %-26s "C_CYAN"%zu"C_RESET"\n",dkpc_op_color((unsigned)op),op,dkpc_name((unsigned)op),count);
+
+static void dkpc_free_index(dkpc_index *x)
+{
+    size_t i;
+    for (i = 0; i < x->n; i++)
+        free(x->v[i].tx.full);
+    free(x->v);
+}
+
+static int dkpc_order(const void *a, const void *b)
+{
+    uint64_t x = ((const dkpc_record *)a)->tx.frame;
+    uint64_t y = ((const dkpc_record *)b)->tx.frame;
+    return x < y ? -1 : x > y;
+}
+
+/* ── Opcode filter menu ──────────────────────────────────────────────────── */
+static size_t dkpc_menu(const dkpc_index *x, int *ops, size_t *counts)
+{
+    size_t i, n = 1;
+    memset(counts, 0, 256 * sizeof(*counts));
+    ops[0] = -1;
+    for (i = 0; i < x->n; i++)
+        counts[x->v[i].tx.cdb[0]]++;
+    for (i = 0; i < 256; i++)
+        if (counts[i]) ops[n++] = (int)i;
+    return n;
+}
+
+static void dkpc_menu_row(int op, size_t count)
+{
+    if (op < 0)
+        printf(C_BWHITE "ALL" C_RESET "  All commands               "
+               C_CYAN "%zu" C_RESET "\n", count);
+    else
+        printf("%s%02X" C_RESET "   %-26s " C_CYAN "%zu" C_RESET "\n",
+               dkpc_op_color((unsigned)op), op, dkpc_name((unsigned)op), count);
 }
 
 /* ── HEX workspace (line-mode) ───────────────────────────────────────────── */
-static void dkpc_workspace(const dkpc_record *r){
+static void dkpc_workspace(const dkpc_record *r)
+{
 #ifdef _WIN32
- size_t wsi;
+    size_t wsi;
 #endif
- unsigned char cdb[16],*data=NULL,*buf;size_t len,off=0;int payload=0,wb_trig;
- char line[128],name[100],extra;unsigned long long addr;unsigned value;
- memcpy(cdb,r->tx.cdb,r->tx.clen);
- if(r->tx.full_n){data=(unsigned char*)malloc(r->tx.full_n);if(!data){puts("OOM");return;}memcpy(data,r->tx.full,r->tx.full_n);}
- for(;;){
-  buf=payload?data:cdb;len=payload?r->tx.full_n:r->tx.clen;
-  wb_trig=payload&&r->tx.cdb[0]==0x3b&&r->tx.clen>=10&&r->tx.cdb[2]==0xFF&&
-          ((r->tx.cdb[1]&31)==0x04||(r->tx.cdb[1]&31)==0x05)&&(int)len>=0x14;
-  printf("\n"C_HDR"HEX WORKSPACE"C_RESET" (private copy) | %s%s"C_RESET" | %zu bytes | offset %zu\n",
-   payload?C_BMAGENTA:C_BCYAN,payload?"PAYLOAD":"CDB",len,off);
-  dkpc_hexdump(stdout,buf+off,len-off<256?len-off:256,wb_trig);
-  puts(C_HINT"c CDB | p payload | n/b page | g HEXOFFSET | e HEXOFFSET HEXBYTE | s save payload | q return"C_RESET);
-  fflush(stdout);
-  if(!fgets(line,sizeof(line),stdin)||line[0]=='q')break;
-  if(line[0]=='c'||line[0]=='p'){payload=line[0]=='p';off=0;}
-  else if(line[0]=='n'&&len-off>256)off+=256;
-  else if(line[0]=='b')off=off>=256?off-256:0;
-  else if(sscanf(line,"g %llx %c",&addr,&extra)==1&&addr<len)off=(size_t)addr/16*16;
-  else if(sscanf(line,"e %llx %x %c",&addr,&value,&extra)==2&&addr<len&&value<=255)buf[(size_t)addr]=(unsigned char)value;
-  else if(line[0]=='s'){
-   /* Save current buffer (CDB or payload) */
-   printf("Save %s (%zu bytes) — filename: ",payload?"payload":"CDB",len);fflush(stdout);
-   if(!fgets(line,sizeof(line),stdin))break;
-   if(sscanf(line,"%99s",name)!=1)continue;
+    unsigned char  cdb[16], *data = NULL, *buf;
+    size_t         len, off = 0;
+    int            payload = 0, wb_trig;
+    char           line[128], name[100], extra;
+    unsigned long long addr;
+    unsigned       value;
+
+    memcpy(cdb, r->tx.cdb, r->tx.clen);
+    if (r->tx.full_n) {
+        data = (unsigned char *)malloc(r->tx.full_n);
+        if (!data) { puts("OOM"); return; }
+        memcpy(data, r->tx.full, r->tx.full_n);
+    }
+
+    for (;;) {
+        buf    = payload ? data : cdb;
+        len    = payload ? r->tx.full_n : r->tx.clen;
+        wb_trig = payload && r->tx.cdb[0] == 0x3b && r->tx.clen >= 10
+               && r->tx.cdb[2] == 0xFF
+               && ((r->tx.cdb[1] & 31) == 0x04 || (r->tx.cdb[1] & 31) == 0x05)
+               && (int)len >= 0x14;
+
+        printf("\n" C_HDR "HEX WORKSPACE" C_RESET " (private copy) | %s%s" C_RESET
+               " | %zu bytes | offset %zu\n",
+               payload ? C_BMAGENTA : C_BCYAN,
+               payload ? "PAYLOAD" : "CDB",
+               len, off);
+        dkpc_hexdump(stdout, buf + off, len - off < 256 ? len - off : 256, wb_trig);
+        puts(C_HINT "c CDB | p payload | n/b page | g HEXOFFSET |"
+             " e HEXOFFSET HEXBYTE | s save payload | q return" C_RESET);
+        fflush(stdout);
+
+        if (!fgets(line, sizeof(line), stdin) || line[0] == 'q')
+            break;
+
+        if (line[0] == 'c' || line[0] == 'p') {
+            payload = (line[0] == 'p');
+            off = 0;
+        } else if (line[0] == 'n' && len - off > 256) {
+            off += 256;
+        } else if (line[0] == 'b') {
+            off = off >= 256 ? off - 256 : 0;
+        } else if (sscanf(line, "g %llx %c", &addr, &extra) == 1
+                   && addr < len) {
+            off = (size_t)addr / 16 * 16;
+        } else if (sscanf(line, "e %llx %x %c", &addr, &value, &extra) == 2
+                   && addr < len && value <= 255) {
+            buf[(size_t)addr] = (unsigned char)value;
+        } else if (line[0] == 's') {
+            printf("Save %s (%zu bytes) — filename: ",
+                   payload ? "payload" : "CDB", len);
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin))
+                break;
+            if (sscanf(line, "%99s", name) != 1)
+                continue;
 #ifdef _WIN32
-   {HANDLE h=CreateFileA(name,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
-    if(h==INVALID_HANDLE_VALUE){puts(C_BRED"Cannot create new file"C_RESET);continue;}
-    for(wsi=0;wsi<len;){DWORD done=0,w=(DWORD)((len-wsi)>65536?65536:len-wsi);if(!WriteFile(h,buf+wsi,w,&done,NULL)||done!=w)break;wsi+=done;}
-    CloseHandle(h);puts(wsi==len?C_BGREEN"Saved"C_RESET:C_BRED"Save incomplete"C_RESET);}
+            {
+                HANDLE h = CreateFileA(name, GENERIC_WRITE, 0, NULL,
+                                       CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (h == INVALID_HANDLE_VALUE) {
+                    puts(C_BRED "Cannot create new file" C_RESET);
+                    continue;
+                }
+                for (wsi = 0; wsi < len; ) {
+                    DWORD done = 0;
+                    DWORD w    = (DWORD)((len - wsi) > 65536 ? 65536 : len - wsi);
+                    if (!WriteFile(h, buf + wsi, w, &done, NULL) || done != w)
+                        break;
+                    wsi += done;
+                }
+                CloseHandle(h);
+                puts(wsi == len
+                     ? C_BGREEN "Saved"       C_RESET
+                     : C_BRED   "Save incomplete" C_RESET);
+            }
 #else
-   {FILE *f=fopen(name,"wb");if(!f){puts(C_BRED"Cannot create file."C_RESET);continue;}
-    fwrite(buf,1,len,f);fclose(f);printf(C_BGREEN"Saved %zu bytes to %s"C_RESET"\n",len,name);}
+            {
+                FILE *f = fopen(name, "wb");
+                if (!f) { puts(C_BRED "Cannot create file." C_RESET); continue; }
+                fwrite(buf, 1, len, f);
+                fclose(f);
+                printf(C_BGREEN "Saved %zu bytes to %s" C_RESET "\n", len, name);
+            }
 #endif
-  }
- }
- free(data);
+        }
+    }
+    free(data);
 }
 
 #ifdef _WIN32
-static void dkpc_vt_init(void){
- HANDLE h=GetStdHandle(STD_OUTPUT_HANDLE);DWORD mode=0;
- if(GetConsoleMode(h,&mode))SetConsoleMode(h,mode|0x0004);}
-static void dkpc_clear(void){
- HANDLE h=GetStdHandle(STD_OUTPUT_HANDLE);CONSOLE_SCREEN_BUFFER_INFO b;
- COORD zero={0,0};DWORD count,done;
- if(!GetConsoleScreenBufferInfo(h,&b))return;
- count=(DWORD)b.dwSize.X*(DWORD)b.dwSize.Y;
- FillConsoleOutputCharacterA(h,' ',count,zero,&done);
- FillConsoleOutputAttribute(h,b.wAttributes,count,zero,&done);
- SetConsoleCursorPosition(h,zero);}
-static int dkpc_key(void){int k=_getch();if(k==0||k==224)return 256+_getch();return k;}
+/* ── Windows console helpers ─────────────────────────────────────────────── */
+static void dkpc_vt_init(void)
+{
+    HANDLE h    = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD  mode = 0;
+    if (GetConsoleMode(h, &mode))
+        SetConsoleMode(h, mode | 0x0004);
+}
+
+static void dkpc_clear(void)
+{
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO b;
+    COORD  zero  = {0, 0};
+    DWORD  count, done;
+    if (!GetConsoleScreenBufferInfo(h, &b))
+        return;
+    count = (DWORD)b.dwSize.X * (DWORD)b.dwSize.Y;
+    FillConsoleOutputCharacterA(h, ' ',            count, zero, &done);
+    FillConsoleOutputAttribute (h, b.wAttributes, count, zero, &done);
+    SetConsoleCursorPosition(h, zero);
+}
+
+static int dkpc_key(void)
+{
+    int k = _getch();
+    if (k == 0 || k == 224)
+        return 256 + _getch();
+    return k;
+}
 
 /* ── Hex search helper ───────────────────────────────────────────────────── */
-/* Returns offset of first match of pattern pat[plen] in buf[blen], or SIZE_MAX */
-static size_t dkpc_memmem(const unsigned char *buf,size_t blen,const unsigned char *pat,size_t plen){
- size_t i;
- if(!plen||plen>blen)return SIZE_MAX;
- for(i=0;i<=blen-plen;i++){if(!memcmp(buf+i,pat,plen))return i;}
- return SIZE_MAX;}
-
-/* ── Cursor editor with search ───────────────────────────────────────────── */
-static void dkpc_cursor_workspace(const dkpc_record *r){
- unsigned char c[16],*p=NULL,*b;const unsigned char *orig;
- size_t len,at[2]={0,0},i,j,start;
- int part=0,k,nibble=0,v,undo=0,redo=0,up=0,wb_trig,csel,cmod;
- size_t ua=0;
- const char *cfc;
- unsigned char old_b=0,newval=0;
- memcpy(c,r->tx.cdb,r->tx.clen);
- if(r->tx.full_n){p=(unsigned char*)malloc(r->tx.full_n);if(!p){puts("OOM");return;}memcpy(p,r->tx.full,r->tx.full_n);}
- for(;;){
-  b=part?p:c;orig=part?r->tx.full:r->tx.cdb;len=part?r->tx.full_n:r->tx.clen;
-  wb_trig=part&&r->tx.cdb[0]==0x3b&&r->tx.clen>=10&&r->tx.cdb[2]==0xFF&&
-          ((r->tx.cdb[1]&31)==0x04||(r->tx.cdb[1]&31)==0x05)&&(int)len>=0x14;
-  start=at[part]/128*128;dkpc_clear();
-  printf(C_HDR"PASS 012"C_RESET" | %s%s"C_RESET" | %zu bytes | cursor "C_CYAN"%08zX"C_RESET" | nibble %d\n",
-   part?C_BMAGENTA:C_BCYAN,part?"PAYLOAD":"CDB",len,at[part],nibble+1);
-  for(i=start;i<len&&i-start<128;i+=16){
-   printf(C_CYAN"%08zX"C_RESET" ",i);
-   for(j=0;j<16;j++){
-    if(j>=len-i){printf("    ");continue;}
-    csel=(int)(i+j==at[part]);cmod=(b[i+j]!=orig[i+j]);
-    cfc=wb_trig?dkpc_wb_byte_color(i+j):C_WHITE;
-    if(csel)printf(C_SEL"[%02X]"C_RESET,b[i+j]);
-    else if(cmod)printf(C_BYELLOW" %02X*"C_RESET,b[i+j]);
-    else printf(" %s%02X"C_RESET" ",cfc,b[i+j]);
-   }
-   printf(" "C_DIM"|"C_RESET);
-   for(j=0;j<16&&j<len-i;j++){
-    unsigned ch=b[i+j];
-    cfc=wb_trig?dkpc_wb_byte_color(i+j):C_WHITE;
-    if(i+j==at[part])printf(C_SEL"%c"C_RESET,ch>=32&&ch<=126?(int)ch:'.');
-    else if(ch>=32&&ch<=126)printf("%s%c"C_RESET,cfc,(int)ch);
-    else printf(C_DIM"."C_RESET);
-   }
-   puts(C_DIM"|"C_RESET);
-  }
-  if(!part)dkpc_fields(stdout,c,r->tx.clen);
-  puts(C_HINT"Arrows | PgUp/Dn | Home/End | Tab switch | 0-9 A-F edit | U undo | Y redo | / search | S save | Esc exit"C_RESET);
-  fflush(stdout);k=dkpc_key();if(k==27)break;
-  if(k==9){part=!part;nibble=0;continue;}
-  /* Undo/redo */
-  if(k=='u'||k=='U'||k=='y'||k=='Y'){
-   if(((k=='u'||k=='U')&&undo)||((k=='y'||k=='Y')&&redo)){
-    unsigned char *target=up?p:c;target[ua]=undo?old_b:newval;redo=undo;undo=!undo;part=up;at[part]=ua;nibble=0;}continue;}
-  /* Save payload */
-  if((k=='s'||k=='S')&&len){
-   char namebuf[128];printf("Save %s (%zu bytes) — filename: ",part?"payload":"CDB",len);fflush(stdout);
-   if(fgets(namebuf,sizeof(namebuf),stdin)){
-    char *nl=strchr(namebuf,'\n');if(nl)*nl=0;
-    if(namebuf[0]){
-#ifdef _WIN32
-     HANDLE fh=CreateFileA(namebuf,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
-     if(fh==INVALID_HANDLE_VALUE){puts(C_BRED"Cannot create file"C_RESET);}
-     else{size_t wr=0;while(wr<len){DWORD done=0,w=(DWORD)((len-wr)>65536?65536:len-wr);if(!WriteFile(fh,b+wr,w,&done,NULL)||done!=w)break;wr+=done;}CloseHandle(fh);puts(wr==len?C_BGREEN"Saved"C_RESET:C_BRED"Incomplete"C_RESET);}
-#else
-     FILE *ff=fopen(namebuf,"wb");if(!ff)puts(C_BRED"Cannot create"C_RESET);
-     else{fwrite(b,1,len,ff);fclose(ff);printf(C_BGREEN"Saved %zu bytes"C_RESET"\n",len);}
-#endif
+/* Returns offset of first match of pat[plen] in buf[blen], or SIZE_MAX. */
+static size_t dkpc_memmem(const unsigned char *buf, size_t blen,
+                           const unsigned char *pat, size_t plen)
+{
+    size_t i;
+    if (!plen || plen > blen)
+        return SIZE_MAX;
+    for (i = 0; i <= blen - plen; i++) {
+        if (!memcmp(buf + i, pat, plen))
+            return i;
     }
-   }
-   continue;
-  }
-  /* Search: / prompts for hex or ASCII pattern */
-  if(k=='/'){
-   char pat[64];unsigned char pbuf[32];size_t plen=0;
-   printf("Search hex bytes (e.g. 3B FF) or \"ascii\": ");fflush(stdout);
-   if(!fgets(pat,sizeof(pat),stdin))continue;
-   {char *nl=strchr(pat,'\n');if(nl)*nl=0;}
-   if(pat[0]=='"'){
-    /* ASCII string search */
-    char *s=pat+1,*e=strchr(s,'"');if(e)*e=0;
-    plen=strlen(s);if(plen>sizeof(pbuf))plen=sizeof(pbuf);
-    memcpy(pbuf,s,plen);
-   }else{
-    /* Hex bytes */
-    char *tok=pat; unsigned bv;
-    while(plen<sizeof(pbuf)&&sscanf(tok,"%2x",&bv)==1){pbuf[plen++]=(unsigned char)bv;tok+=2;while(*tok==' ')tok++;}
-   }
-   if(plen){
-    size_t found=dkpc_memmem(b+at[part]+1,len>at[part]+1?len-at[part]-1:0,pbuf,plen);
-    if(found!=SIZE_MAX){at[part]+=found+1;printf(C_BGREEN"Found at 0x%zX"C_RESET"\n",at[part]);nibble=0;}
-    else{/* wrap */
-     size_t found2=dkpc_memmem(b,len,pbuf,plen);
-     if(found2!=SIZE_MAX){at[part]=found2;printf(C_BYELLOW"Wrapped — found at 0x%zX"C_RESET"\n",at[part]);nibble=0;}
-     else printf(C_BRED"Not found."C_RESET"\n");
-    }
-   }
-   continue;
-  }
-  if(!len)continue;
-  v=k>='0'&&k<='9'?k-'0':k>='a'&&k<='f'?k-'a'+10:k>='A'&&k<='F'?k-'A'+10:-1;
-  if(v>=0){ua=at[part];up=part;old_b=b[ua];newval=(unsigned char)(nibble?(old_b&240)|v:(old_b&15)|(v<<4));b[ua]=newval;undo=1;redo=0;if(nibble&&at[part]+1<len)at[part]++;nibble=!nibble;continue;}
-  if(k==331&&at[part])at[part]--;
-  else if(k==333&&at[part]+1<len)at[part]++;
-  else if(k==328&&at[part]>=16)at[part]-=16;
-  else if(k==336&&len-1-at[part]>=16)at[part]+=16;
-  else if(k==329)at[part]=at[part]>=128?at[part]-128:0;
-  else if(k==337)at[part]=len-1-at[part]>=128?at[part]+128:len-1;
-  else if(k==327)at[part]=0;
-  else if(k==335)at[part]=len-1;
-  nibble=0;
- }
- free(p);
+    return SIZE_MAX;
 }
 
-static int dkpc_choose(const dkpc_index *x,int current){
- int ops[257],k;size_t counts[256],n=dkpc_menu(x,ops,counts),at=0,i,start;
- for(i=0;i<n;i++)if(ops[i]==current)at=i;
- for(;;){
-  dkpc_clear();
-  printf(C_HDR"SELECT SCSI COMMAND"C_RESET" - PASS 012 - "C_BGREEN"READ ONLY"C_RESET"\n"C_DIM"Opcode / Command / Count"C_RESET"\n\n");
-  start=at/12*12;
-  for(i=start;i<n&&i-start<12;i++){
-   if(i==at)printf(C_BYELLOW"> "C_RESET);else printf("  ");
-   dkpc_menu_row(ops[i],ops[i]<0?x->n:counts[ops[i]]);
-  }
-  puts(C_HINT"\nUp/Down | PgUp/PgDn | Enter/Right Apply | Esc/Left Cancel"C_RESET);
-  fflush(stdout);k=dkpc_key();
-  if(k==27||k==331||k=='q'||k=='Q')return -2;
-  if(k==13||k==333)return ops[at];
-  if(k==328&&at)at--;else if(k==336&&at+1<n)at++;
-  else if(k==329)at=at>=12?at-12:0;else if(k==337)at=n-1-at<12?n-1:at+12;
-  else if(k==327)at=0;else if(k==335)at=n-1;
- }
+/* ── Cursor editor with search ───────────────────────────────────────────── */
+static void dkpc_cursor_workspace(const dkpc_record *r)
+{
+    unsigned char        c[16], *p = NULL, *b;
+    const unsigned char *orig;
+    size_t               len, at[2] = {0, 0}, i, j, start;
+    int                  part = 0, k, nibble = 0, v, undo = 0, redo = 0;
+    int                  up = 0, wb_trig, csel, cmod;
+    size_t               ua = 0;
+    const char          *cfc;
+    unsigned char        old_b = 0, newval = 0;
+
+    memcpy(c, r->tx.cdb, r->tx.clen);
+    if (r->tx.full_n) {
+        p = (unsigned char *)malloc(r->tx.full_n);
+        if (!p) { puts("OOM"); return; }
+        memcpy(p, r->tx.full, r->tx.full_n);
+    }
+
+    for (;;) {
+        b    = part ? p : c;
+        orig = part ? r->tx.full : r->tx.cdb;
+        len  = part ? r->tx.full_n : r->tx.clen;
+
+        wb_trig = part && r->tx.cdb[0] == 0x3b && r->tx.clen >= 10
+               && r->tx.cdb[2] == 0xFF
+               && ((r->tx.cdb[1] & 31) == 0x04 || (r->tx.cdb[1] & 31) == 0x05)
+               && (int)len >= 0x14;
+
+        start = at[part] / 128 * 128;
+        dkpc_clear();
+
+        printf(C_HDR "PASS 012" C_RESET " | %s%s" C_RESET
+               " | %zu bytes | cursor " C_CYAN "%08zX" C_RESET " | nibble %d\n",
+               part ? C_BMAGENTA : C_BCYAN,
+               part ? "PAYLOAD" : "CDB",
+               len, at[part], nibble + 1);
+
+        /* Hex + ASCII dump with cursor highlight */
+        for (i = start; i < len && i - start < 128; i += 16) {
+            printf(C_CYAN "%08zX" C_RESET " ", i);
+
+            /* Hex bytes */
+            for (j = 0; j < 16; j++) {
+                if (j >= len - i) { printf("    "); continue; }
+                csel = (int)(i + j == at[part]);
+                cmod = (b[i + j] != orig[i + j]);
+                cfc  = wb_trig ? dkpc_wb_byte_color(i + j) : C_WHITE;
+
+                if (csel)
+                    printf(C_SEL "[%02X]" C_RESET, b[i + j]);
+                else if (cmod)
+                    printf(C_BYELLOW " %02X*" C_RESET, b[i + j]);
+                else
+                    printf(" %s%02X" C_RESET " ", cfc, b[i + j]);
+            }
+
+            /* ASCII bytes */
+            printf(" " C_DIM "|" C_RESET);
+            for (j = 0; j < 16 && j < len - i; j++) {
+                unsigned ch = b[i + j];
+                cfc = wb_trig ? dkpc_wb_byte_color(i + j) : C_WHITE;
+                if (i + j == at[part])
+                    printf(C_SEL "%c" C_RESET,
+                           ch >= 32 && ch <= 126 ? (int)ch : '.');
+                else if (ch >= 32 && ch <= 126)
+                    printf("%s%c" C_RESET, cfc, (int)ch);
+                else
+                    printf(C_DIM "." C_RESET);
+            }
+            puts(C_DIM "|" C_RESET);
+        }
+
+        if (!part)
+            dkpc_fields(stdout, c, r->tx.clen);
+
+        puts(C_HINT "Arrows | PgUp/Dn | Home/End | Tab switch |"
+             " 0-9 A-F edit | U undo | Y redo | / search | S save | Esc exit"
+             C_RESET);
+        fflush(stdout);
+
+        k = dkpc_key();
+        if (k == 27)
+            break;
+
+        /* Tab: switch CDB / payload */
+        if (k == 9) { part = !part; nibble = 0; continue; }
+
+        /* Undo / Redo */
+        if (k == 'u' || k == 'U' || k == 'y' || k == 'Y') {
+            int is_undo = (k == 'u' || k == 'U');
+            if ((is_undo && undo) || (!is_undo && redo)) {
+                unsigned char *target = up ? p : c;
+                target[ua] = undo ? old_b : newval;
+                redo = undo;
+                undo = !undo;
+                part = up;
+                at[part] = ua;
+                nibble = 0;
+            }
+            continue;
+        }
+
+        /* Save */
+        if ((k == 's' || k == 'S') && len) {
+            char namebuf[128];
+            printf("Save %s (%zu bytes) — filename: ",
+                   part ? "payload" : "CDB", len);
+            fflush(stdout);
+            if (fgets(namebuf, sizeof(namebuf), stdin)) {
+                char *nl = strchr(namebuf, '\n');
+                if (nl) *nl = 0;
+                if (namebuf[0]) {
+#ifdef _WIN32
+                    HANDLE fh = CreateFileA(namebuf, GENERIC_WRITE, 0, NULL,
+                                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+                    if (fh == INVALID_HANDLE_VALUE) {
+                        puts(C_BRED "Cannot create file" C_RESET);
+                    } else {
+                        size_t wr = 0;
+                        while (wr < len) {
+                            DWORD done = 0;
+                            DWORD w    = (DWORD)((len - wr) > 65536
+                                                 ? 65536 : len - wr);
+                            if (!WriteFile(fh, b + wr, w, &done, NULL)
+                                    || done != w)
+                                break;
+                            wr += done;
+                        }
+                        CloseHandle(fh);
+                        puts(wr == len
+                             ? C_BGREEN "Saved"      C_RESET
+                             : C_BRED   "Incomplete" C_RESET);
+                    }
+#else
+                    FILE *ff = fopen(namebuf, "wb");
+                    if (!ff)
+                        puts(C_BRED "Cannot create" C_RESET);
+                    else {
+                        fwrite(b, 1, len, ff);
+                        fclose(ff);
+                        printf(C_BGREEN "Saved %zu bytes" C_RESET "\n", len);
+                    }
+#endif
+                }
+            }
+            continue;
+        }
+
+        /* Search: / prompts for hex or ASCII pattern */
+        if (k == '/') {
+            char         pat[64];
+            unsigned char pbuf[32];
+            size_t        plen = 0;
+
+            printf("Search hex bytes (e.g. 3B FF) or \"ascii\": ");
+            fflush(stdout);
+            if (!fgets(pat, sizeof(pat), stdin))
+                continue;
+            { char *nl = strchr(pat, '\n'); if (nl) *nl = 0; }
+
+            if (pat[0] == '"') {
+                /* ASCII string search */
+                char *s = pat + 1;
+                char *e = strchr(s, '"');
+                if (e) *e = 0;
+                plen = strlen(s);
+                if (plen > sizeof(pbuf)) plen = sizeof(pbuf);
+                memcpy(pbuf, s, plen);
+            } else {
+                /* Hex byte search */
+                char    *tok = pat;
+                unsigned bv;
+                while (plen < sizeof(pbuf) && sscanf(tok, "%2x", &bv) == 1) {
+                    pbuf[plen++] = (unsigned char)bv;
+                    tok += 2;
+                    while (*tok == ' ') tok++;
+                }
+            }
+
+            if (plen) {
+                size_t found = dkpc_memmem(
+                    b + at[part] + 1,
+                    len > at[part] + 1 ? len - at[part] - 1 : 0,
+                    pbuf, plen);
+                if (found != SIZE_MAX) {
+                    at[part] += found + 1;
+                    printf(C_BGREEN "Found at 0x%zX" C_RESET "\n", at[part]);
+                    nibble = 0;
+                } else {
+                    /* Wrap around */
+                    size_t found2 = dkpc_memmem(b, len, pbuf, plen);
+                    if (found2 != SIZE_MAX) {
+                        at[part] = found2;
+                        printf(C_BYELLOW "Wrapped — found at 0x%zX" C_RESET "\n",
+                               at[part]);
+                        nibble = 0;
+                    } else {
+                        printf(C_BRED "Not found." C_RESET "\n");
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (!len)
+            continue;
+
+        /* Hex nibble entry */
+        v = k >= '0' && k <= '9' ? k - '0'
+          : k >= 'a' && k <= 'f' ? k - 'a' + 10
+          : k >= 'A' && k <= 'F' ? k - 'A' + 10 : -1;
+        if (v >= 0) {
+            ua     = at[part];
+            up     = part;
+            old_b  = b[ua];
+            newval = (unsigned char)(nibble
+                     ? (old_b & 0xF0) | v
+                     : (old_b & 0x0F) | (v << 4));
+            b[ua]  = newval;
+            undo   = 1;
+            redo   = 0;
+            if (nibble && at[part] + 1 < len) at[part]++;
+            nibble = !nibble;
+            continue;
+        }
+
+        /* Navigation */
+        if      (k == 331 && at[part])                   at[part]--;
+        else if (k == 333 && at[part] + 1 < len)         at[part]++;
+        else if (k == 328 && at[part] >= 16)             at[part] -= 16;
+        else if (k == 336 && len - 1 - at[part] >= 16)   at[part] += 16;
+        else if (k == 329) at[part] = at[part] >= 128 ? at[part] - 128 : 0;
+        else if (k == 337) at[part] = len - 1 - at[part] >= 128
+                                      ? at[part] + 128 : len - 1;
+        else if (k == 327) at[part] = 0;
+        else if (k == 335) at[part] = len - 1;
+        nibble = 0;
+    }
+    free(p);
+}
+
+/* ── Opcode chooser (cursor UI) ──────────────────────────────────────────── */
+static int dkpc_choose(const dkpc_index *x, int current)
+{
+    int    ops[257], k;
+    size_t counts[256], n = dkpc_menu(x, ops, counts), at = 0, i, start;
+
+    for (i = 0; i < n; i++)
+        if (ops[i] == current) at = i;
+
+    for (;;) {
+        dkpc_clear();
+        printf(C_HDR "SELECT SCSI COMMAND" C_RESET
+               " - PASS 012 - " C_BGREEN "READ ONLY" C_RESET "\n"
+               C_DIM "Opcode / Command / Count" C_RESET "\n\n");
+
+        start = at / 12 * 12;
+        for (i = start; i < n && i - start < 12; i++) {
+            if (i == at) printf(C_BYELLOW "> " C_RESET);
+            else         printf("  ");
+            dkpc_menu_row(ops[i], ops[i] < 0 ? x->n : counts[ops[i]]);
+        }
+        puts(C_HINT "\nUp/Down | PgUp/PgDn | Enter/Right Apply | Esc/Left Cancel"
+             C_RESET);
+        fflush(stdout);
+
+        k = dkpc_key();
+        if (k == 27 || k == 331 || k == 'q' || k == 'Q')
+            return -2;
+        if (k == 13 || k == 333)
+            return ops[at];
+        if      (k == 328 && at)         at--;
+        else if (k == 336 && at + 1 < n) at++;
+        else if (k == 329) at = at >= 12 ? at - 12 : 0;
+        else if (k == 337) at = n - 1 - at < 12 ? n - 1 : at + 12;
+        else if (k == 327) at = 0;
+        else if (k == 335) at = n - 1;
+    }
 }
 
 /* ── Two-transaction payload diff ────────────────────────────────────────── */
-static void dkpc_diff(const dkpc_record *a,const dkpc_record *b2){
- const unsigned char *pa=a->tx.full?a->tx.full:a->tx.preview;
- size_t na=a->tx.full?a->tx.full_n:a->tx.used;
- const unsigned char *pb=b2->tx.full?b2->tx.full:b2->tx.preview;
- size_t nb=b2->tx.full?b2->tx.full_n:b2->tx.used;
- size_t maxn=na>nb?na:nb,i,j,doff;
- size_t ndiff=0;
- int row_diff,dc; unsigned dca,dcb,dch;
- printf(C_HDR"\n=== PAYLOAD DIFF ==="C_RESET"\n");
- printf("A: frame "C_DIM"%" PRIu64 C_RESET" %s%s"C_RESET" (%zu bytes)\n",
-  a->tx.frame,dkpc_op_color(a->tx.cdb[0]),dkpc_name(a->tx.cdb[0]),na);
- printf("B: frame "C_DIM"%" PRIu64 C_RESET" %s%s"C_RESET" (%zu bytes)\n\n",
-  b2->tx.frame,dkpc_op_color(b2->tx.cdb[0]),dkpc_name(b2->tx.cdb[0]),nb);
- printf(C_DIM"offset   A:hex        A:ascii   B:hex        B:ascii   diff"C_RESET"\n");
- for(i=0;i<maxn;i+=16){
-  /* Check if any difference in this row */
-  row_diff=0;
-  for(j=0;j<16;j++){
-   doff=i+j;dca=doff<na?pa[doff]:256;dcb=doff<nb?pb[doff]:256;
-   if(dca!=dcb){row_diff=1;break;}
-  }
-  if(!row_diff)continue; /* skip identical rows */
-  printf(C_CYAN"%06X"C_RESET"   ",(unsigned)i);
-  /* A hex */
-  for(j=0;j<16;j++){
-   doff=i+j;
-   if(doff>=na){printf("   ");continue;}
-   dca=pa[doff];dcb=doff<nb?pb[doff]:256;
-   if(dca!=dcb)printf(C_BRED"%02X "C_RESET,dca);else printf(C_DIM"%02X "C_RESET,dca);
-  }
-  printf("  ");
-  /* A ascii */
-  for(j=0;j<16&&i+j<na;j++){dch=pa[i+j];printf(dch>=32&&dch<=126?C_WHITE"%c"C_RESET:C_DIM"."C_RESET,(int)(dch>=32&&dch<=126?dch:'.')); }
-  printf("   ");
-  /* B hex */
-  for(j=0;j<16;j++){
-   doff=i+j;
-   if(doff>=nb){printf("   ");continue;}
-   dca=doff<na?pa[doff]:256;dcb=pb[doff];
-   if(dca!=dcb)printf(C_BGREEN"%02X "C_RESET,dcb);else printf(C_DIM"%02X "C_RESET,dcb);
-  }
-  printf("  ");
-  /* B ascii */
-  for(j=0;j<16&&i+j<nb;j++){dch=pb[i+j];printf(dch>=32&&dch<=126?C_WHITE"%c"C_RESET:C_DIM"."C_RESET,(int)(dch>=32&&dch<=126?dch:'.')); }
-  printf("   ");
-  /* diff count in row */
-  dc=0;for(j=0;j<16;j++){doff=i+j;dca=doff<na?pa[doff]:256;dcb=doff<nb?pb[doff]:256;if(dca!=dcb)dc++;}
-  printf(C_BRED"%d^"C_RESET,dc);ndiff+=(size_t)dc;
-  puts("");
- }
- if(!ndiff)printf(C_BGREEN"Payloads are identical."C_RESET"\n");
- else printf("\n"C_BRED"%zu byte(s) differ"C_RESET" (identical rows hidden)\n",ndiff);
+static void dkpc_diff(const dkpc_record *a, const dkpc_record *b2)
+{
+    const unsigned char *pa = a->tx.full  ? a->tx.full  : a->tx.preview;
+    size_t               na = a->tx.full  ? a->tx.full_n : a->tx.used;
+    const unsigned char *pb = b2->tx.full ? b2->tx.full  : b2->tx.preview;
+    size_t               nb = b2->tx.full ? b2->tx.full_n : b2->tx.used;
+    size_t               maxn = na > nb ? na : nb;
+    size_t               i, j, doff, ndiff = 0;
+    int                  row_diff, dc;
+    unsigned             dca, dcb, dch;
+
+    printf(C_HDR "\n=== PAYLOAD DIFF ===" C_RESET "\n");
+    printf("A: frame " C_DIM "%" PRIu64 C_RESET " %s%s" C_RESET " (%zu bytes)\n",
+           a->tx.frame, dkpc_op_color(a->tx.cdb[0]), dkpc_name(a->tx.cdb[0]), na);
+    printf("B: frame " C_DIM "%" PRIu64 C_RESET " %s%s" C_RESET " (%zu bytes)\n\n",
+           b2->tx.frame, dkpc_op_color(b2->tx.cdb[0]), dkpc_name(b2->tx.cdb[0]), nb);
+    printf(C_DIM "offset   A:hex        A:ascii   B:hex        B:ascii   diff"
+           C_RESET "\n");
+
+    for (i = 0; i < maxn; i += 16) {
+        /* Skip completely identical rows */
+        row_diff = 0;
+        for (j = 0; j < 16; j++) {
+            doff = i + j;
+            dca  = doff < na ? pa[doff] : 256;
+            dcb  = doff < nb ? pb[doff] : 256;
+            if (dca != dcb) { row_diff = 1; break; }
+        }
+        if (!row_diff) continue;
+
+        printf(C_CYAN "%06X" C_RESET "   ", (unsigned)i);
+
+        /* A hex */
+        for (j = 0; j < 16; j++) {
+            doff = i + j;
+            if (doff >= na) { printf("   "); continue; }
+            dca = pa[doff];
+            dcb = doff < nb ? pb[doff] : 256;
+            if (dca != dcb) printf(C_BRED   "%02X " C_RESET, dca);
+            else            printf(C_DIM    "%02X " C_RESET, dca);
+        }
+        printf("  ");
+
+        /* A ASCII */
+        for (j = 0; j < 16 && i + j < na; j++) {
+            dch = pa[i + j];
+            printf(dch >= 32 && dch <= 126
+                   ? C_WHITE "%c" C_RESET
+                   : C_DIM   "." C_RESET,
+                   (int)(dch >= 32 && dch <= 126 ? dch : '.'));
+        }
+        printf("   ");
+
+        /* B hex */
+        for (j = 0; j < 16; j++) {
+            doff = i + j;
+            if (doff >= nb) { printf("   "); continue; }
+            dca = doff < na ? pa[doff] : 256;
+            dcb = pb[doff];
+            if (dca != dcb) printf(C_BGREEN "%02X " C_RESET, dcb);
+            else            printf(C_DIM    "%02X " C_RESET, dcb);
+        }
+        printf("  ");
+
+        /* B ASCII */
+        for (j = 0; j < 16 && i + j < nb; j++) {
+            dch = pb[i + j];
+            printf(dch >= 32 && dch <= 126
+                   ? C_WHITE "%c" C_RESET
+                   : C_DIM   "." C_RESET,
+                   (int)(dch >= 32 && dch <= 126 ? dch : '.'));
+        }
+        printf("   ");
+
+        /* Diff count in this row */
+        dc = 0;
+        for (j = 0; j < 16; j++) {
+            doff = i + j;
+            dca  = doff < na ? pa[doff] : 256;
+            dcb  = doff < nb ? pb[doff] : 256;
+            if (dca != dcb) dc++;
+        }
+        printf(C_BRED "%d^" C_RESET, dc);
+        ndiff += (size_t)dc;
+        puts("");
+    }
+
+    if (!ndiff)
+        printf(C_BGREEN "Payloads are identical." C_RESET "\n");
+    else
+        printf("\n" C_BRED "%zu byte(s) differ" C_RESET
+               " (identical rows hidden)\n", ndiff);
 }
 
-static void dkpc_interactive(const char *path,dkpc_index *x,size_t *view,int opcode,uint64_t base_us){
- size_t n=0,i,at=0,start;int k,errors=0,hide_poll=0;
- size_t mark=SIZE_MAX; /* index into view[] of marked transaction for diff */
- if(opcode<0){int selected=dkpc_choose(x,opcode);if(selected==-2)return;opcode=selected;}
- rebuild:
- n=0;at=0;mark=SIZE_MAX;
- for(i=0;i<x->n;i++)if((opcode<0||x->v[i].tx.cdb[0]==opcode)&&(!errors||x->v[i].status!=0)&&(!hide_poll||x->v[i].tx.cdb[0]!=0x4a))view[n++]=i;
- for(;;){
-  dkpc_clear();
-  printf(C_HDR"DRIVEKIT PCAP EXPLORER"C_RESET" - "C_BGREEN"READ ONLY"C_RESET"\n"C_DIM"%s"C_RESET"\n"
-   C_CYAN"%zu"C_RESET"/"C_DIM"%zu"C_RESET" | filter: ",path,n,x->n);
-  if(opcode<0)printf(C_BWHITE"ALL"C_RESET);else printf("%s%02X"C_RESET,dkpc_op_color((unsigned)opcode),opcode);
-  printf(" | %s%s"C_RESET"%s",errors?C_BRED:C_DIM,errors?"non-success":"all",hide_poll?C_DIM" | no-poll"C_RESET:"");
-  if(mark!=SIZE_MAX)printf(" | "C_BYELLOW"MARK=%zu"C_RESET,mark+1);
-  puts("");puts("");
-  start=at/12*12;
-  {int lsel,lmrk;uint64_t lrel,lfrac;const char *lsc;dkpc_record *lr;
-  for(i=start;i<n&&i-start<12;i++){
-   lr=&x->v[view[i]];
-   lsel=(i==at);lmrk=(int)(i==mark);
-   lrel=(lr->tx.ts_usec>=base_us)?(lr->tx.ts_usec-base_us)/1000:0;
-   lfrac=((lr->tx.ts_usec>=base_us)?(lr->tx.ts_usec-base_us):0)%1000/10;
-   lsc=dkpc_status_color(lr->status);
-   if(lsel)printf(C_SEL);
-   printf("%c%c%5zu %s%8" PRIu64 "%s %s%6" PRIu64 ".%02" PRIu64 "ms%s %s%02X %-22s%s %3s %8" PRIu64 " %s%s"C_RESET"\n",
-    lsel?'>':' ',lmrk?'*':' ',i+1,
-    lsel?"":C_DIM,lr->tx.frame,lsel?"":C_RESET,
-    lsel?"":C_DIM,lrel,lfrac,lsel?"":C_RESET,
-    lsel?"":dkpc_op_color(lr->tx.cdb[0]),lr->tx.cdb[0],dkpc_name(lr->tx.cdb[0]),lsel?"":C_RESET,
-    lr->tx.want?(lr->tx.in?"IN":"OUT"):"-",lr->tx.got,
-    lsel?"":lsc,lr->status==0?"GOOD":lr->status<0?"INCOMPLETE":"FAILED");
-  }}
-  /* Key hint bar */
-  printf(C_HINT"\nUp/Dn | PgUp/Dn | Home/End | Enter Inspect"C_RESET
-   " | "C_BWHITE"F"C_HINT" Filter | "C_RESET C_BMAGENTA"W"C_HINT" Write | "C_RESET C_BCYAN"R"C_HINT" Read"C_RESET
-   " | "C_DIM"P"C_HINT" Poll | "C_RESET C_BRED"E"C_HINT" Errors"C_RESET
-   " | "C_BYELLOW"Space"C_HINT" Mark | "C_RESET C_BCYAN"V"C_HINT" Diff"C_RESET
-   " | "C_BMAGENTA"T"C_HINT" FW | "C_RESET C_BCYAN"D"C_HINT" CSV | "C_RESET C_BMAGENTA"A"C_HINT" Annot.PCAP | "C_RESET C_BCYAN"Z"C_HINT" Analysis"C_RESET
-   " | "C_BRED"Q"C_HINT" Quit"C_RESET"\n");
-  fflush(stdout);k=dkpc_key();
-  if(k=='q'||k=='Q')break;
-  if(k==27||k==331){int sel=dkpc_choose(x,opcode);if(sel==-2)break;opcode=sel;errors=hide_poll=0;goto rebuild;}
-  if(k==328&&at)at--;else if(k==336&&at+1<n)at++;
-  else if(k==329)at=at>=12?at-12:0;else if(k==337&&n)at=n-1-at<12?n-1:at+12;
-  else if(k==327)at=0;else if(k==335&&n)at=n-1;
-  else if(k==' '&&n){mark=(mark==at)?SIZE_MAX:at;} /* toggle mark */
-  else if((k=='v'||k=='V')&&n&&mark!=SIZE_MAX&&mark!=at){
-   /* Diff marked vs current */
-   dkpc_diff(&x->v[view[mark]],&x->v[view[at]]);
-   puts(C_HINT"Press any key..."C_RESET);fflush(stdout);dkpc_key();
-  }
-  else if((k==13||k==333)&&n){
-   dkpc_record *r=&x->v[view[at]];
-   uint64_t rel_ms=(r->tx.ts_usec>=base_us)?(r->tx.ts_usec-base_us)/1000:0;
-   uint64_t frac=((r->tx.ts_usec>=base_us)?(r->tx.ts_usec-base_us):0)%1000/10;
-   dkpc_clear();
-   printf(C_HDR"Transaction %zu / %zu"C_RESET" - %s%s"C_RESET"  ("C_CYAN"+%" PRIu64 ".%02" PRIu64 "ms"C_RESET")\n\n",
-    at+1,n,dkpc_op_color(r->tx.cdb[0]),dkpc_name(r->tx.cdb[0]),rel_ms,frac);
-   dkpc_emit(stdout,&r->tx,-1,r->status,r->residue,r->end,1,base_us);
-   puts(C_HINT"H: cursor HEX | X: workspace | S: save payload | Left/Esc/Enter: return"C_RESET);
-   fflush(stdout);
-   do{k=dkpc_key();
-    if(k=='h'||k=='H'){dkpc_cursor_workspace(r);break;}
-    if(k=='x'||k=='X'){dkpc_workspace(r);break;}
-    if(k=='s'||k=='S'){dkpc_save_payload(r);break;}
-   }while(k!=27&&k!=13&&k!=331);
-  }
-  else if(k=='w'||k=='W'){opcode=0x3b;goto rebuild;}
-  else if(k=='r'||k=='R'){opcode=0x3c;goto rebuild;}
-  else if(k=='p'||k=='P'){hide_poll=!hide_poll;goto rebuild;}
-  else if(k=='e'||k=='E'){errors=!errors;goto rebuild;}
-  else if(k=='f'||k=='F'){int sel=dkpc_choose(x,opcode);if(sel!=-2){opcode=sel;hide_poll=0;errors=0;goto rebuild;}}
-  else if(k=='z'||k=='Z'){dkpc_analyze(x,base_us);puts(C_HINT"Press any key..."C_RESET);fflush(stdout);dkpc_key();}
-  else if(k=='d'||k=='D'){
-   char fname[128];
-   printf("CSV filename: ");fflush(stdout);
-   if(fgets(fname,sizeof(fname),stdin)){char *nl=strchr(fname,'\n');if(nl)*nl=0;if(fname[0])dkpc_export_csv(x,view,n,base_us,fname);}
-   puts(C_HINT"Press any key..."C_RESET);fflush(stdout);dkpc_key();
-  }
-  else if(k=='a'||k=='A'){
-   char fname[128];
-   printf("Annotated PCAPNG filename: ");fflush(stdout);
-   if(fgets(fname,sizeof(fname),stdin)){char *nl=strchr(fname,'\n');if(nl)*nl=0;if(fname[0])dkpc_export_pcapng(path,x,fname);}
-   puts(C_HINT"Press any key..."C_RESET);fflush(stdout);dkpc_key();
-  }
-  else if(k=='t'||k=='T'){
-   dkpc_clear();
-   printf(C_HDR"FIRMWARE TRANSFER RECONSTRUCTION"C_RESET"\n\n");
-   printf("  "C_BCYAN"1"C_RESET": 0xFE - Kernel\n  "C_BMAGENTA"2"C_RESET": 0xF0 - Normal firmware\n  "C_WHITE"3"C_RESET": Enter hex bufID\n  "C_DIM"Enter: cancel"C_RESET"\n");
-   fflush(stdout);
-   {int sel=dkpc_key();
-    if(sel=='1')dkpc_reconstruct_fw(x,0xFE,"Kernel");
-    else if(sel=='2')dkpc_reconstruct_fw(x,0xF0,"Normal firmware");
-    else if(sel=='3'){char buf[8];printf("Buffer ID (hex): ");fflush(stdout);if(fgets(buf,sizeof(buf),stdin)){unsigned bid=(unsigned)strtoul(buf,NULL,16);dkpc_reconstruct_fw(x,bid&0xFF,"Custom bufID");}}
-    if(sel!='1'&&sel!='2'&&sel!='3')goto rebuild;
-    puts(C_HINT"\nPress any key..."C_RESET);fflush(stdout);dkpc_key();
-   }
-   goto rebuild;
-  }
- }
+/* ── Full interactive browser ────────────────────────────────────────────── */
+static void dkpc_interactive(const char *path, dkpc_index *x,
+                              size_t *view, int opcode, uint64_t base_us)
+{
+    size_t n = 0, i, at = 0, start;
+    int    k, errors = 0, hide_poll = 0;
+    size_t mark = SIZE_MAX;   /* index into view[] for diff */
+
+    if (opcode < 0) {
+        int selected = dkpc_choose(x, opcode);
+        if (selected == -2) return;
+        opcode = selected;
+    }
+
+rebuild:
+    n = 0; at = 0; mark = SIZE_MAX;
+    for (i = 0; i < x->n; i++) {
+        if ((opcode < 0 || x->v[i].tx.cdb[0] == (unsigned)opcode)
+                && (!errors    || x->v[i].status != 0)
+                && (!hide_poll || x->v[i].tx.cdb[0] != 0x4a))
+            view[n++] = i;
+    }
+
+    for (;;) {
+        dkpc_clear();
+        printf(C_HDR "DRIVEKIT PCAP EXPLORER" C_RESET " - "
+               C_BGREEN "READ ONLY" C_RESET "\n"
+               C_DIM "%s" C_RESET "\n"
+               C_CYAN "%zu" C_RESET "/" C_DIM "%zu" C_RESET " | filter: ",
+               path, n, x->n);
+
+        if (opcode < 0)
+            printf(C_BWHITE "ALL" C_RESET);
+        else
+            printf("%s%02X" C_RESET,
+                   dkpc_op_color((unsigned)opcode), opcode);
+
+        printf(" | %s%s" C_RESET "%s",
+               errors ? C_BRED : C_DIM,
+               errors ? "non-success" : "all",
+               hide_poll ? C_DIM " | no-poll" C_RESET : "");
+
+        if (mark != SIZE_MAX)
+            printf(" | " C_BYELLOW "MARK=%zu" C_RESET, mark + 1);
+        puts(""); puts("");
+
+        /* Transaction list */
+        start = at / 12 * 12;
+        {
+            int            lsel, lmrk;
+            uint64_t       lrel, lfrac;
+            const char    *lsc;
+            dkpc_record   *lr;
+
+            for (i = start; i < n && i - start < 12; i++) {
+                lr   = &x->v[view[i]];
+                lsel = (i == at);
+                lmrk = (int)(i == mark);
+                lrel = (lr->tx.ts_usec >= base_us)
+                     ? (lr->tx.ts_usec - base_us) / 1000 : 0;
+                lfrac = ((lr->tx.ts_usec >= base_us)
+                     ? (lr->tx.ts_usec - base_us) : 0) % 1000 / 10;
+                lsc  = dkpc_status_color(lr->status);
+
+                if (lsel) printf(C_SEL);
+                printf(
+                    "%c%c%5zu %s%8" PRIu64 "%s"
+                    " %s%6" PRIu64 ".%02" PRIu64 "ms%s"
+                    " %s%02X %-22s%s"
+                    " %3s %8" PRIu64 " %s%s" C_RESET "\n",
+                    lsel ? '>' : ' ',
+                    lmrk ? '*' : ' ',
+                    i + 1,
+                    lsel ? "" : C_DIM,  lr->tx.frame,  lsel ? "" : C_RESET,
+                    lsel ? "" : C_DIM,  lrel, lfrac,    lsel ? "" : C_RESET,
+                    lsel ? "" : dkpc_op_color(lr->tx.cdb[0]),
+                    lr->tx.cdb[0], dkpc_name(lr->tx.cdb[0]),
+                    lsel ? "" : C_RESET,
+                    lr->tx.want ? (lr->tx.in ? "IN" : "OUT") : "-",
+                    lr->tx.got,
+                    lsel ? "" : lsc,
+                    lr->status == 0 ? "GOOD"
+                        : lr->status < 0 ? "INCOMPLETE" : "FAILED");
+            }
+        }
+
+        /* Key hint bar */
+        printf(C_HINT "\nUp/Dn | PgUp/Dn | Home/End | Enter Inspect" C_RESET
+               " | " C_BWHITE   "F" C_HINT " Filter | " C_RESET
+               " " C_BMAGENTA  "W" C_HINT " Write | "  C_RESET
+               " " C_BCYAN     "R" C_HINT " Read"  C_RESET
+               " | " C_DIM     "P" C_HINT " Poll | "  C_RESET
+               " " C_BRED      "E" C_HINT " Errors" C_RESET
+               " | " C_BYELLOW "Space" C_HINT " Mark | " C_RESET
+               " " C_BCYAN     "V" C_HINT " Diff"  C_RESET
+               " | " C_BMAGENTA "T" C_HINT " FW | "  C_RESET
+               " " C_BCYAN     "D" C_HINT " CSV | "  C_RESET
+               " " C_BMAGENTA  "A" C_HINT " Annot.PCAP | " C_RESET
+               " " C_BCYAN     "Z" C_HINT " Analysis"  C_RESET
+               " | " C_BRED    "Q" C_HINT " Quit" C_RESET "\n");
+        fflush(stdout);
+
+        k = dkpc_key();
+        if (k == 'q' || k == 'Q')
+            break;
+
+        /* Esc or Left → opcode chooser */
+        if (k == 27 || k == 331) {
+            int sel = dkpc_choose(x, opcode);
+            if (sel == -2) break;
+            opcode = sel;
+            errors = hide_poll = 0;
+            goto rebuild;
+        }
+
+        /* Navigation */
+        if      (k == 328 && at)              at--;
+        else if (k == 336 && at + 1 < n)      at++;
+        else if (k == 329) at = at >= 12 ? at - 12 : 0;
+        else if (k == 337 && n) at = n - 1 - at < 12 ? n - 1 : at + 12;
+        else if (k == 327) at = 0;
+        else if (k == 335 && n) at = n - 1;
+
+        /* Mark / toggle for diff */
+        else if (k == ' ' && n) {
+            mark = (mark == at) ? SIZE_MAX : at;
+        }
+
+        /* Diff marked vs current */
+        else if ((k == 'v' || k == 'V') && n && mark != SIZE_MAX && mark != at) {
+            dkpc_diff(&x->v[view[mark]], &x->v[view[at]]);
+            puts(C_HINT "Press any key..." C_RESET);
+            fflush(stdout);
+            dkpc_key();
+        }
+
+        /* Enter / Right → inspect */
+        else if ((k == 13 || k == 333) && n) {
+            dkpc_record *rec    = &x->v[view[at]];
+            uint64_t     rel_ms = (rec->tx.ts_usec >= base_us)
+                                  ? (rec->tx.ts_usec - base_us) / 1000 : 0;
+            uint64_t     frac   = ((rec->tx.ts_usec >= base_us)
+                                  ? (rec->tx.ts_usec - base_us) : 0) % 1000 / 10;
+            int          dk;
+            dkpc_clear();
+            printf(C_HDR "Transaction %zu / %zu" C_RESET
+                   " - %s%s" C_RESET
+                   "  (" C_CYAN "+%" PRIu64 ".%02" PRIu64 "ms" C_RESET ")\n\n",
+                   at + 1, n,
+                   dkpc_op_color(rec->tx.cdb[0]), dkpc_name(rec->tx.cdb[0]),
+                   rel_ms, frac);
+            dkpc_emit(stdout, &rec->tx, -1,
+                      rec->status, rec->residue, rec->end, 1, base_us);
+            puts(C_HINT "H: cursor HEX | X: workspace | S: save payload"
+                 " | Left/Esc/Enter: return" C_RESET);
+            fflush(stdout);
+            do {
+                dk = dkpc_key();
+                if (dk == 'h' || dk == 'H') { dkpc_cursor_workspace(rec); break; }
+                if (dk == 'x' || dk == 'X') { dkpc_workspace(rec);        break; }
+                if (dk == 's' || dk == 'S') { dkpc_save_payload(rec);     break; }
+            } while (dk != 27 && dk != 13 && dk != 331);
+        }
+
+        /* Quick filter jumps */
+        else if (k == 'w' || k == 'W') { opcode = 0x3b; goto rebuild; }
+        else if (k == 'r' || k == 'R') { opcode = 0x3c; goto rebuild; }
+        else if (k == 'p' || k == 'P') { hide_poll = !hide_poll; goto rebuild; }
+        else if (k == 'e' || k == 'E') { errors    = !errors;    goto rebuild; }
+        else if (k == 'f' || k == 'F') {
+            int sel = dkpc_choose(x, opcode);
+            if (sel != -2) { opcode = sel; hide_poll = 0; errors = 0; goto rebuild; }
+        }
+
+        /* Analysis report */
+        else if (k == 'z' || k == 'Z') {
+            dkpc_analyze(x, base_us);
+            puts(C_HINT "Press any key..." C_RESET);
+            fflush(stdout);
+            dkpc_key();
+        }
+
+        /* CSV export */
+        else if (k == 'd' || k == 'D') {
+            char fname[128];
+            printf("CSV filename: ");
+            fflush(stdout);
+            if (fgets(fname, sizeof(fname), stdin)) {
+                char *nl = strchr(fname, '\n');
+                if (nl) *nl = 0;
+                if (fname[0]) dkpc_export_csv(x, view, n, base_us, fname);
+            }
+            puts(C_HINT "Press any key..." C_RESET);
+            fflush(stdout);
+            dkpc_key();
+        }
+
+        /* Annotated PCAPNG */
+        else if (k == 'a' || k == 'A') {
+            char fname[128];
+            printf("Annotated PCAPNG filename: ");
+            fflush(stdout);
+            if (fgets(fname, sizeof(fname), stdin)) {
+                char *nl = strchr(fname, '\n');
+                if (nl) *nl = 0;
+                if (fname[0]) dkpc_export_pcapng(path, x, fname);
+            }
+            puts(C_HINT "Press any key..." C_RESET);
+            fflush(stdout);
+            dkpc_key();
+        }
+
+        /* Firmware reconstruction */
+        else if (k == 't' || k == 'T') {
+            int sel;
+            dkpc_clear();
+            printf(C_HDR "FIRMWARE TRANSFER RECONSTRUCTION" C_RESET "\n\n"
+                   "  " C_BCYAN    "1" C_RESET ": 0xFE - Kernel\n"
+                   "  " C_BMAGENTA "2" C_RESET ": 0xF0 - Normal firmware\n"
+                   "  " C_WHITE    "3" C_RESET ": Enter hex bufID\n"
+                   "  " C_DIM      "Enter: cancel" C_RESET "\n");
+            fflush(stdout);
+            sel = dkpc_key();
+            if (sel == '1') {
+                dkpc_reconstruct_fw(x, 0xFE, "Kernel");
+            } else if (sel == '2') {
+                dkpc_reconstruct_fw(x, 0xF0, "Normal firmware");
+            } else if (sel == '3') {
+                char buf[8];
+                unsigned bid;
+                printf("Buffer ID (hex): ");
+                fflush(stdout);
+                if (fgets(buf, sizeof(buf), stdin)) {
+                    bid = (unsigned)strtoul(buf, NULL, 16);
+                    dkpc_reconstruct_fw(x, bid & 0xFF, "Custom bufID");
+                }
+            } else {
+                goto rebuild;
+            }
+            puts(C_HINT "\nPress any key..." C_RESET);
+            fflush(stdout);
+            dkpc_key();
+            goto rebuild;
+        }
+    }
 }
 #endif /* _WIN32 */
 
-static int dk_pcap_browse(const char *path,int opcode){
- dkpc_index x={0};size_t *view=NULL,n=0,i,at=0;int failed=0,rc;char line[128];uint64_t base_us=0;
- rc=dkpc_parse(path,-1,NULL,0,&x);if(rc){dkpc_free_index(&x);return 1;}
- if(x.n){qsort(x.v,x.n,sizeof(*x.v),dkpc_order);base_us=x.v[0].tx.ts_usec;}
- if(x.n){view=(size_t*)malloc(x.n*sizeof(*view));if(!view){dkpc_free_index(&x);return 1;}}
+/* ── Public interactive browser ──────────────────────────────────────────── */
+static int dk_pcap_browse(const char *path, int opcode)
+{
+    dkpc_index x     = {0};
+    size_t    *view  = NULL, n = 0, i, at = 0;
+    int        rc;
+    char       line[128];
+    uint64_t   base_us = 0;
+
+    rc = dkpc_parse(path, -1, NULL, 0, &x);
+    if (rc) { dkpc_free_index(&x); return 1; }
+
+    if (x.n) {
+        qsort(x.v, x.n, sizeof(*x.v), dkpc_order);
+        base_us = x.v[0].tx.ts_usec;
+    }
+    if (x.n) {
+        view = (size_t *)malloc(x.n * sizeof(*view));
+        if (!view) { dkpc_free_index(&x); return 1; }
+    }
+
 #ifdef _WIN32
- if(_isatty(_fileno(stdin))&&_isatty(_fileno(stdout))){dkpc_vt_init();dkpc_interactive(path,&x,view,opcode,base_us);free(view);dkpc_free_index(&x);return 0;}
+    if (_isatty(_fileno(stdin)) && _isatty(_fileno(stdout))) {
+        dkpc_vt_init();
+        dkpc_interactive(path, &x, view, opcode, base_us);
+        free(view);
+        dkpc_free_index(&x);
+        return 0;
+    }
 #endif
- printf(C_HDR"PCAP Explorer PASS 012"C_RESET" (read-only): %s\n",path);
- {int ops[257];size_t counts[256],m=dkpc_menu(&x,ops,counts),j;puts("All captured command types:");for(j=0;j<m;j++)dkpc_menu_row(ops[j],ops[j]<0?x.n:counts[ops[j]]);}
- rebuild:
- n=0;at=0;for(i=0;i<x.n;i++)if((opcode<0||x.v[i].tx.cdb[0]==opcode)&&(!failed||x.v[i].status!=0))view[n++]=i;
- for(;;){
-  size_t start=at/12*12;
-  printf("\n"C_HDR"==="C_RESET" "C_CYAN"%zu"C_RESET"/"C_DIM"%zu"C_RESET" | opcode ",n,x.n);
-  if(opcode<0)printf(C_BWHITE"ALL"C_RESET);else printf("%s%02X"C_RESET,dkpc_op_color((unsigned)opcode),opcode);
-  printf(" | %s%s"C_RESET" "C_HDR"==="C_RESET"\n",failed?C_BRED:C_DIM,failed?"non-success":"all statuses");
-  for(i=start;i<n&&i-start<12;i++){dkpc_record *r=&x.v[view[i]];printf("%c %5zu ",i==at?'>':' ',i+1);dkpc_emit(stdout,&r->tx,-1,r->status,r->residue,r->end,0,base_us);}
-  printf(C_HINT"n/p | ]/[ page | d detail | g# | f filter | e errors | z analysis | d csv | a pcapng | t fw | q quit"C_RESET"\n> ");
-  fflush(stdout);
-  if(!fgets(line,sizeof(line),stdin)||line[0]=='q')break;
-  if(line[0]=='n'&&at+1<n)at++;else if(line[0]=='p'&&at)at--;
-  else if(line[0]==']'&&start+12<n)at=start+12;else if(line[0]=='['&&start>=12)at=start-12;
-  else if((line[0]=='d'&&(line[1]=='\n'||line[1]==0))||line[0]=='\n'){
-   if(n){dkpc_record *r=&x.v[view[at]];dkpc_emit(stdout,&r->tx,-1,r->status,r->residue,r->end,1,base_us);
-   printf(C_HINT"h=HEX s=save payload Enter=return"C_RESET": ");fflush(stdout);
-   if(!fgets(line,sizeof(line),stdin))break;
-   if(line[0]=='h')dkpc_workspace(r);else if(line[0]=='s')dkpc_save_payload(r);}
-  }
-  else if(line[0]=='g'){char *end;unsigned long v=strtoul(line+1,&end,10);if(v&&v<=n)at=(size_t)v-1;}
-  else if(line[0]=='e'){failed=!failed;goto rebuild;}
-  else if(line[0]=='z'){dkpc_analyze(&x,base_us);}
-  else if(line[0]=='c'){
-   char fname[128];if(sscanf(line+1,"%127s",fname)==1)dkpc_export_csv(&x,view,n,base_us,fname);
-   else{printf("CSV filename: ");fflush(stdout);if(fgets(fname,sizeof(fname),stdin)){char *nl=strchr(fname,'\n');if(nl)*nl=0;dkpc_export_csv(&x,view,n,base_us,fname);}}
-  }
-  else if(line[0]=='a'){
-   char fname[128];if(sscanf(line+1,"%127s",fname)==1)dkpc_export_pcapng(path,&x,fname);
-   else{printf("Annotated PCAPNG filename: ");fflush(stdout);if(fgets(fname,sizeof(fname),stdin)){char *nl=strchr(fname,'\n');if(nl)*nl=0;dkpc_export_pcapng(path,&x,fname);}}
-  }
-  else if(line[0]=='t'){
-   printf("Reconstruct: "C_BCYAN"k"C_RESET"=Kernel(FE) "C_BMAGENTA"n"C_RESET"=Normal(F0) or hex bufID: ");fflush(stdout);
-   if(!fgets(line,sizeof(line),stdin))break;
-   if(line[0]=='k')dkpc_reconstruct_fw(&x,0xFE,"Kernel");
-   else if(line[0]=='n')dkpc_reconstruct_fw(&x,0xF0,"Normal firmware");
-   else{unsigned bid=(unsigned)strtoul(line,NULL,16);dkpc_reconstruct_fw(&x,bid&0xFF,"Custom bufID");}
-  }
-  else if(line[0]=='f'&&(line[1]=='\n'||line[1]=='\r'||line[1]==0)){
-   int ops[257];size_t counts[256],m=dkpc_menu(&x,ops,counts),j;char *end;unsigned long choice;
-   puts(C_HDR"SELECT SCSI COMMAND"C_RESET);for(j=0;j<m;j++){printf("%zu: ",j+1);dkpc_menu_row(ops[j],ops[j]<0?x.n:counts[ops[j]]);}
-   printf("Choose (Enter cancels): ");fflush(stdout);if(!fgets(line,sizeof(line),stdin))break;
-   choice=strtoul(line,&end,10);if(choice&&choice<=m&&strspn(end," \t\r\n")==strlen(end)){opcode=ops[choice-1];failed=0;goto rebuild;}
-  }
-  else if(line[0]=='f'){char arg[16];if(sscanf(line+1,"%15s",arg)==1){if(!strcmp(arg,"all")){opcode=-1;goto rebuild;}if(strlen(arg)<=2&&strspn(arg,"0123456789abcdefABCDEF")==strlen(arg)){opcode=(int)strtoul(arg,NULL,16);goto rebuild;}}}
- }
- free(view);dkpc_free_index(&x);return 0;
+
+    /* Fallback line-mode browser */
+    printf(C_HDR "PCAP Explorer PASS 012" C_RESET " (read-only): %s\n", path);
+    {
+        int    ops[257];
+        size_t counts[256], m = dkpc_menu(&x, ops, counts), j;
+        puts("All captured command types:");
+        for (j = 0; j < m; j++)
+            dkpc_menu_row(ops[j], ops[j] < 0 ? x.n : counts[ops[j]]);
+    }
+
+rebuild:
+    n  = 0;
+    at = 0;
+    for (i = 0; i < x.n; i++) {
+        int failed = 0;   /* local — recomputed each rebuild */
+        (void)failed;
+        if ((opcode < 0 || x.v[i].tx.cdb[0] == (unsigned)opcode))
+            view[n++] = i;
+    }
+
+    for (;;) {
+        size_t start = at / 12 * 12;
+        printf("\n" C_HDR "===" C_RESET " " C_CYAN "%zu" C_RESET "/"
+               C_DIM "%zu" C_RESET " | opcode ", n, x.n);
+        if (opcode < 0)
+            printf(C_BWHITE "ALL" C_RESET);
+        else
+            printf("%s%02X" C_RESET, dkpc_op_color((unsigned)opcode), opcode);
+        printf(" " C_HDR "===" C_RESET "\n");
+
+        for (i = start; i < n && i - start < 12; i++) {
+            dkpc_record *r = &x.v[view[i]];
+            printf("%c %5zu ", i == at ? '>' : ' ', i + 1);
+            dkpc_emit(stdout, &r->tx, -1, r->status, r->residue, r->end,
+                      0, base_us);
+        }
+
+        printf(C_HINT "n/p | ]/[ page | d detail | g# | f filter |"
+               " e errors | z analysis | c csv | a pcapng | t fw | q quit"
+               C_RESET "\n> ");
+        fflush(stdout);
+
+        if (!fgets(line, sizeof(line), stdin) || line[0] == 'q')
+            break;
+
+        if      (line[0] == 'n' && at + 1 < n) at++;
+        else if (line[0] == 'p' && at)         at--;
+        else if (line[0] == ']' && start + 12 < n) at = start + 12;
+        else if (line[0] == '[' && start >= 12)    at = start - 12;
+
+        else if ((line[0] == 'd' && (line[1] == '\n' || line[1] == 0))
+                 || line[0] == '\n') {
+            if (n) {
+                dkpc_record *r = &x.v[view[at]];
+                dkpc_emit(stdout, &r->tx, -1, r->status, r->residue, r->end,
+                          1, base_us);
+                printf(C_HINT "h=HEX s=save payload Enter=return" C_RESET ": ");
+                fflush(stdout);
+                if (!fgets(line, sizeof(line), stdin)) break;
+                if      (line[0] == 'h') dkpc_workspace(r);
+                else if (line[0] == 's') dkpc_save_payload(r);
+            }
+        }
+
+        else if (line[0] == 'g') {
+            char         *end;
+            unsigned long v = strtoul(line + 1, &end, 10);
+            if (v && v <= n) at = (size_t)v - 1;
+        }
+
+        else if (line[0] == 'z') {
+            dkpc_analyze(&x, base_us);
+        }
+
+        else if (line[0] == 'c') {
+            char fname[128];
+            if (sscanf(line + 1, "%127s", fname) == 1)
+                dkpc_export_csv(&x, view, n, base_us, fname);
+            else {
+                printf("CSV filename: ");
+                fflush(stdout);
+                if (fgets(fname, sizeof(fname), stdin)) {
+                    char *nl = strchr(fname, '\n');
+                    if (nl) *nl = 0;
+                    dkpc_export_csv(&x, view, n, base_us, fname);
+                }
+            }
+        }
+
+        else if (line[0] == 'a') {
+            char fname[128];
+            if (sscanf(line + 1, "%127s", fname) == 1)
+                dkpc_export_pcapng(path, &x, fname);
+            else {
+                printf("Annotated PCAPNG filename: ");
+                fflush(stdout);
+                if (fgets(fname, sizeof(fname), stdin)) {
+                    char *nl = strchr(fname, '\n');
+                    if (nl) *nl = 0;
+                    dkpc_export_pcapng(path, &x, fname);
+                }
+            }
+        }
+
+        else if (line[0] == 't') {
+            printf("Reconstruct: "
+                   C_BCYAN "k" C_RESET "=Kernel(FE)  "
+                   C_BMAGENTA "n" C_RESET "=Normal(F0)  or hex bufID: ");
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) break;
+            if      (line[0] == 'k') dkpc_reconstruct_fw(&x, 0xFE, "Kernel");
+            else if (line[0] == 'n') dkpc_reconstruct_fw(&x, 0xF0, "Normal firmware");
+            else {
+                unsigned bid = (unsigned)strtoul(line, NULL, 16);
+                dkpc_reconstruct_fw(&x, bid & 0xFF, "Custom bufID");
+            }
+        }
+
+        else if (line[0] == 'f' && (line[1] == '\n' || line[1] == '\r'
+                                    || line[1] == 0)) {
+            int    ops[257];
+            size_t counts[256], m = dkpc_menu(&x, ops, counts), j;
+            char  *end;
+            unsigned long choice;
+            puts(C_HDR "SELECT SCSI COMMAND" C_RESET);
+            for (j = 0; j < m; j++) {
+                printf("%zu: ", j + 1);
+                dkpc_menu_row(ops[j], ops[j] < 0 ? x.n : counts[ops[j]]);
+            }
+            printf("Choose (Enter cancels): ");
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) break;
+            choice = strtoul(line, &end, 10);
+            if (choice && choice <= m
+                    && strspn(end, " \t\r\n") == strlen(end)) {
+                opcode = ops[choice - 1];
+                goto rebuild;
+            }
+        }
+
+        else if (line[0] == 'f') {
+            char arg[16];
+            if (sscanf(line + 1, "%15s", arg) == 1) {
+                if (!strcmp(arg, "all")) {
+                    opcode = -1;
+                    goto rebuild;
+                }
+                if (strlen(arg) <= 2
+                        && strspn(arg, "0123456789abcdefABCDEF") == strlen(arg)) {
+                    opcode = (int)strtoul(arg, NULL, 16);
+                    goto rebuild;
+                }
+            }
+        }
+    }
+
+    free(view);
+    dkpc_free_index(&x);
+    return 0;
 }
+
 #endif /* DRIVEKIT_PCAP_H */

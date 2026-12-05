@@ -2254,7 +2254,22 @@ static int dkpc_fw_decrypt(const unsigned char *data, size_t data_n,
  * If the payload is not a recognised firmware blob the raw bytes are
  * disassembled directly (useful for WB trigger payloads, etc.).
  */
-static void dkpc_disasm_view(const unsigned char *data, size_t data_n,
+/*
+ * dkpc_disasm_view — interactive H8S/2600 disassembler viewer.
+ *
+ * tx: the dkpc_tx for context (CDB + payload).  May be NULL for
+ *     raw byte ranges (e.g. from the cursor HEX editor).
+ * data / data_n: the bytes to show (normally tx->full / tx->full_n).
+ * base_addr: load address hint (usually 0 unless known).
+ *
+ * When tx is non-NULL and the SCSI opcode is WRITE BUFFER (0x3B) in
+ * mode=07 (download microcode with offset), the WB offset from the CDB
+ * is used to identify which region of the kernel firmware envelope this
+ * chunk covers (header / key block / encrypted body) and label it in
+ * the banner rather than attempting a full decrypt of a partial chunk.
+ */
+static void dkpc_disasm_view(const dkpc_tx *tx,
+                              const unsigned char *data, size_t data_n,
                               uint32_t base_addr)
 {
     unsigned char *plain = NULL;
@@ -2267,9 +2282,44 @@ static void dkpc_disasm_view(const unsigned char *data, size_t data_n,
     char mnem[64];
     size_t off = 0;
     unsigned row = 0;
+    /* WB chunk context (from CDB when available) */
+    int      is_wb_chunk = 0;
+    unsigned wb_bufid    = 0;
+    uint32_t wb_offset   = 0;
+    size_t   wb_len      = 0;
+    const char *chunk_region = NULL; /* set when chunk is in a known region */
 
-    /* Try firmware decryption */
-    fw_type = dkpc_fw_decrypt(data, data_n, &plain, &plain_n, &disp_base, &info);
+    /* Decode WB CDB if present */
+    if (tx && tx->clen >= 10 && tx->cdb[0] == 0x3B) {
+        unsigned mode = tx->cdb[1] & 0x1F;
+        if (mode == 0x07) {   /* download microcode with offsets */
+            is_wb_chunk = 1;
+            wb_bufid    = tx->cdb[2];
+            wb_offset   = dkpc_be24(tx->cdb + 3);
+            wb_len      = ((size_t)tx->cdb[6] << 16)
+                        | ((size_t)tx->cdb[7] <<  8)
+                        |  (size_t)tx->cdb[8];
+            /* Identify region within the Pioneer kernel fw envelope */
+            if (wb_bufid == 0xFE) {
+                if      (wb_offset < 0x200)
+                    chunk_region = "kernel header (512 B, plaintext)";
+                else if (wb_offset < 0x1200)
+                    chunk_region = "kernel key block (4 KB, NOT code)";
+                else
+                    chunk_region = "kernel body (encrypted — press I on full blob)";
+            } else if (wb_bufid == 0xF0) {
+                if (wb_offset == 0)
+                    chunk_region = "normal fw start (may include SNSK header)";
+                else
+                    chunk_region = "normal fw body chunk";
+            }
+        }
+    }
+
+    /* Only attempt full firmware decryption on the first chunk (offset 0)
+       or when we have no CDB context — partial chunks cannot be decrypted. */
+    if (!is_wb_chunk || wb_offset == 0)
+        fw_type = dkpc_fw_decrypt(data, data_n, &plain, &plain_n, &disp_base, &info);
 
     dis_buf = (fw_type > 0 && plain) ? plain : data;
     dis_n   = (fw_type > 0 && plain) ? plain_n : data_n;
@@ -2315,6 +2365,28 @@ static void dkpc_disasm_view(const unsigned char *data, size_t data_n,
         printf(C_HDR "║  " C_RESET C_WHITE "Cipher   : " C_RESET C_DIM
                "ror32(ct ^ key, key & 31)  key@0x200 16384-DW " C_RESET
                C_HDR " ║\n" C_RESET);
+    } else if (is_wb_chunk) {
+        /* Single WB chunk — cannot decrypt without the full blob */
+        const char *bufname = wb_bufid == 0xFE ? "Kernel (0xFE)"
+                            : wb_bufid == 0xF0 ? "Normal (0xF0)" : "?";
+        printf(C_HDR "║  " C_BYELLOW "H8S/2600  WB CHUNK  bufID=0x%02X  %-13s" C_RESET
+               C_HDR "         ║\n" C_RESET, wb_bufid, bufname);
+        printf(C_HDR "╠══════════════════════════════════════════════════════════╣\n" C_RESET);
+        printf(C_HDR "║  " C_RESET C_WHITE "WB offset: " C_RESET C_CYAN "0x%06X" C_RESET
+               C_WHITE "   Chunk len: " C_RESET C_CYAN "%zu bytes" C_RESET
+               C_HDR "                ║\n" C_RESET,
+               (unsigned)wb_offset, wb_len ? wb_len : data_n);
+        if (chunk_region)
+            printf(C_HDR "║  " C_RESET C_WHITE "Region   : " C_RESET "%s%s" C_RESET
+                   C_HDR "                   ║\n" C_RESET,
+                   /* colour by whether this is actual code or not */
+                   (wb_offset >= 0x1200 || wb_bufid == 0xF0) ? C_DIM : C_BRED,
+                   chunk_region);
+        if (wb_offset >= 0x1200 || wb_bufid == 0xF0)
+            printf(C_HDR "║  " C_RESET C_DIM
+                   "  Tip: use Fw>Reconstruct (T key) then I on full blob" C_RESET
+                   C_HDR "   ║\n" C_RESET);
+        printf(C_HDR "╠══════════════════════════════════════════════════════════╣\n" C_RESET);
     } else {
         printf(C_HDR "║  " C_DIM "H8S/2600  RAW PAYLOAD  (no firmware envelope detected)" C_RESET
                C_HDR " ║\n" C_RESET);
@@ -2615,7 +2687,7 @@ static void dkpc_cursor_workspace(const dkpc_record *r)
         /* Disassemble current payload */
         if (k == 'i' || k == 'I') {
             if (len > 0 && p) {
-                dkpc_disasm_view(p, len, 0);
+                dkpc_disasm_view(&r->tx, p, len, 0);
                 printf(C_HINT "(press any key to return)" C_RESET " ");
                 fflush(stdout);
                 dkpc_key();
@@ -3077,9 +3149,9 @@ rebuild:
                 if (dk == 's' || dk == 'S') { dkpc_save_payload(rec);     break; }
                 if (dk == 'i' || dk == 'I') {
                     if (rec->tx.full && rec->tx.full_n)
-                        dkpc_disasm_view(rec->tx.full, rec->tx.full_n, 0);
+                        dkpc_disasm_view(&rec->tx, rec->tx.full, rec->tx.full_n, 0);
                     else if (rec->tx.used)
-                        dkpc_disasm_view(rec->tx.preview, rec->tx.used, 0);
+                        dkpc_disasm_view(&rec->tx, rec->tx.preview, rec->tx.used, 0);
                     break;
                 }
             } while (dk != 27 && dk != 13 && dk != 331);
@@ -3263,9 +3335,9 @@ rebuild:
                 else if (line[0] == 's') dkpc_save_payload(r);
                 else if (line[0] == 'i') {
                     if (r->tx.full && r->tx.full_n)
-                        dkpc_disasm_view(r->tx.full, r->tx.full_n, 0);
+                        dkpc_disasm_view(&r->tx, r->tx.full, r->tx.full_n, 0);
                     else if (r->tx.used)
-                        dkpc_disasm_view(r->tx.preview, r->tx.used, 0);
+                        dkpc_disasm_view(&r->tx, r->tx.preview, r->tx.used, 0);
                 }
             }
         }

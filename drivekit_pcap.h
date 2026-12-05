@@ -1,8 +1,12 @@
 #ifndef DRIVEKIT_PCAP_H
 #define DRIVEKIT_PCAP_H
 /*
- * drivekit_pcap.h  —  Pass 012: offline PCAPNG / USBPcap / Bulk-Only Transport
+ * drivekit_pcap.h  —  Pass 013: offline PCAPNG / USBPcap / Bulk-Only Transport
  * MIT licence.
+ *
+ * New in Pass 013:
+ *   - H8S/2600 disassembler: press I in detail view or cursor HEX editor to
+ *     disassemble the payload as H8S/2600 machine code (Pioneer drive firmware).
  *
  * New in Pass 012:
  *   - Analysis  : timeline histogram (opcodes/100ms), gap detector, dup-tag detector
@@ -1442,6 +1446,817 @@ static void dkpc_menu_row(int op, size_t count)
                dkpc_op_color((unsigned)op), op, dkpc_name((unsigned)op), count);
 }
 
+/* ── H8S/2600 disassembler ───────────────────────────────────────────────── */
+/*
+ * Disassembles one H8S/2600 instruction from buf[0..remain-1].
+ * Writes a human-readable string to out (at most outsz bytes).
+ * Returns the number of bytes consumed, or 0 on unknown/truncated.
+ *
+ * Register naming convention:
+ *   8-bit  Rn  : R0H..R7H (n=0..7) / R0L..R7L (n=8..F)
+ *   16-bit Rn  : R0..R7
+ *   32-bit ERn : ER0..ER7
+ */
+static int dkpc_h8s_disasm(const unsigned char *buf, size_t remain,
+                             char *out, size_t outsz)
+{
+    /* ── helpers ─────────────────────────────────────────────────────────── */
+#define H8_BYTE(n)   ((size_t)(n) < remain ? (unsigned)(buf[(n)]) : 0xFFu)
+#define H8_HI(n)     (H8_BYTE(n) >> 4)
+#define H8_LO(n)     (H8_BYTE(n) & 0xF)
+#define H8_W16(o)    ((unsigned)(H8_BYTE(o)<<8)|H8_BYTE((o)+1))
+#define H8_W32(o)    (((uint32_t)H8_BYTE(o)<<24)|((uint32_t)H8_BYTE((o)+1)<<16)\
+                      |((uint32_t)H8_BYTE((o)+2)<<8)|(uint32_t)H8_BYTE((o)+3))
+#define H8_S8(v)     ((int)(signed char)(v))
+#define H8_S16(v)    ((int)(short)(v))
+#define SNPF(...)    snprintf(out, outsz, __VA_ARGS__)
+
+    /* 8-bit register name (nibble 0-F) */
+    static const char * const rn8[16] = {
+        "R0H","R1H","R2H","R3H","R4H","R5H","R6H","R7H",
+        "R0L","R1L","R2L","R3L","R4L","R5L","R6L","R7L"
+    };
+    /* 16-bit register name (nibble 0-7) */
+    static const char * const rn16[8] = {
+        "R0","R1","R2","R3","R4","R5","R6","R7"
+    };
+    /* 32-bit register name (nibble 0-7) */
+    static const char * const rn32[8] = {
+        "ER0","ER1","ER2","ER3","ER4","ER5","ER6","ER7"
+    };
+    /* Bcc condition name (nibble 0-F) */
+    static const char * const bcc[16] = {
+        "BRA","BRN","BHI","BLS","BCC","BCS","BNE","BEQ",
+        "BVC","BVS","BPL","BMI","BGE","BLT","BGT","BLE"
+    };
+
+    unsigned b0, b1, b2, b3;
+    unsigned lo, rs, rd, ers, erd;
+
+    if (remain < 2) { SNPF("?"); return 0; }
+
+    b0 = H8_BYTE(0); b1 = H8_BYTE(1);
+    lo = b0 & 0xF;
+
+    switch (b0) {
+
+    /* ── 0x00: NOP ───────────────────────────────────────────────────────── */
+    case 0x00:
+        if (b1 == 0x00) { SNPF("NOP"); return 2; }
+        break;
+
+    /* ── 0x01: prefix for extended instructions ──────────────────────────── */
+    case 0x01:
+        if (remain < 4) break;
+        b2 = H8_BYTE(2); b3 = H8_BYTE(3);
+        /* 0x0100  MOV.L / PUSH.L / POP.L prefix */
+        if (b1 == 0x00) {
+            /* POP.L ERn:  01 00 6D 7n */
+            if (b2 == 0x6D && (b3 >> 4) == 0x7) {
+                SNPF("POP.L   %s", rn32[b3 & 0x7]); return 4; }
+            /* PUSH.L ERn: 01 00 6D Fn */
+            if (b2 == 0x6D && (b3 >> 4) == 0xF) {
+                SNPF("PUSH.L  %s", rn32[b3 & 0x7]); return 4; }
+            /* MOV.L @ERs,ERd: 01 00 69 0s 0d (need 5 bytes) */
+            if (b2 == 0x69 && remain >= 5) {
+                ers = H8_LO(3); erd = H8_LO(4);
+                if (H8_HI(3) == 0 && H8_HI(4) == 0) {
+                    SNPF("MOV.L   @%s, %s", rn32[ers&7], rn32[erd&7]);
+                    return 5; }
+            }
+            /* MOV.L ERs,@ERd: 01 00 69 8s 0d (need 5 bytes) */
+            if (b2 == 0x69 && remain >= 5) {
+                ers = H8_LO(3); erd = H8_LO(4);
+                if (H8_HI(3) == 0x8 && H8_HI(4) == 0) {
+                    SNPF("MOV.L   %s, @%s", rn32[ers&7], rn32[erd&7]);
+                    return 5; }
+            }
+        }
+        /* 0x01C0: MULXS */
+        if (b1 == 0xC0) {
+            if (b2 == 0x50) { /* MULXS.B Rs,Rd */
+                SNPF("MULXS.B %s, %s", rn16[b3>>4], rn16[b3&0xF]); return 4; }
+            if (b2 == 0x52) { /* MULXS.W Rs,ERd */
+                SNPF("MULXS.W %s, %s", rn16[b3>>4], rn32[b3&0x7]); return 4; }
+        }
+        /* 0x01D0: DIVXS */
+        if (b1 == 0xD0) {
+            if (b2 == 0x51) {
+                SNPF("DIVXS.B %s, %s", rn16[b3>>4], rn16[b3&0xF]); return 4; }
+            if (b2 == 0x53) {
+                SNPF("DIVXS.W %s, %s", rn16[b3>>4], rn32[b3&0x7]); return 4; }
+        }
+        /* 0x0180: SLEEP */
+        if (b1 == 0x80 && b2 == 0x00) { SNPF("SLEEP"); return 2; }
+        /* 0x0140: LDC/STC EXR prefix */
+        if (b1 == 0x40 && b2 == 0x41) {
+            if (b3 == 0x07 && remain >= 5) {
+                SNPF("LDC.B   #0x%02X, EXR", H8_BYTE(4)); return 5; }
+            if (b3 == 0x06 && remain >= 5) {
+                SNPF("ANDC    #0x%02X, EXR", H8_BYTE(4)); return 5; }
+        }
+        break;
+
+    /* ── 0x02: STC.B CCR,Rd ─────────────────────────────────────────────── */
+    case 0x02:
+        rd = b1 & 0xF;
+        if ((b1 >> 4) == 0x0) { SNPF("STC.B   CCR, %s", rn8[rd]); return 2; }
+        if ((b1 >> 4) == 0x1) { SNPF("STC.B   EXR, %s", rn8[rd]); return 2; }
+        break;
+
+    /* ── 0x03: LDC.B Rs,CCR / LDC.B Rs,EXR ─────────────────────────────── */
+    case 0x03:
+        rs = b1 & 0xF;
+        if ((b1 >> 4) == 0x0) { SNPF("LDC.B   %s, CCR", rn8[rs]); return 2; }
+        if ((b1 >> 4) == 0x1) { SNPF("LDC.B   %s, EXR", rn8[rs]); return 2; }
+        break;
+
+    /* ── 0x04: ORC #imm, CCR ─────────────────────────────────────────────── */
+    case 0x04: SNPF("ORC     #0x%02X, CCR", b1); return 2;
+
+    /* ── 0x06: ANDC #imm, CCR ───────────────────────────────────────────── */
+    case 0x06: SNPF("ANDC    #0x%02X, CCR", b1); return 2;
+
+    /* ── 0x07: LDC.B #imm, CCR ──────────────────────────────────────────── */
+    case 0x07: SNPF("LDC.B   #0x%02X, CCR", b1); return 2;
+
+    /* ── ADD.B Rs,Rd  (0x08) ─────────────────────────────────────────────── */
+    case 0x08:
+        SNPF("ADD.B   %s, %s", rn8[b1>>4], rn8[b1&0xF]); return 2;
+
+    /* ── ADD.W Rs,Rd  (0x09) ─────────────────────────────────────────────── */
+    case 0x09:
+        SNPF("ADD.W   %s, %s", rn16[b1>>4], rn16[b1&0x7]); return 2;
+
+    /* ── 0x0A: INC.B / ADD.L ─────────────────────────────────────────────── */
+    case 0x0A:
+        rd = b1 & 0xF; rs = (b1>>4) & 0xF;
+        if (rs == 0x0) { SNPF("INC.B   %s", rn8[rd]); return 2; }
+        /* ADD.L ERs,ERd: 0A 1 ers 0 erd — b1 = 0x1? */
+        if (rs == 0x1) { SNPF("ADD.L   %s, %s", rn32[rd&7], rn32[b1&7]); return 2; }
+        break;
+
+    /* ── 0x0B: ADDS / INC.W / INC.L ─────────────────────────────────────── */
+    case 0x0B:
+        rd = b1 & 0xF;
+        if (b1 == 0x00 || (b1 & 0xF0) == 0x00)
+            { SNPF("ADDS    #1, %s",  rn32[rd&7]); return 2; }
+        if ((b1 & 0xF0) == 0x80)
+            { SNPF("ADDS    #2, %s",  rn32[rd&7]); return 2; }
+        if ((b1 & 0xF0) == 0x90)
+            { SNPF("ADDS    #4, %s",  rn32[rd&7]); return 2; }
+        if ((b1 & 0xF0) == 0x50)
+            { SNPF("INC.W   #1, %s",  rn16[rd&7]); return 2; }
+        if ((b1 & 0xF0) == 0xD0)
+            { SNPF("INC.W   #2, %s",  rn16[rd&7]); return 2; }
+        if ((b1 & 0xF0) == 0x70 && remain >= 3) {
+            SNPF("INC.L   #1, %s",  rn32[H8_LO(2)&7]); return 3; }
+        if ((b1 & 0xF0) == 0xF0 && remain >= 3) {
+            SNPF("INC.L   #2, %s",  rn32[H8_LO(2)&7]); return 3; }
+        break;
+
+    /* ── 0x0C: MOV.B Rs,Rd ───────────────────────────────────────────────── */
+    case 0x0C:
+        SNPF("MOV.B   %s, %s", rn8[b1>>4], rn8[b1&0xF]); return 2;
+
+    /* ── 0x0D: MOV.W Rs,Rd ───────────────────────────────────────────────── */
+    case 0x0D:
+        SNPF("MOV.W   %s, %s", rn16[b1>>4], rn16[b1&0x7]); return 2;
+
+    /* ── 0x0E: ADDX Rs,Rd ────────────────────────────────────────────────── */
+    case 0x0E:
+        SNPF("ADDX    %s, %s", rn8[b1>>4], rn8[b1&0xF]); return 2;
+
+    /* ── 0x0F: DAA / MOV.L ERs,ERd ─────────────────────────────────────── */
+    case 0x0F:
+        if ((b1 >> 4) == 0x0) { SNPF("DAA     %s", rn8[b1&0xF]); return 2; }
+        if ((b1 >> 4) == 0x1 && remain >= 3)
+            { SNPF("MOV.L   %s, %s", rn32[H8_LO(1)&7], rn32[H8_LO(2)&7]); return 3; }
+        break;
+
+    /* ── 0x10..0x13: shifts ─────────────────────────────────────────────── */
+    case 0x10: /* SHLL */
+        rd = b1 & 0xF;
+        if ((b1>>4)==0x0) { SNPF("SHLL.B  %s", rn8[rd]);    return 2; }
+        if ((b1>>4)==0x1) { SNPF("SHLL.W  %s", rn16[rd&7]); return 2; }
+        if ((b1>>4)==0x4) { SNPF("SHLL.B  #2, %s", rn8[rd]);    return 2; }
+        if ((b1>>4)==0x5) { SNPF("SHLL.W  #2, %s", rn16[rd&7]); return 2; }
+        if ((b1>>4)==0x3 && remain>=3) { SNPF("SHLL.L  %s", rn32[H8_LO(2)&7]); return 3; }
+        if ((b1>>4)==0x7 && remain>=3) { SNPF("SHLL.L  #2, %s", rn32[H8_LO(2)&7]); return 3; }
+        break;
+    case 0x11: /* SHLR */
+        rd = b1 & 0xF;
+        if ((b1>>4)==0x0) { SNPF("SHLR.B  %s", rn8[rd]);    return 2; }
+        if ((b1>>4)==0x1) { SNPF("SHLR.W  %s", rn16[rd&7]); return 2; }
+        if ((b1>>4)==0x4) { SNPF("SHLR.B  #2, %s", rn8[rd]);    return 2; }
+        if ((b1>>4)==0x5) { SNPF("SHLR.W  #2, %s", rn16[rd&7]); return 2; }
+        if ((b1>>4)==0x3 && remain>=3) { SNPF("SHLR.L  %s", rn32[H8_LO(2)&7]); return 3; }
+        if ((b1>>4)==0x7 && remain>=3) { SNPF("SHLR.L  #2, %s", rn32[H8_LO(2)&7]); return 3; }
+        break;
+    case 0x12: /* ROTXL / ROTL */
+        rd = b1 & 0xF;
+        if ((b1>>4)==0x0) { SNPF("ROTXL.B %s", rn8[rd]);    return 2; }
+        if ((b1>>4)==0x1) { SNPF("ROTXL.W %s", rn16[rd&7]); return 2; }
+        if ((b1>>4)==0x8) { SNPF("ROTL.B  %s", rn8[rd]);    return 2; }
+        if ((b1>>4)==0x9) { SNPF("ROTL.W  %s", rn16[rd&7]); return 2; }
+        if (((b1>>4)==0x3||(b1>>4)==0xB) && remain>=3)
+            { SNPF("%s.L  %s", (b1>>4)==0x3?"ROTXL":"ROTL", rn32[H8_LO(2)&7]); return 3; }
+        break;
+    case 0x13: /* ROTXR / ROTR */
+        rd = b1 & 0xF;
+        if ((b1>>4)==0x0) { SNPF("ROTXR.B %s", rn8[rd]);    return 2; }
+        if ((b1>>4)==0x1) { SNPF("ROTXR.W %s", rn16[rd&7]); return 2; }
+        if ((b1>>4)==0x8) { SNPF("ROTR.B  %s", rn8[rd]);    return 2; }
+        if ((b1>>4)==0x9) { SNPF("ROTR.W  %s", rn16[rd&7]); return 2; }
+        if (((b1>>4)==0x3||(b1>>4)==0xB) && remain>=3)
+            { SNPF("%s.L  %s", (b1>>4)==0x3?"ROTXR":"ROTR", rn32[H8_LO(2)&7]); return 3; }
+        break;
+
+    /* ── 0x14/0x15/0x16: OR/XOR/AND byte reg ───────────────────────────── */
+    case 0x14: SNPF("OR.B    %s, %s", rn8[b1>>4], rn8[b1&0xF]); return 2;
+    case 0x15: SNPF("XOR.B   %s, %s", rn8[b1>>4], rn8[b1&0xF]); return 2;
+    case 0x16: SNPF("AND.B   %s, %s", rn8[b1>>4], rn8[b1&0xF]); return 2;
+
+    /* ── 0x17: NOT/NEG/EXTS/EXTU/SHAL/SHAR ─────────────────────────────── */
+    case 0x17:
+        rd = b1 & 0xF;
+        if ((b1>>4)==0x0) { SNPF("NOT.B   %s", rn8[rd]);     return 2; }
+        if ((b1>>4)==0x1) { SNPF("NOT.W   %s", rn16[rd&7]);  return 2; }
+        if ((b1>>4)==0x8) { SNPF("NEG.B   %s", rn8[rd]);     return 2; }
+        if ((b1>>4)==0x9) { SNPF("NEG.W   %s", rn16[rd&7]);  return 2; }
+        if ((b1>>4)==0xD) { SNPF("EXTS.W  %s", rn16[rd&7]);  return 2; }
+        if ((b1>>4)==0x5) { SNPF("EXTU.W  %s", rn16[rd&7]);  return 2; }
+        if (remain>=3) {
+            if ((b1>>4)==0x3) { SNPF("NOT.L   %s", rn32[H8_LO(2)&7]); return 3; }
+            if ((b1>>4)==0xB) { SNPF("NEG.L   %s", rn32[H8_LO(2)&7]); return 3; }
+            if ((b1>>4)==0xF) { SNPF("EXTS.L  %s", rn32[H8_LO(2)&7]); return 3; }
+            if ((b1>>4)==0x7) { SNPF("EXTU.L  %s", rn32[H8_LO(2)&7]); return 3; }
+        }
+        break;
+
+    /* ── 0x18/0x19: SUB.B / SUB.W ──────────────────────────────────────── */
+    case 0x18: SNPF("SUB.B   %s, %s", rn8[b1>>4], rn8[b1&0xF]);     return 2;
+    case 0x19: SNPF("SUB.W   %s, %s", rn16[b1>>4], rn16[b1&0x7]);   return 2;
+
+    /* ── 0x1A: DEC.B / SUB.L ───────────────────────────────────────────── */
+    case 0x1A:
+        rd = b1 & 0xF;
+        if ((b1>>4)==0x0) { SNPF("DEC.B   %s", rn8[rd]);    return 2; }
+        if ((b1>>4)==0x1) { SNPF("SUB.L   %s, %s", rn32[rd&7], rn32[b1&7]); return 2; }
+        break;
+
+    /* ── 0x1B: DEC.W / DEC.L ───────────────────────────────────────────── */
+    case 0x1B:
+        rd = b1 & 0xF;
+        if ((b1>>4)==0x5) { SNPF("DEC.W   #1, %s", rn16[rd&7]); return 2; }
+        if ((b1>>4)==0xD) { SNPF("DEC.W   #2, %s", rn16[rd&7]); return 2; }
+        if ((b1>>4)==0x7 && remain>=3) { SNPF("DEC.L   #1, %s", rn32[H8_LO(2)&7]); return 3; }
+        if ((b1>>4)==0xF && remain>=3) { SNPF("DEC.L   #2, %s", rn32[H8_LO(2)&7]); return 3; }
+        break;
+
+    /* ── 0x1C/0x1D/0x1F: CMP ───────────────────────────────────────────── */
+    case 0x1C: SNPF("CMP.B   %s, %s", rn8[b1>>4], rn8[b1&0xF]);    return 2;
+    case 0x1D: SNPF("CMP.W   %s, %s", rn16[b1>>4], rn16[b1&0x7]);  return 2;
+    case 0x1F:
+        if ((b1>>4)==0x0) { SNPF("DAS     %s", rn8[b1&0xF]); return 2; }
+        if ((b1>>4)==0x1 && remain>=3)
+            { SNPF("CMP.L   %s, %s", rn32[H8_LO(1)&7], rn32[H8_LO(2)&7]); return 3; }
+        break;
+
+    /* ── 0x1E: SUBX Rs,Rd ───────────────────────────────────────────────── */
+    case 0x1E: SNPF("SUBX    %s, %s", rn8[b1>>4], rn8[b1&0xF]); return 2;
+
+    /* ── 0x20..0x2F: MOV.B @aa:8,Rd ─────────────────────────────────────── */
+    case 0x20: case 0x21: case 0x22: case 0x23:
+    case 0x24: case 0x25: case 0x26: case 0x27:
+    case 0x28: case 0x29: case 0x2A: case 0x2B:
+    case 0x2C: case 0x2D: case 0x2E: case 0x2F:
+        SNPF("MOV.B   @0x%02X:8, %s", b1, rn8[lo]); return 2;
+
+    /* ── 0x30..0x3F: MOV.B Rs,@aa:8 ─────────────────────────────────────── */
+    case 0x30: case 0x31: case 0x32: case 0x33:
+    case 0x34: case 0x35: case 0x36: case 0x37:
+    case 0x38: case 0x39: case 0x3A: case 0x3B:
+    case 0x3C: case 0x3D: case 0x3E: case 0x3F:
+        SNPF("MOV.B   %s, @0x%02X:8", rn8[lo], b1); return 2;
+
+    /* ── 0x40..0x4F: Bcc d:8 ─────────────────────────────────────────────── */
+    case 0x40: case 0x41: case 0x42: case 0x43:
+    case 0x44: case 0x45: case 0x46: case 0x47:
+    case 0x48: case 0x49: case 0x4A: case 0x4B:
+    case 0x4C: case 0x4D: case 0x4E: case 0x4F:
+        SNPF("%-6s  %+d", bcc[lo], H8_S8(b1)); return 2;
+
+    /* ── 0x50..0x5F: MUL/DIV/JMP/JSR/RTS/RTE/BSR/TRAPA ─────────────────── */
+    case 0x50: SNPF("MULXU.B %s, %s", rn8[b1>>4], rn16[b1&0x7]); return 2;
+    case 0x51: SNPF("DIVXU.B %s, %s", rn8[b1>>4], rn16[b1&0x7]); return 2;
+    case 0x52:
+        if (remain>=3) { SNPF("MULXU.W %s, %s", rn16[b1>>4], rn32[H8_LO(2)&7]); return 3; }
+        break;
+    case 0x53:
+        if (remain>=3) { SNPF("DIVXU.W %s, %s", rn16[b1>>4], rn32[H8_LO(2)&7]); return 3; }
+        break;
+    case 0x54: SNPF("RTS"); return 2;
+    case 0x55: SNPF("BSR     %+d", H8_S8(b1)); return 2;
+    case 0x56: SNPF("RTE"); return 2;
+    case 0x57: SNPF("TRAPA   #%u", (b1>>4)&3); return 2;
+    case 0x58: /* Bcc d:16 — 58 cc 0 0 disp16 */
+        if (remain>=4) {
+            unsigned cc2 = b1>>4;
+            int disp16   = H8_S16(H8_W16(2));
+            SNPF("%-6s  %+d", bcc[cc2], disp16); return 4; }
+        break;
+    case 0x59: SNPF("JMP     @%s", rn32[b1&0x7]); return 2;
+    case 0x5A:
+        if (remain>=4) { SNPF("JMP     @0x%06X:24", (H8_BYTE(1)<<16)|(H8_BYTE(2)<<8)|H8_BYTE(3)); return 4; }
+        break;
+    case 0x5B: SNPF("JMP     @@0x%02X:8", b1); return 2;
+    case 0x5C:
+        if (remain>=4) { SNPF("BSR     %+d", H8_S16(H8_W16(2))); return 4; }
+        break;
+    case 0x5D: SNPF("JSR     @%s", rn32[b1&0x7]); return 2;
+    case 0x5E:
+        if (remain>=4) { SNPF("JSR     @0x%06X:24", (H8_BYTE(1)<<16)|(H8_BYTE(2)<<8)|H8_BYTE(3)); return 4; }
+        break;
+    case 0x5F: SNPF("JSR     @@0x%02X:8", b1); return 2;
+
+    /* ── 0x60..0x6F: MOV indirect / BSET/BCLR reg ───────────────────────── */
+    case 0x60: /* BSET Rn,Rd */
+        SNPF("BSET    %s, %s", rn8[b1>>4], rn8[b1&0xF]); return 2;
+    case 0x61: /* BNOT Rn,Rd */
+        SNPF("BNOT    %s, %s", rn8[b1>>4], rn8[b1&0xF]); return 2;
+    case 0x62: /* BCLR Rn,Rd */
+        SNPF("BCLR    %s, %s", rn8[b1>>4], rn8[b1&0xF]); return 2;
+    case 0x63: /* BTST Rn,Rd */
+        SNPF("BTST    %s, %s", rn8[b1>>4], rn8[b1&0xF]); return 2;
+    case 0x64: SNPF("OR.W    %s, %s", rn16[b1>>4], rn16[b1&0x7]); return 2;
+    case 0x65: SNPF("XOR.W   %s, %s", rn16[b1>>4], rn16[b1&0x7]); return 2;
+    case 0x66: SNPF("AND.W   %s, %s", rn16[b1>>4], rn16[b1&0x7]); return 2;
+    case 0x67: /* BST/BIST #imm:3,Rd */
+        rd = b1 & 0xF;
+        if ((b1>>4) < 8) { SNPF("BST     #%u, %s", (b1>>4)&7, rn8[rd]); return 2; }
+        else              { SNPF("BIST    #%u, %s", (b1>>4)&7, rn8[rd]); return 2; }
+    case 0x68: /* MOV.B @ERs,Rd / MOV.B Rs,@ERd */
+        ers = (b1>>4)&0x7; rd = b1&0xF;
+        if ((b1>>4) < 8) { SNPF("MOV.B   @%s, %s",  rn32[ers],  rn8[rd]);  return 2; }
+        else              { SNPF("MOV.B   %s, @%s",  rn8[rd],    rn32[ers]); return 2; }
+    case 0x69: /* MOV.W @ERs,Rd / MOV.W Rs,@ERd */
+        ers = (b1>>4)&0x7; rd = b1&0x7;
+        if ((b1>>4) < 8) { SNPF("MOV.W   @%s, %s",   rn32[ers], rn16[rd]); return 2; }
+        else              { SNPF("MOV.W   %s, @%s",   rn16[rd],  rn32[ers]); return 2; }
+    case 0x6A: /* MOV @aa:16 / @aa:32 abs */
+        if (remain>=4) {
+            unsigned abs16 = H8_W16(2);
+            if      (b1 == 0x00) { SNPF("MOV.B   @0x%04X:16, %s", abs16, rn8[0]);  return 4; }
+            else if ((b1>>4)==0x0) { SNPF("MOV.B   @0x%04X:16, %s", abs16, rn8[b1&0xF]); return 4; }
+            else if ((b1>>4)==0x8) { SNPF("MOV.B   %s, @0x%04X:16", rn8[b1&0xF], abs16); return 4; }
+        }
+        break;
+    case 0x6B: /* MOV.W @aa:16 / @aa:32 abs */
+        if (remain>=4) {
+            unsigned abs16 = H8_W16(2);
+            if      ((b1>>4)==0x0) { SNPF("MOV.W   @0x%04X:16, %s", abs16, rn16[b1&0x7]); return 4; }
+            else if ((b1>>4)==0x8) { SNPF("MOV.W   %s, @0x%04X:16", rn16[b1&0x7], abs16); return 4; }
+        }
+        break;
+    case 0x6C: /* MOV.B post-inc / pre-dec */
+        ers = (b1>>4)&0x7; rd = b1&0xF;
+        if ((b1>>4) < 8) { SNPF("MOV.B   @%s+, %s",  rn32[ers], rn8[rd]);  return 2; }
+        else              { SNPF("MOV.B   %s, @-%s",  rn8[rd],   rn32[ers]); return 2; }
+    case 0x6D: /* MOV.W post-inc / pre-dec; POP.W / PUSH.W */
+        if ((b1>>4)==0x7) { SNPF("POP.W   %s", rn16[b1&0x7]); return 2; }
+        if ((b1>>4)==0xF) { SNPF("PUSH.W  %s", rn16[b1&0x7]); return 2; }
+        ers = (b1>>4)&0x7; rd = b1&0x7;
+        if ((b1>>4) < 8) { SNPF("MOV.W   @%s+, %s",  rn32[ers], rn16[rd]);  return 2; }
+        else              { SNPF("MOV.W   %s, @-%s",  rn16[rd],  rn32[ers]); return 2; }
+    case 0x6E: /* MOV.B @(d:16,ERs) */
+        if (remain>=4) {
+            int d16 = H8_S16(H8_W16(2));
+            ers = (b1>>4)&0x7; rd = b1&0xF;
+            if ((b1>>4) < 8) { SNPF("MOV.B   @(0x%04X:16,%s), %s", (unsigned)d16, rn32[ers], rn8[rd]); return 4; }
+            else              { SNPF("MOV.B   %s, @(0x%04X:16,%s)", rn8[rd], (unsigned)d16, rn32[ers]); return 4; }
+        }
+        break;
+    case 0x6F: /* MOV.W @(d:16,ERs) */
+        if (remain>=4) {
+            int d16 = H8_S16(H8_W16(2));
+            ers = (b1>>4)&0x7; rd = b1&0x7;
+            if ((b1>>4) < 8) { SNPF("MOV.W   @(0x%04X:16,%s), %s", (unsigned)d16, rn32[ers], rn16[rd]); return 4; }
+            else              { SNPF("MOV.W   %s, @(0x%04X:16,%s)", rn16[rd], (unsigned)d16, rn32[ers]); return 4; }
+        }
+        break;
+
+    /* ── 0x70..0x77: BSET/BCLR/BNOT/BTST/BOR/BIOR/BXOR/BIXOR #imm ──────── */
+    case 0x70: rd = b1&0xF;
+        SNPF("BSET    #%u, %s", (b1>>4)&7, rn8[rd]); return 2;
+    case 0x71: rd = b1&0xF;
+        SNPF("BNOT    #%u, %s", (b1>>4)&7, rn8[rd]); return 2;
+    case 0x72: rd = b1&0xF;
+        SNPF("BCLR    #%u, %s", (b1>>4)&7, rn8[rd]); return 2;
+    case 0x73: rd = b1&0xF;
+        SNPF("BTST    #%u, %s", (b1>>4)&7, rn8[rd]); return 2;
+    case 0x74: rd = b1&0xF;
+        if ((b1>>4)<8) { SNPF("BOR     #%u, %s", (b1>>4)&7, rn8[rd]); }
+        else           { SNPF("BIOR    #%u, %s", (b1>>4)&7, rn8[rd]); }
+        return 2;
+    case 0x75: rd = b1&0xF;
+        if ((b1>>4)<8) { SNPF("BXOR    #%u, %s", (b1>>4)&7, rn8[rd]); }
+        else           { SNPF("BIXOR   #%u, %s", (b1>>4)&7, rn8[rd]); }
+        return 2;
+    case 0x76: rd = b1&0xF;
+        if ((b1>>4)<8) { SNPF("BAND    #%u, %s", (b1>>4)&7, rn8[rd]); }
+        else           { SNPF("BIAND   #%u, %s", (b1>>4)&7, rn8[rd]); }
+        return 2;
+    case 0x77: rd = b1&0xF;
+        if ((b1>>4)<8) { SNPF("BLD     #%u, %s", (b1>>4)&7, rn8[rd]); }
+        else           { SNPF("BILD    #%u, %s", (b1>>4)&7, rn8[rd]); }
+        return 2;
+
+    /* ── 0x79: ADD/SUB/CMP/AND/OR/XOR imm16 ─────────────────────────────── */
+    case 0x79:
+        if (remain<4) break;
+        rd  = b1 & 0xF;
+        { unsigned imm16 = H8_W16(2);
+          switch (b1>>4) {
+          case 0x0: SNPF("MOV.W   #0x%04X, %s",  imm16, rn16[rd&7]); return 4;
+          case 0x1: SNPF("ADD.W   #0x%04X, %s",  imm16, rn16[rd&7]); return 4;
+          case 0x2: SNPF("CMP.W   #0x%04X, %s",  imm16, rn16[rd&7]); return 4;
+          case 0x3: SNPF("SUB.W   #0x%04X, %s",  imm16, rn16[rd&7]); return 4;
+          case 0x4: SNPF("OR.W    #0x%04X, %s",  imm16, rn16[rd&7]); return 4;
+          case 0x5: SNPF("XOR.W   #0x%04X, %s",  imm16, rn16[rd&7]); return 4;
+          case 0x6: SNPF("AND.W   #0x%04X, %s",  imm16, rn16[rd&7]); return 4;
+          } }
+        break;
+
+    /* ── 0x7A: MOV/ADD/CMP/SUB/AND/OR/XOR imm32 ──────────────────────────── */
+    case 0x7A:
+        if (remain<6) break;
+        erd = b1 & 0x7;
+        { uint32_t imm32 = H8_W32(2);
+          switch (b1>>4) {
+          case 0x0: SNPF("MOV.L   #0x%08X, %s", (unsigned)imm32, rn32[erd]); return 6;
+          case 0x1: SNPF("ADD.L   #0x%08X, %s", (unsigned)imm32, rn32[erd]); return 6;
+          case 0x2: SNPF("CMP.L   #0x%08X, %s", (unsigned)imm32, rn32[erd]); return 6;
+          case 0x3: SNPF("SUB.L   #0x%08X, %s", (unsigned)imm32, rn32[erd]); return 6;
+          case 0x4: SNPF("OR.L    #0x%08X, %s", (unsigned)imm32, rn32[erd]); return 6;
+          case 0x5: SNPF("XOR.L   #0x%08X, %s", (unsigned)imm32, rn32[erd]); return 6;
+          case 0x6: SNPF("AND.L   #0x%08X, %s", (unsigned)imm32, rn32[erd]); return 6;
+          } }
+        break;
+
+    /* ── 0x7C/0x7E: bit ops @ERn / @aa:8 ────────────────────────────────── */
+    case 0x7C: case 0x7E:
+        /* These are 2-word bit-op instructions; the second word encodes the op */
+        if (remain>=4) {
+            const char *bop;
+            unsigned bitn;
+            b2 = H8_BYTE(2); b3 = H8_BYTE(3);
+            bop  = NULL;
+            bitn = (b3>>4)&7;
+            switch (b2) {
+            case 0x60: bop="BSET"; break; case 0x61: bop="BNOT"; break;
+            case 0x62: bop="BCLR"; break; case 0x63: bop="BTST"; break;
+            case 0x70: bop="BSET"; break; case 0x71: bop="BNOT"; break;
+            case 0x72: bop="BCLR"; break; case 0x73: bop="BTST"; break;
+            case 0x74: bop="BOR";  break; case 0x75: bop="BXOR"; break;
+            case 0x76: bop="BAND"; break; case 0x77: bop="BLD";  break;
+            case 0x67: bop="BST";  break;
+            }
+            if (bop) {
+                if (b0==0x7C)
+                    SNPF("%-6s  #%u, @%s", bop, bitn, rn32[b1&7]);
+                else
+                    SNPF("%-6s  #%u, @0x%02X:8", bop, bitn, b1);
+                return 4;
+            }
+        }
+        break;
+
+    /* ── 0x7B: EEPMOV ───────────────────────────────────────────────────── */
+    case 0x7B:
+        if (b1==0x5C && remain>=4 && H8_BYTE(2)==0x59 && H8_BYTE(3)==0x8F)
+            { SNPF("EEPMOV.B"); return 4; }
+        if (b1==0xD4 && remain>=4 && H8_BYTE(2)==0x59 && H8_BYTE(3)==0x8F)
+            { SNPF("EEPMOV.W"); return 4; }
+        break;
+
+    /* ── 0x80..0x8F: ADD.B #imm, Rd ─────────────────────────────────────── */
+    case 0x80: case 0x81: case 0x82: case 0x83:
+    case 0x84: case 0x85: case 0x86: case 0x87:
+    case 0x88: case 0x89: case 0x8A: case 0x8B:
+    case 0x8C: case 0x8D: case 0x8E: case 0x8F:
+        SNPF("ADD.B   #0x%02X, %s", b1, rn8[lo]); return 2;
+
+    /* ── 0x90..0x9F: ADDX #imm, Rd ──────────────────────────────────────── */
+    case 0x90: case 0x91: case 0x92: case 0x93:
+    case 0x94: case 0x95: case 0x96: case 0x97:
+    case 0x98: case 0x99: case 0x9A: case 0x9B:
+    case 0x9C: case 0x9D: case 0x9E: case 0x9F:
+        SNPF("ADDX    #0x%02X, %s", b1, rn8[lo]); return 2;
+
+    /* ── 0xA0..0xAF: CMP.B #imm, Rd ─────────────────────────────────────── */
+    case 0xA0: case 0xA1: case 0xA2: case 0xA3:
+    case 0xA4: case 0xA5: case 0xA6: case 0xA7:
+    case 0xA8: case 0xA9: case 0xAA: case 0xAB:
+    case 0xAC: case 0xAD: case 0xAE: case 0xAF:
+        SNPF("CMP.B   #0x%02X, %s", b1, rn8[lo]); return 2;
+
+    /* ── 0xB0..0xBF: SUBX #imm, Rd ──────────────────────────────────────── */
+    case 0xB0: case 0xB1: case 0xB2: case 0xB3:
+    case 0xB4: case 0xB5: case 0xB6: case 0xB7:
+    case 0xB8: case 0xB9: case 0xBA: case 0xBB:
+    case 0xBC: case 0xBD: case 0xBE: case 0xBF:
+        SNPF("SUBX    #0x%02X, %s", b1, rn8[lo]); return 2;
+
+    /* ── 0xC0..0xCF: OR.B #imm, Rd ──────────────────────────────────────── */
+    case 0xC0: case 0xC1: case 0xC2: case 0xC3:
+    case 0xC4: case 0xC5: case 0xC6: case 0xC7:
+    case 0xC8: case 0xC9: case 0xCA: case 0xCB:
+    case 0xCC: case 0xCD: case 0xCE: case 0xCF:
+        SNPF("OR.B    #0x%02X, %s", b1, rn8[lo]); return 2;
+
+    /* ── 0xD0..0xDF: XOR.B #imm, Rd ─────────────────────────────────────── */
+    case 0xD0: case 0xD1: case 0xD2: case 0xD3:
+    case 0xD4: case 0xD5: case 0xD6: case 0xD7:
+    case 0xD8: case 0xD9: case 0xDA: case 0xDB:
+    case 0xDC: case 0xDD: case 0xDE: case 0xDF:
+        SNPF("XOR.B   #0x%02X, %s", b1, rn8[lo]); return 2;
+
+    /* ── 0xE0..0xEF: AND.B #imm, Rd ─────────────────────────────────────── */
+    case 0xE0: case 0xE1: case 0xE2: case 0xE3:
+    case 0xE4: case 0xE5: case 0xE6: case 0xE7:
+    case 0xE8: case 0xE9: case 0xEA: case 0xEB:
+    case 0xEC: case 0xED: case 0xEE: case 0xEF:
+        SNPF("AND.B   #0x%02X, %s", b1, rn8[lo]); return 2;
+
+    /* ── 0xF0..0xFF: MOV.B #imm, Rd ─────────────────────────────────────── */
+    case 0xF0: case 0xF1: case 0xF2: case 0xF3:
+    case 0xF4: case 0xF5: case 0xF6: case 0xF7:
+    case 0xF8: case 0xF9: case 0xFA: case 0xFB:
+    case 0xFC: case 0xFD: case 0xFE: case 0xFF:
+        SNPF("MOV.B   #0x%02X, %s", b1, rn8[lo]); return 2;
+
+    default: break;
+    }
+
+    /* Unknown / unhandled */
+    SNPF(".data   0x%02X 0x%02X", b0, b1);
+    return 2;   /* advance 2 bytes so we don't loop forever */
+
+#undef H8_BYTE
+#undef H8_HI
+#undef H8_LO
+#undef H8_W16
+#undef H8_W32
+#undef H8_S8
+#undef H8_S16
+#undef SNPF
+}
+
+/* ── Pioneer firmware decryption helpers ────────────────────────────────── */
+/*
+ * Kernel firmware (bufID=0xFE):
+ *   Layout:  [0x000..0x1FF]  = 512-byte header
+ *            [0x200..0x11FF] = 4096-byte key block (1024 × DWORD, little-endian)
+ *            [0x1200..]      = 65536-byte ciphertext body
+ *
+ *   Cipher:  plain[i] = ror32(ct[i] ^ key[i % 1024], key[i%1024] & 31)
+ *   Output:  65536 bytes of H8S plaintext code.
+ *
+ * Normal firmware (bufID=0xF0):
+ *   Layout probed via magic at bytes [4..7]:
+ *     "SNSK" (0x534E534B) → v1.04 standard
+ *       key_start = 4, ct_start = key_start + 16384*4 = 0x10004
+ *     "SNSK" at offset 0 of extended header → v1.06+
+ *       key_start = 0x200, ct_start = 0x200 + 16384*4 = 0x10200
+ *   Same cipher but key stride = 16384 DWORDs.
+ *
+ * Returns 1 on success, 0 if the blob doesn't match the expected layout.
+ * Caller must free *plain_out on success.
+ */
+
+/* right-rotate 32-bit value — redeclared locally so the header is standalone */
+static uint32_t dkpc_ror32(uint32_t v, int n)
+{
+    n &= 31;
+    return n ? ((v >> n) | (v << (32 - n))) : v;
+}
+
+/* Decrypt a kernel firmware body (key_bytes = 4096 bytes, ct_bytes = 65536 bytes) */
+static void dkpc_kf_decrypt(const unsigned char *key_bytes,
+                             const unsigned char *ct_bytes,
+                             unsigned char *plain)
+{
+    uint32_t i;
+    for (i = 0; i < 65536 / 4; i++) {
+        uint32_t ki = i % 1024;
+        uint32_t k  = (uint32_t)key_bytes[ki*4]
+                    | ((uint32_t)key_bytes[ki*4+1] <<  8)
+                    | ((uint32_t)key_bytes[ki*4+2] << 16)
+                    | ((uint32_t)key_bytes[ki*4+3] << 24);
+        uint32_t ct = (uint32_t)ct_bytes[i*4]
+                    | ((uint32_t)ct_bytes[i*4+1] <<  8)
+                    | ((uint32_t)ct_bytes[i*4+2] << 16)
+                    | ((uint32_t)ct_bytes[i*4+3] << 24);
+        uint32_t pt = dkpc_ror32(ct ^ k, (int)(k & 31));
+        plain[i*4]   = (unsigned char)(pt);
+        plain[i*4+1] = (unsigned char)(pt >>  8);
+        plain[i*4+2] = (unsigned char)(pt >> 16);
+        plain[i*4+3] = (unsigned char)(pt >> 24);
+    }
+}
+
+/* Decrypt a normal firmware body (key_bytes = 65536 bytes, ct_bytes = payload) */
+static void dkpc_nf_decrypt(const unsigned char *key_bytes,
+                             const unsigned char *ct_bytes,
+                             size_t ct_dwords,
+                             unsigned char *plain)
+{
+    uint32_t i;
+    for (i = 0; i < (uint32_t)ct_dwords; i++) {
+        uint32_t ki = i % 16384;
+        uint32_t k  = (uint32_t)key_bytes[ki*4]
+                    | ((uint32_t)key_bytes[ki*4+1] <<  8)
+                    | ((uint32_t)key_bytes[ki*4+2] << 16)
+                    | ((uint32_t)key_bytes[ki*4+3] << 24);
+        uint32_t ct = (uint32_t)ct_bytes[i*4]
+                    | ((uint32_t)ct_bytes[i*4+1] <<  8)
+                    | ((uint32_t)ct_bytes[i*4+2] << 16)
+                    | ((uint32_t)ct_bytes[i*4+3] << 24);
+        uint32_t pt = dkpc_ror32(ct ^ k, (int)(k & 31));
+        plain[i*4]   = (unsigned char)(pt);
+        plain[i*4+1] = (unsigned char)(pt >>  8);
+        plain[i*4+2] = (unsigned char)(pt >> 16);
+        plain[i*4+3] = (unsigned char)(pt >> 24);
+    }
+}
+
+/*
+ * dkpc_fw_decrypt — detect firmware type, decrypt, and return plaintext.
+ *
+ * Returns:
+ *   0  = not a recognised firmware blob; caller should disassemble raw
+ *   1  = kernel firmware decrypted into *out_buf (65536 bytes)
+ *   2  = normal firmware decrypted into *out_buf (variable length)
+ *
+ * On return 1 or 2, *out_len and *out_base are set.
+ * Caller must free(*out_buf).
+ */
+static int dkpc_fw_decrypt(const unsigned char *data, size_t data_n,
+                            unsigned char **out_buf, size_t *out_len,
+                            uint32_t *out_base)
+{
+    *out_buf  = NULL;
+    *out_len  = 0;
+    *out_base = 0;
+
+    /* ── Kernel firmware: needs at least header(0x200) + key(0x1000) + ct(0x10000) */
+    if (data_n >= 0x200 + 0x1000 + 0x10000) {
+        /* Heuristic: key block must look like random data (not all-00 / all-FF).
+           Quick check: first and last DWORD of key block differ. */
+        const unsigned char *kb = data + 0x200;
+        uint32_t k0 = (uint32_t)kb[0]|(uint32_t)kb[1]<<8|(uint32_t)kb[2]<<16|(uint32_t)kb[3]<<24;
+        uint32_t k1 = (uint32_t)kb[0xFFC]|(uint32_t)kb[0xFFD]<<8
+                    |(uint32_t)kb[0xFFE]<<16|(uint32_t)kb[0xFFF]<<24;
+        if (k0 != 0 && k0 != 0xFFFFFFFFu && k0 != k1) {
+            unsigned char *plain = (unsigned char *)malloc(0x10000);
+            if (!plain) return 0;
+            dkpc_kf_decrypt(data + 0x200, data + 0x1200, plain);
+            *out_buf  = plain;
+            *out_len  = 0x10000;
+            *out_base = 0;
+            return 1;
+        }
+    }
+
+    /* ── Normal firmware v1.04: magic "SNSK" at byte offset 4 ───────────── */
+    if (data_n >= 4 + 4 && data[4]=='S' && data[5]=='N' && data[6]=='S' && data[7]=='K') {
+        size_t key_start = 4;
+        size_t ct_start  = key_start + 16384 * 4;  /* 0x10004 */
+        if (data_n > ct_start + 4) {
+            size_t ct_dwords = (data_n - ct_start) / 4;
+            size_t ct_bytes  = ct_dwords * 4;
+            unsigned char *plain = (unsigned char *)malloc(ct_bytes);
+            if (!plain) return 0;
+            dkpc_nf_decrypt(data + key_start, data + ct_start, ct_dwords, plain);
+            *out_buf  = plain;
+            *out_len  = ct_bytes;
+            *out_base = 0;
+            return 2;
+        }
+    }
+
+    /* ── Normal firmware v1.06+: magic "SNSK" at byte offset 0 of inner hdr */
+    if (data_n >= 4 && data[0]=='S' && data[1]=='N' && data[2]=='S' && data[3]=='K') {
+        size_t key_start = 0x200;
+        size_t ct_start  = key_start + 16384 * 4;  /* 0x10200 */
+        if (data_n > ct_start + 4) {
+            size_t ct_dwords = (data_n - ct_start) / 4;
+            size_t ct_bytes  = ct_dwords * 4;
+            unsigned char *plain = (unsigned char *)malloc(ct_bytes);
+            if (!plain) return 0;
+            dkpc_nf_decrypt(data + key_start, data + ct_start, ct_dwords, plain);
+            *out_buf  = plain;
+            *out_len  = ct_bytes;
+            *out_base = 0;
+            return 2;
+        }
+    }
+
+    return 0;  /* raw / unrecognised */
+}
+
+/* ── H8S/2600 disassembly viewer ─────────────────────────────────────────── */
+/*
+ * Auto-detects Pioneer firmware encryption (kernel/normal), decrypts,
+ * then paginates through the plaintext showing hex + disassembly.
+ *
+ * If the payload is not a recognised firmware blob the raw bytes are
+ * disassembled directly (useful for WB trigger payloads, etc.).
+ */
+static void dkpc_disasm_view(const unsigned char *data, size_t data_n,
+                              uint32_t base_addr)
+{
+    unsigned char *plain = NULL;
+    size_t         plain_n = 0;
+    uint32_t       disp_base = base_addr;
+    int            fw_type = 0;
+    const unsigned char *dis_buf;
+    size_t         dis_n;
+    char mnem[64];
+    size_t off = 0;
+    unsigned row = 0;
+
+    /* Try firmware decryption */
+    fw_type = dkpc_fw_decrypt(data, data_n, &plain, &plain_n, &disp_base);
+
+    dis_buf = (fw_type > 0 && plain) ? plain : data;
+    dis_n   = (fw_type > 0 && plain) ? plain_n : data_n;
+
+    printf(C_HDR "\n=== H8S/2600 DISASSEMBLY ===" C_RESET);
+    if (fw_type == 1)
+        printf("  " C_BGREEN "[kernel firmware — decrypted]" C_RESET);
+    else if (fw_type == 2)
+        printf("  " C_BMAGENTA "[normal firmware — decrypted]" C_RESET);
+    else
+        printf("  " C_DIM "[raw payload]" C_RESET);
+    printf("  base=0x%06X  %zu bytes\n\n"
+           C_DIM "  ADDR    BYTES              INSTRUCTION" C_RESET "\n",
+           (unsigned)disp_base, dis_n);
+
+    while (off < dis_n) {
+        int    nbytes, j;
+        size_t remain = dis_n - off;
+
+        nbytes = dkpc_h8s_disasm(dis_buf + off, remain, mnem, sizeof(mnem));
+        if (nbytes < 1) nbytes = 1;
+        if ((size_t)nbytes > remain) nbytes = (int)remain;
+
+        /* Address */
+        printf("  " C_CYAN "%06X" C_RESET "  ", (unsigned)(disp_base + off));
+
+        /* Raw bytes (up to 6, padded) */
+        for (j = 0; j < nbytes && j < 6; j++)
+            printf("%s%02X " C_RESET,
+                   nbytes <= 2 ? C_DIM : (nbytes <= 4 ? C_WHITE : C_BWHITE),
+                   dis_buf[off + (size_t)j]);
+        for (j = nbytes; j < 6; j++)
+            printf("   ");
+
+        /* Mnemonic — colour by class */
+        {
+            const char *col = C_WHITE;
+            if      (mnem[0]=='B' || mnem[0]=='J' || mnem[0]=='R') col = C_BYELLOW;
+            else if (mnem[0]=='M' && mnem[1]=='O')                  col = C_BCYAN;
+            else if (mnem[0]=='P')                                   col = C_BMAGENTA;
+            else if (mnem[0]=='.' || mnem[0]=='?')                  col = C_DIM;
+            printf(" %s%s" C_RESET "\n", col, mnem);
+        }
+
+        off += (size_t)nbytes;
+        row++;
+
+        /* Pagination */
+        if (row % 36 == 0 && off < dis_n) {
+#ifdef _WIN32
+            printf(C_HINT "--- more (any key / q=quit) ---" C_RESET " ");
+            fflush(stdout);
+            { int k = _getch(); if (k == 'q' || k == 'Q') goto done; }
+#else
+            printf(C_HINT "--- more (Enter / q=quit) ---" C_RESET " ");
+            fflush(stdout);
+            { char lbuf[4];
+              if (!fgets(lbuf, (int)sizeof(lbuf), stdin)) goto done;
+              if (lbuf[0] == 'q' || lbuf[0] == 'Q') goto done; }
+#endif
+        }
+    }
+done:
+    printf("\n" C_DIM "(%u instructions decoded, %zu bytes)" C_RESET "\n",
+           row, dis_n);
+    if (plain) free(plain);
+}
+
 /* ── HEX workspace (line-mode) ───────────────────────────────────────────── */
 static void dkpc_workspace(const dkpc_record *r)
 {
@@ -1662,13 +2477,24 @@ static void dkpc_cursor_workspace(const dkpc_record *r)
             dkpc_fields(stdout, c, r->tx.clen);
 
         puts(C_HINT "Arrows | PgUp/Dn | Home/End | Tab switch |"
-             " 0-9 A-F edit | U undo | Y redo | / search | S save | Esc exit"
+             " 0-9 A-F edit | U undo | Y redo | / search | S save | I disasm | Esc exit"
              C_RESET);
         fflush(stdout);
 
         k = dkpc_key();
         if (k == 27)
             break;
+
+        /* Disassemble current payload */
+        if (k == 'i' || k == 'I') {
+            if (len > 0 && p) {
+                dkpc_disasm_view(p, len, 0);
+                printf(C_HINT "(press any key to return)" C_RESET " ");
+                fflush(stdout);
+                dkpc_key();
+            }
+            continue;
+        }
 
         /* Tab: switch CDB / payload */
         if (k == 9) { part = !part; nibble = 0; continue; }
@@ -2115,13 +2941,20 @@ rebuild:
             dkpc_emit(stdout, &rec->tx, -1,
                       rec->status, rec->residue, rec->end, 1, base_us);
             puts(C_HINT "H: cursor HEX | X: workspace | S: save payload"
-                 " | Left/Esc/Enter: return" C_RESET);
+                 " | I: disassemble | Left/Esc/Enter: return" C_RESET);
             fflush(stdout);
             do {
                 dk = dkpc_key();
                 if (dk == 'h' || dk == 'H') { dkpc_cursor_workspace(rec); break; }
                 if (dk == 'x' || dk == 'X') { dkpc_workspace(rec);        break; }
                 if (dk == 's' || dk == 'S') { dkpc_save_payload(rec);     break; }
+                if (dk == 'i' || dk == 'I') {
+                    if (rec->tx.full && rec->tx.full_n)
+                        dkpc_disasm_view(rec->tx.full, rec->tx.full_n, 0);
+                    else if (rec->tx.used)
+                        dkpc_disasm_view(rec->tx.preview, rec->tx.used, 0);
+                    break;
+                }
             } while (dk != 27 && dk != 13 && dk != 331);
         }
 
@@ -2296,11 +3129,17 @@ rebuild:
                 dkpc_record *r = &x.v[view[at]];
                 dkpc_emit(stdout, &r->tx, -1, r->status, r->residue, r->end,
                           1, base_us);
-                printf(C_HINT "h=HEX s=save payload Enter=return" C_RESET ": ");
+                printf(C_HINT "h=HEX s=save payload i=disasm Enter=return" C_RESET ": ");
                 fflush(stdout);
                 if (!fgets(line, sizeof(line), stdin)) break;
                 if      (line[0] == 'h') dkpc_workspace(r);
                 else if (line[0] == 's') dkpc_save_payload(r);
+                else if (line[0] == 'i') {
+                    if (r->tx.full && r->tx.full_n)
+                        dkpc_disasm_view(r->tx.full, r->tx.full_n, 0);
+                    else if (r->tx.used)
+                        dkpc_disasm_view(r->tx.preview, r->tx.used, 0);
+                }
             }
         }
 

@@ -2091,6 +2091,26 @@ static void dkpc_nf_decrypt(const unsigned char *key_bytes,
     }
 }
 
+/* Info extracted from a Pioneer firmware header for display. */
+typedef struct {
+    char platform[12];  /* e.g. "S8D3"            — from hdr[0x10] */
+    char kernel_id[8];  /* e.g. "1051"            — from hdr[0x18] */
+    char build_ver[16]; /* e.g. "1.04" or "1.051" — text in header */
+    unsigned char gen_marker; /* body[0xFE] after decrypt (kernel only) */
+    unsigned char layout_byte;/* plaintext[0x28]  (normal only)         */
+    int has_gen;        /* 1 if gen_marker is valid */
+    int has_layout;     /* 1 if layout_byte is valid */
+} dkpc_fw_info;
+
+/* Extract printable ASCII string from src[0..maxlen-1] into dst (NUL terminated). */
+static void dkpc_fw_str(char *dst, const unsigned char *src, size_t maxlen)
+{
+    size_t i;
+    for (i = 0; i < maxlen && src[i] >= 0x20 && src[i] < 0x7F; i++)
+        dst[i] = (char)src[i];
+    dst[i] = '\0';
+}
+
 /*
  * dkpc_fw_decrypt — detect firmware type, decrypt, and return plaintext.
  *
@@ -2099,16 +2119,19 @@ static void dkpc_nf_decrypt(const unsigned char *key_bytes,
  *   1  = kernel firmware decrypted into *out_buf (65536 bytes)
  *   2  = normal firmware decrypted into *out_buf (variable length)
  *
- * On return 1 or 2, *out_len and *out_base are set.
+ * On return 1 or 2, *out_len and *out_base are set.  *info is filled.
  * Caller must free(*out_buf).
  */
 static int dkpc_fw_decrypt(const unsigned char *data, size_t data_n,
                             unsigned char **out_buf, size_t *out_len,
-                            uint32_t *out_base)
+                            uint32_t *out_base, dkpc_fw_info *info)
 {
     *out_buf  = NULL;
     *out_len  = 0;
     *out_base = 0;
+    memset(info, 0, sizeof(*info));
+    info->gen_marker   = 0xFF;
+    info->layout_byte  = 0xFF;
 
     /* ── Kernel firmware: needs at least header(0x200) + key(0x1000) + ct(0x10000) */
     if (data_n >= 0x200 + 0x1000 + 0x10000) {
@@ -2122,6 +2145,25 @@ static int dkpc_fw_decrypt(const unsigned char *data, size_t data_n,
             unsigned char *plain = (unsigned char *)malloc(0x10000);
             if (!plain) return 0;
             dkpc_kf_decrypt(data + 0x200, data + 0x1200, plain);
+            /* Pull header fields from the 512-byte envelope header */
+            dkpc_fw_str(info->platform,  data + 0x10, 8);
+            dkpc_fw_str(info->kernel_id, data + 0x18, 6);
+            /* Generation marker lives at plaintext body offset 0xFE */
+            info->gen_marker = plain[0xFE];
+            info->has_gen    = 1;
+            /* Version string: scan header for "X.XX" numeric pattern */
+            {
+                size_t hi;
+                for (hi = 0; hi + 4 <= 0x10; hi++) {
+                    if (data[hi] >= '0' && data[hi] <= '9' &&
+                        data[hi+1] == '.' &&
+                        data[hi+2] >= '0' && data[hi+2] <= '9' &&
+                        data[hi+3] >= '0' && data[hi+3] <= '9') {
+                        dkpc_fw_str(info->build_ver, data + hi, 8);
+                        break;
+                    }
+                }
+            }
             *out_buf  = plain;
             *out_len  = 0x10000;
             *out_base = 0;
@@ -2139,6 +2181,26 @@ static int dkpc_fw_decrypt(const unsigned char *data, size_t data_n,
             unsigned char *plain = (unsigned char *)malloc(ct_bytes);
             if (!plain) return 0;
             dkpc_nf_decrypt(data + key_start, data + ct_start, ct_dwords, plain);
+            /* Header fields are in the first 4 bytes (before SNSK) */
+            dkpc_fw_str(info->platform,  data,      4);
+            /* Layout discriminator at plaintext offset 0x28 */
+            if (ct_bytes > 0x28) {
+                info->layout_byte = plain[0x28];
+                info->has_layout  = 1;
+            }
+            /* Version: scan plaintext start for "X.XX" */
+            {
+                size_t vi;
+                for (vi = 0; vi + 4 <= 16 && vi + 4 <= ct_bytes; vi++) {
+                    if (plain[vi] >= '0' && plain[vi] <= '9' &&
+                        plain[vi+1] == '.' &&
+                        plain[vi+2] >= '0' && plain[vi+2] <= '9' &&
+                        plain[vi+3] >= '0' && plain[vi+3] <= '9') {
+                        dkpc_fw_str(info->build_ver, plain + vi, 8);
+                        break;
+                    }
+                }
+            }
             *out_buf  = plain;
             *out_len  = ct_bytes;
             *out_base = 0;
@@ -2156,6 +2218,24 @@ static int dkpc_fw_decrypt(const unsigned char *data, size_t data_n,
             unsigned char *plain = (unsigned char *)malloc(ct_bytes);
             if (!plain) return 0;
             dkpc_nf_decrypt(data + key_start, data + ct_start, ct_dwords, plain);
+            /* Platform string sits after the SNSK magic in the extended header */
+            dkpc_fw_str(info->platform, data + 4, 8);
+            if (ct_bytes > 0x28) {
+                info->layout_byte = plain[0x28];
+                info->has_layout  = 1;
+            }
+            {
+                size_t vi;
+                for (vi = 0; vi + 4 <= 16 && vi + 4 <= ct_bytes; vi++) {
+                    if (plain[vi] >= '0' && plain[vi] <= '9' &&
+                        plain[vi+1] == '.' &&
+                        plain[vi+2] >= '0' && plain[vi+2] <= '9' &&
+                        plain[vi+3] >= '0' && plain[vi+3] <= '9') {
+                        dkpc_fw_str(info->build_ver, plain + vi, 8);
+                        break;
+                    }
+                }
+            }
             *out_buf  = plain;
             *out_len  = ct_bytes;
             *out_base = 0;
@@ -2181,6 +2261,7 @@ static void dkpc_disasm_view(const unsigned char *data, size_t data_n,
     size_t         plain_n = 0;
     uint32_t       disp_base = base_addr;
     int            fw_type = 0;
+    dkpc_fw_info   info;
     const unsigned char *dis_buf;
     size_t         dis_n;
     char mnem[64];
@@ -2188,21 +2269,67 @@ static void dkpc_disasm_view(const unsigned char *data, size_t data_n,
     unsigned row = 0;
 
     /* Try firmware decryption */
-    fw_type = dkpc_fw_decrypt(data, data_n, &plain, &plain_n, &disp_base);
+    fw_type = dkpc_fw_decrypt(data, data_n, &plain, &plain_n, &disp_base, &info);
 
     dis_buf = (fw_type > 0 && plain) ? plain : data;
     dis_n   = (fw_type > 0 && plain) ? plain_n : data_n;
 
-    printf(C_HDR "\n=== H8S/2600 DISASSEMBLY ===" C_RESET);
-    if (fw_type == 1)
-        printf("  " C_BGREEN "[kernel firmware — decrypted]" C_RESET);
-    else if (fw_type == 2)
-        printf("  " C_BMAGENTA "[normal firmware — decrypted]" C_RESET);
-    else
-        printf("  " C_DIM "[raw payload]" C_RESET);
-    printf("  base=0x%06X  %zu bytes\n\n"
-           C_DIM "  ADDR    BYTES              INSTRUCTION" C_RESET "\n",
-           (unsigned)disp_base, dis_n);
+    /* ── Header banner ───────────────────────────────────────────────────── */
+    printf("\n");
+    printf(C_HDR "╔══════════════════════════════════════════════════════════╗\n" C_RESET);
+
+    if (fw_type == 1) {
+        printf(C_HDR "║  " C_BGREEN "H8S/2600  KERNEL FIRMWARE  — DECRYPTED" C_RESET
+               C_HDR "                  ║\n" C_RESET);
+        printf(C_HDR "╠══════════════════════════════════════════════════════════╣\n" C_RESET);
+        printf(C_HDR "║  " C_RESET C_WHITE "Platform : " C_RESET C_BCYAN  "%-8s"  C_RESET
+               C_HDR "    " C_RESET C_WHITE "Kernel ID: " C_RESET C_BCYAN "%-6s" C_RESET
+               C_HDR "                ║\n" C_RESET,
+               info.platform[0] ? info.platform : "?",
+               info.kernel_id[0] ? info.kernel_id : "?");
+        printf(C_HDR "║  " C_RESET C_WHITE "Version  : " C_RESET C_BYELLOW "%-8s" C_RESET
+               C_HDR "    " C_RESET C_WHITE "Gen mark : " C_RESET C_BYELLOW "0x%02X" C_RESET
+               C_HDR "                  ║\n" C_RESET,
+               info.build_ver[0] ? info.build_ver : "?",
+               info.has_gen ? (unsigned)info.gen_marker : 0xFFu);
+        printf(C_HDR "║  " C_RESET C_WHITE "Cipher   : " C_RESET C_DIM
+               "ror32(ct ^ key, key & 31)  key@0x200 ct@0x1200" C_RESET
+               C_HDR "  ║\n" C_RESET);
+    } else if (fw_type == 2) {
+        printf(C_HDR "║  " C_BMAGENTA "H8S/2600  NORMAL FIRMWARE  — DECRYPTED" C_RESET
+               C_HDR "                  ║\n" C_RESET);
+        printf(C_HDR "╠══════════════════════════════════════════════════════════╣\n" C_RESET);
+        printf(C_HDR "║  " C_RESET C_WHITE "Platform : " C_RESET C_BCYAN "%-8s" C_RESET
+               C_HDR "    " C_RESET C_WHITE "Version  : " C_RESET C_BYELLOW "%-8s" C_RESET
+               C_HDR "            ║\n" C_RESET,
+               info.platform[0] ? info.platform : "?",
+               info.build_ver[0] ? info.build_ver : "?");
+        if (info.has_layout)
+            printf(C_HDR "║  " C_RESET C_WHITE "Layout   : " C_RESET
+                   "%s0x%02X — %s" C_RESET
+                   C_HDR "                              ║\n" C_RESET,
+                   info.layout_byte == 0x01 ? C_BGREEN : C_DIM,
+                   (unsigned)info.layout_byte,
+                   info.layout_byte == 0x01 ? "new (post-cutoff XD)"
+                                            : "old (pre-cutoff / SAT)");
+        printf(C_HDR "║  " C_RESET C_WHITE "Cipher   : " C_RESET C_DIM
+               "ror32(ct ^ key, key & 31)  key@0x200 16384-DW " C_RESET
+               C_HDR " ║\n" C_RESET);
+    } else {
+        printf(C_HDR "║  " C_DIM "H8S/2600  RAW PAYLOAD  (no firmware envelope detected)" C_RESET
+               C_HDR " ║\n" C_RESET);
+        printf(C_HDR "╠══════════════════════════════════════════════════════════╣\n" C_RESET);
+        printf(C_HDR "║  " C_RESET C_DIM "Disassembling bytes as-is — may contain data sections" C_RESET
+               C_HDR "   ║\n" C_RESET);
+    }
+
+    printf(C_HDR "╠══════════════════════════════════════════════════════════╣\n" C_RESET);
+    printf(C_HDR "║  " C_RESET C_WHITE "Base addr: " C_RESET C_CYAN "0x%06X" C_RESET
+           C_WHITE "   Size: " C_RESET C_CYAN "%zu bytes" C_RESET
+           "  (%zu instructions est.)" C_HDR "   ║\n" C_RESET,
+           (unsigned)disp_base, dis_n, dis_n / 2);
+    printf(C_HDR "╚══════════════════════════════════════════════════════════╝\n" C_RESET);
+    printf("\n" C_DIM "  ADDR    BYTES              INSTRUCTION" C_RESET "\n");
 
     while (off < dis_n) {
         int    nbytes, j;

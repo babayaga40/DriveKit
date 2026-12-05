@@ -2254,6 +2254,27 @@ static int dkpc_fw_decrypt(const unsigned char *data, size_t data_n,
  * If the payload is not a recognised firmware blob the raw bytes are
  * disassembled directly (useful for WB trigger payloads, etc.).
  */
+/* dkpc_clear — erase the terminal and home the cursor.
+   Defined here (before the disassembler) so dkpc_disasm_view can call it;
+   the later #ifdef _WIN32 block re-declares nothing — it only adds dkpc_key. */
+static void dkpc_clear(void)
+{
+#if defined(_WIN32) && !defined(DKPC_NO_WIN32)
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO b;
+    COORD  zero  = {0, 0};
+    DWORD  count, done;
+    if (!GetConsoleScreenBufferInfo(h, &b)) return;
+    count = (DWORD)b.dwSize.X * (DWORD)b.dwSize.Y;
+    FillConsoleOutputCharacterA(h, ' ',            count, zero, &done);
+    FillConsoleOutputAttribute (h, b.wAttributes, count, zero, &done);
+    SetConsoleCursorPosition(h, zero);
+#else
+    printf("\033[2J\033[H");
+    fflush(stdout);
+#endif
+}
+
 /*
  * dkpc_disasm_view — interactive H8S/2600 disassembler viewer.
  *
@@ -2324,8 +2345,8 @@ static void dkpc_disasm_view(const dkpc_tx *tx,
     dis_buf = (fw_type > 0 && plain) ? plain : data;
     dis_n   = (fw_type > 0 && plain) ? plain_n : data_n;
 
-    /* ── Header banner ───────────────────────────────────────────────────── */
-    printf("\n");
+    /* ── Header banner — always starts at the top of a fresh screen ─────── */
+    dkpc_clear();
     printf(C_HDR "╔══════════════════════════════════════════════════════════╗\n" C_RESET);
 
     if (fw_type == 1) {
@@ -2435,8 +2456,8 @@ static void dkpc_disasm_view(const dkpc_tx *tx,
         off += (size_t)nbytes;
         row++;
 
-        /* Pagination */
-        if (row % 36 == 0 && off < dis_n) {
+        /* Pagination — header takes ~10 lines, leave ~28 for instructions */
+        if (row % 28 == 0 && off < dis_n) {
 #ifdef _WIN32
             printf(C_HINT "--- more (any key / q=quit) ---" C_RESET " ");
             fflush(stdout);
@@ -2447,6 +2468,25 @@ static void dkpc_disasm_view(const dkpc_tx *tx,
             { char lbuf[4];
               if (!fgets(lbuf, (int)sizeof(lbuf), stdin)) goto done;
               if (lbuf[0] == 'q' || lbuf[0] == 'Q') goto done; }
+#endif
+            /* Clear and reprint a compact status line so context isn't lost */
+            dkpc_clear();
+            {
+                const char *kind = fw_type==1 ? C_BGREEN  "KERNEL"  C_RESET
+                                 : fw_type==2 ? C_BMAGENTA "NORMAL" C_RESET
+                                 : is_wb_chunk ? C_BYELLOW "WB CHUNK" C_RESET
+                                              : C_DIM "RAW" C_RESET;
+                printf(C_HDR "[ H8S/2600  " C_RESET "%s"
+                       C_HDR "  base=" C_RESET C_CYAN "0x%06X" C_RESET
+                       C_HDR "  addr=" C_RESET C_CYAN "0x%06X" C_RESET
+                       C_HDR "  row=" C_RESET C_WHITE "%u" C_RESET
+                       C_HDR " — q=quit ]" C_RESET "\n"
+                       C_DIM "  ADDR    BYTES              INSTRUCTION" C_RESET "\n",
+                       kind, (unsigned)disp_base,
+                       (unsigned)(disp_base + off), row);
+            }
+#ifdef _WIN32
+            (void)0; /* dummy — _WIN32 block already closed above */
 #endif
         }
     }
@@ -2560,20 +2600,6 @@ static void dkpc_vt_init(void)
     DWORD  mode = 0;
     if (GetConsoleMode(h, &mode))
         SetConsoleMode(h, mode | 0x0004);
-}
-
-static void dkpc_clear(void)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    CONSOLE_SCREEN_BUFFER_INFO b;
-    COORD  zero  = {0, 0};
-    DWORD  count, done;
-    if (!GetConsoleScreenBufferInfo(h, &b))
-        return;
-    count = (DWORD)b.dwSize.X * (DWORD)b.dwSize.Y;
-    FillConsoleOutputCharacterA(h, ' ',            count, zero, &done);
-    FillConsoleOutputAttribute (h, b.wAttributes, count, zero, &done);
-    SetConsoleCursorPosition(h, zero);
 }
 
 static int dkpc_key(void)

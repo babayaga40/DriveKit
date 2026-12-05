@@ -35,6 +35,7 @@ New to DriveKit? See **[USERGUIDE.md](USERGUIDE.md)** for step-by-step flashing 
 - Added **`b0dumpfw`**, a live firmware extractor that streams `0xB0`, carves out Kernel (64 KiB) and Normal (~1.8 MB) at their confirmed offsets, and writes named files (`pioneer_<model>_<kernelID>_<platformID>_<fwrev>_kernel.bin` etc.) plus a sidecar info file.
 - Added **H8S/2600 disassembler** — built-in disassembler for Pioneer drive firmware. Disassembles H8S/2600 machine code extracted from `0xB0` dumps or `decryptkernel` output directly within DriveKit.
 - Added **ASM text editor** — interactive text-mode assembly editor for inspecting and patching H8S/2600 assembly listings. Navigate, search, and edit disassembly output without leaving the terminal.
+- **PCAP Explorer: inline H8S/2600 disassembly** (Pass 010–013) — press `I` on any transaction in the PCAP browser to disassemble its payload as H8S/2600 machine code. Kernel and Normal firmware payloads are automatically decrypted before disassembly using the KernelFront/NormalFront ciphers. Features a full-width metadata banner (platform, kernel ID, build version, generation marker, cipher info), WB chunk region detection (shows whether the payload covers the firmware header, key block, or encrypted body for mid-stream chunks), two-pass branch label tracking (`BEQ L_0042 ; 0x001234` instead of raw offsets with `L_NNNN:` markers printed at every branch target), and paginated output that keeps the banner visible at the top of each screen.
 - Full **b0 command suite confirmed on pre-cutoff BDR-XD06U** (SAT 8B30/ID69/FW 1.11, November 2026): `b0scankey`, `b0key`, and `b0dumpfw` all working. Post-downgrade reflash to native firmware succeeded without issue.
 
 All results are verified on tested hardware; not a claim of universal compatibility.
@@ -961,6 +962,7 @@ Counts depend on the capture. The menu is not a fixed list of supported commands
 | P | Toggle GET EVENT STATUS visibility |
 | E | Toggle non-success filter |
 | H | Open cursor HEX editor from transaction details |
+| I | Disassemble payload as H8S/2600 — auto-decrypts kernel/Normal firmware |
 | X | Open command-based workspace and export from details |
 | Left Arrow / Esc / Enter | Return from details, retaining selected row |
 | Left Arrow / Esc (transaction list) | Return to command selection |
@@ -992,6 +994,8 @@ Press H in transaction details to edit a private working copy of the CDB or capt
 
 Modified bytes are marked with `*`. Decoded CDB fields update as the CDB working copy changes. The cursor workspace does not currently export edits.
 
+Press `I` instead to disassemble the payload as H8S/2600 machine code — see [Inline disassembler](#inline-disassembler) below.
+
 Press X instead for the separate command-based workspace:
 
 | Command | Action |
@@ -1004,6 +1008,45 @@ Press X instead for the separate command-based workspace:
 | `q` | Discard and return |
 
 Export uses exclusive file creation and refuses to overwrite existing files. Edits in the H and X workspaces are independent. Neither workspace changes the original capture or sends commands to hardware.
+
+### Inline disassembler
+
+Press `I` on any transaction in the detail view or transaction list to disassemble its payload as **H8S/2600 machine code** — the CPU used by all tested Pioneer BD drives.
+
+**Automatic firmware decryption:** if the payload matches a Pioneer kernel or Normal firmware envelope, it is decrypted before disassembly:
+
+| Detected type | Auto-decrypt |
+| --- | --- |
+| Kernel firmware (`bufID=0xFE`, offset 0) | KernelFront XOR/rotate cipher — 1024-DWORD key table, `ROR32(ct ^ k, k & 31)` |
+| Normal firmware (`bufID=0xF0`, offset 0) | NormalFront cipher — 16384-DWORD key table, same cipher |
+| Mid-stream WB chunk (non-zero offset) | Decoded as-is; region label shown (header / key block / encrypted body) |
+| Raw payload | Decoded as-is |
+
+**Firmware metadata banner:** a full-width header box is printed at the top of the first screen and on every subsequent page, showing:
+- Firmware type (KERNEL / NORMAL / WB CHUNK / RAW) and detected layout
+- Platform string (e.g. `S8D3`) and Kernel ID (e.g. `1051`) from the envelope header
+- Generation marker byte (`plain[0xFE]`) for kernel payloads
+- Layout discriminator (`plain[0x28]`: `0x01` = new post-cutoff XD, `0xFF` = old pre-cutoff/SAT) for Normal payloads
+- Cipher parameters (key table size, rotation range)
+- WB chunk region for mid-stream downloads
+
+**Two-pass branch label tracking:** the disassembler makes two passes over the decrypted code:
+1. Pass 1 collects all static branch and jump targets (`Bcc`, `BSR`, `JMP @aa:24`, `JSR @aa:24`) into a sorted label table (up to 4096 unique labels)
+2. Pass 2 prints the listing with `L_NNNN:` markers on their own line before each targeted instruction, and rewrites branch operands from raw displacements to label references
+
+```
+000042  40 18    BEQ     L_0003 ; 0x00005C
+000044  79 00 FF F0  MOV.W   #0xFFF0, R0
+...
+L_0003:                              ; 0x00005C
+00005C  54 70    RTS
+```
+
+Register-indirect jumps (`JMP @ERn`, `JSR @ERn`) cannot be statically resolved and are left as-is.
+
+**Navigation:** output is paginated at 28 lines. The firmware banner and a compact status line appear at the top of every screen so context is never lost. Press `q` to quit, `Enter` to continue.
+
+![PCAP Explorer — inline H8S/2600 disassembly of a WB CHUNK payload with banner, region detection and branch labels](images/pcap_disasm_wb_chunk.png)
 
 ### Text analysis and reporting
 
@@ -1028,13 +1071,14 @@ Decoded fields currently include READ/WRITE BUFFER, READ/WRITE(10), READ(12), GE
 - Captured bytes cannot restore data missing from the original capture. A matching CSW does not guarantee all payload bytes were captured.
 - Cursor HEX undo/redo is single-level. Global search, timestamps, bookmarks and cursor-workspace export remain future work.
 - Pass 009 command selection and inspection have been confirmed by the project author on Windows. Not every hardware command, export path or firmware family has been independently validated.
+- Pass 013 inline disassembler (`I` key) confirmed working on decrypted kernel payloads. Register-indirect branch targets (`JMP @ERn`) are not statically resolved — label tracking covers only `Bcc`, `BSR`, `JMP @aa:24`, and `JSR @aa:24`.
 A line-oriented browser is also available for redirected input and non-Windows parser builds. The native keyboard interface is Windows-specific.
 
 ---
 
 ## Pending Research
 
-- **PCAP Explorer:** richer SCSI/MMC decoding, multi-level undo/redo, global HEX/ASCII search, bookmarks, timestamps, payload hashing, capture comparison, firmware transfer reconstruction with gap/overlap reporting, raw USB browsing and firmware-disassembly correlation.
+- **PCAP Explorer:** richer SCSI/MMC decoding, multi-level undo/redo, global HEX/ASCII search, bookmarks, timestamps, payload hashing, capture comparison, firmware transfer reconstruction with gap/overlap reporting, raw USB browsing. ~~Firmware-disassembly correlation~~ implemented (Pass 013 — inline `I`-key disassembler with auto-decrypt, banner, WB region detection, branch label tracking).
 
 - ~~**Audit unlock-key table entries with `scankey`:** investigate the `S8800601.153` mismatch (`0x5CF2E094` extracted vs `0x6123789A` in the table)~~ **RESOLVED (Nov 2026):** Hardware test on BDR-211M (SAT 8800/ID60) confirmed `0x5CF2E094` rejected by drive; `0x6123789A` (universal) accepted and flash succeeded. `scankey` hit the fixed acceptance-signature constant (`9A 78 23 61`) rather than the actual key comparison — classic false extraction. Key table corrected; `0x6123789A` remains the universal key for 0x8800/ID60.
 - **Generalize the verified post→pre downgrade** beyond the tested BDR-XD07U SAT 8D31 / ID05 and 1.04 kernel; validate marker/checksum locations and transfer behavior for other kernel families before claiming support.

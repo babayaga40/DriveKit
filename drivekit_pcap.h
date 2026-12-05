@@ -209,9 +209,9 @@ static void dkpc_fields(FILE *o,const unsigned char *c,size_t n){
 }
 
 static void dkpc_sense_decode(FILE *o,const unsigned char *pay,size_t n){
- unsigned sk,asc,ascq; const char *desc;
+ unsigned sk,asc,ascq,r; const char *desc;
  if(!n)return;
- unsigned r=pay[0]&127;
+ r=pay[0]&127;
  if((r==0x70||r==0x71)&&n>=14){sk=pay[2]&0xf;asc=pay[12];ascq=pay[13];}
  else if((r==0x72||r==0x73)&&n>=4){sk=pay[1]&0xf;asc=pay[2];ascq=pay[3];}
  else return;
@@ -252,11 +252,11 @@ static void dkpc_hexdump(FILE *o,const unsigned char *data,size_t n,
 
 static void dkpc_emit(FILE *o,dkpc_tx *t,int filter,int status,uint32_t residue,
                       uint64_t end,int detail,uint64_t base_us){
- size_t i;
- const char *state=status<0?"INCOMPLETE":status==0?"GOOD":status==1?"FAILED":"PHASE ERROR";
+ size_t i; const char *state; uint64_t rel_us,rel_ms,frac;
+ state=status<0?"INCOMPLETE":status==0?"GOOD":status==1?"FAILED":"PHASE ERROR";
  if(filter>=0&&t->cdb[0]!=filter)return;
- uint64_t rel_us=(t->ts_usec>=base_us)?(t->ts_usec-base_us):0;
- uint64_t rel_ms=rel_us/1000; uint64_t frac=(rel_us%1000)/10;
+ rel_us=(t->ts_usec>=base_us)?(t->ts_usec-base_us):0;
+ rel_ms=rel_us/1000; frac=(rel_us%1000)/10;
  fprintf(o,C_DIM"%8" PRIu64 " %8" PRIu64 C_RESET
    " "C_DIM"%6" PRIu64 ".%02" PRIu64 "ms"C_RESET
    " %3u:%-3u "
@@ -300,10 +300,10 @@ static void dkpc_emit(FILE *o,dkpc_tx *t,int filter,int status,uint32_t residue,
 
 /* ── Analysis: gap detector, dup-tag detector ────────────────────────────── */
 static void dkpc_analyze(const dkpc_index *x,uint64_t base_us){
- size_t i; uint64_t prev_end_us=0;
+ size_t i; uint64_t prev_end_us=0,cmd_us;
  /* Gap threshold: flag inter-command gaps > 500ms */
- const uint64_t GAP_THRESH_US=500000;
  int any_gap=0,any_dup=0;
+ const uint64_t GAP_THRESH_US=500000;
 
  printf(C_HDR"\n=== ANALYSIS REPORT ==="C_RESET"\n\n");
 
@@ -312,7 +312,7 @@ static void dkpc_analyze(const dkpc_index *x,uint64_t base_us){
  for(i=0;i<x->n;i++){
   const dkpc_record *r=&x->v[i];
   if(r->tx.ts_usec<base_us)continue;
-  uint64_t cmd_us=r->tx.ts_usec-base_us;
+  cmd_us=r->tx.ts_usec-base_us;
   if(i>0&&prev_end_us&&cmd_us>prev_end_us+GAP_THRESH_US){
    uint64_t gap_ms=(cmd_us-prev_end_us)/1000;
    printf("  "C_YELLOW"GAP"C_RESET" %6" PRIu64 "ms between frame "C_DIM"%" PRIu64 C_RESET
@@ -355,34 +355,33 @@ static void dkpc_analyze(const dkpc_index *x,uint64_t base_us){
  /* 3. Timeline histogram: opcodes per 100ms bucket */
  printf(C_BCYAN"\nTimeline histogram (commands per 100ms):"C_RESET"\n");
  if(x->n>0){
-  uint64_t total_us=0;
-  /* find capture span */
-  uint64_t first_us=x->v[0].tx.ts_usec,last_us=x->v[0].tx.ts_usec;
+  uint64_t total_us,first_us,last_us,boff;
+  size_t nbuckets,maxb,b; unsigned *bkt; int bar,q;
+  const int W=40;
+  first_us=x->v[0].tx.ts_usec; last_us=x->v[0].tx.ts_usec;
   for(i=0;i<x->n;i++){
    if(x->v[i].tx.ts_usec<first_us)first_us=x->v[i].tx.ts_usec;
    if(x->v[i].tx.ts_usec>last_us)last_us=x->v[i].tx.ts_usec;
   }
   total_us=last_us-first_us;
   if(total_us>0){
-   size_t nbuckets=(size_t)(total_us/100000)+1;
+   nbuckets=(size_t)(total_us/100000)+1;
    if(nbuckets>500)nbuckets=500; /* cap display at 50s */
-   unsigned *bkt=(unsigned*)calloc(nbuckets,sizeof(unsigned));
+   bkt=(unsigned*)calloc(nbuckets,sizeof(unsigned));
    if(bkt){
-    size_t maxb=0;
+    maxb=0;
     for(i=0;i<x->n;i++){
-     uint64_t off=x->v[i].tx.ts_usec>=first_us?x->v[i].tx.ts_usec-first_us:0;
-     size_t b=(size_t)(off/100000);if(b>=nbuckets)b=nbuckets-1;
+     boff=x->v[i].tx.ts_usec>=first_us?x->v[i].tx.ts_usec-first_us:0;
+     b=(size_t)(boff/100000);if(b>=nbuckets)b=nbuckets-1;
      bkt[b]++;if(bkt[b]>maxb)maxb=bkt[b];
     }
-    /* Print bar chart, 40 chars wide */
-    {const int W=40; size_t b;
-     for(b=0;b<nbuckets;b++){
-      if(!bkt[b]&&b+1<nbuckets&&!bkt[b+1])continue; /* skip empty interior */
-      int bar=(int)(bkt[b]*(size_t)W/(maxb?maxb:1));
-      printf("  "C_DIM"%4.1fs"C_RESET" [",(double)(b*100)/1000.0);
-      {int q;for(q=0;q<W;q++)printf(q<bar?C_BGREEN"#"C_RESET:C_DIM"."C_RESET);}
-      printf("] "C_CYAN"%3u"C_RESET"\n",bkt[b]);
-     }
+    /* Print bar chart, W chars wide */
+    for(b=0;b<nbuckets;b++){
+     if(!bkt[b]&&b+1<nbuckets&&!bkt[b+1])continue; /* skip empty interior */
+     bar=(int)(bkt[b]*(size_t)W/(maxb?maxb:1));
+     printf("  "C_DIM"%4.1fs"C_RESET" [",(double)(b*100)/1000.0);
+     for(q=0;q<W;q++)printf(q<bar?C_BGREEN"#"C_RESET:C_DIM"."C_RESET);
+     printf("] "C_CYAN"%3u"C_RESET"\n",bkt[b]);
     }
     free(bkt);
    }
@@ -426,8 +425,8 @@ static void dkpc_export_csv(const dkpc_index *x,const size_t *view,size_t n,
 
 /* ── Export: save raw payload to file ────────────────────────────────────── */
 static void dkpc_save_payload(const dkpc_record *r){
- if(!r->tx.full_n){puts(C_YELLOW"No full payload captured for this transaction."C_RESET);return;}
  char name[128];
+ if(!r->tx.full_n){puts(C_YELLOW"No full payload captured for this transaction."C_RESET);return;}
  printf("Save payload (%zu bytes) — filename: ",r->tx.full_n);fflush(stdout);
  if(!fgets(name,sizeof(name),stdin))return;
  {char *nl=strchr(name,'\n');if(nl)*nl=0;}
@@ -452,17 +451,18 @@ static void dkpc_save_payload(const dkpc_record *r){
 /* Writes a new .pcapng file with epb_comment option on each EPB that
    matches a completed SCSI transaction.  Comment text: "OP SK/ASC/ASCQ STATUS". */
 static void dkpc_export_pcapng(const char *src,const dkpc_index *x,const char *dst){
- FILE *in=fopen(src,"rb"),*out=NULL;
+ FILE *in,*out;
+ unsigned char *buf,h[12]; size_t bufsz,n,prefix,ri; uint64_t epbframe;
+ int be,section; uint32_t len,type;
+ const dkpc_record *match; char cmt[128]; int clen2;
+ unsigned sk,asc2,ascq,padcmt,newlen; unsigned char *nb,*op; int r2;
+ in=fopen(src,"rb"); out=NULL;
  if(!in){printf(C_BRED"Cannot open source: %s"C_RESET"\n",src);return;}
  out=fopen(dst,"wb");
  if(!out){fclose(in);printf(C_BRED"Cannot create: %s"C_RESET"\n",dst);return;}
- /* Build lookup: frame -> record index (linear scan per EPB — good enough for
-    captures up to a few thousand transactions) */
- unsigned char *buf=NULL; size_t bufsz=0; uint64_t epbframe=0;
- int be=0,section=0; uint32_t len,type;
- unsigned char h[12];size_t n;
+ buf=NULL; bufsz=0; epbframe=0; be=0; section=0;
  while((n=fread(h,1,8,in))!=0){
-  size_t prefix=8; if(n!=8)break;
+  prefix=8; if(n!=8)break;
   if(!memcmp(h,"\x0a\x0d\x0d\x0a",4)){
    if(fread(h+8,1,4,in)!=4)break;
    prefix=12;
@@ -478,33 +478,33 @@ static void dkpc_export_pcapng(const char *src,const dkpc_index *x,const char *d
   if(type==6){
    epbframe++;
    /* Find record for this frame */
-   size_t ri; const dkpc_record *match=NULL;
+   match=NULL;
    for(ri=0;ri<x->n;ri++)if(x->v[ri].tx.frame==epbframe||x->v[ri].end==epbframe){match=&x->v[ri];break;}
    if(match){
     /* Build comment string */
-    char cmt[128]; int clen2;
-    unsigned sk=0,asc2=0,ascq=0;
+    sk=0;asc2=0;ascq=0;
     if(match->tx.cdb[0]==3&&match->tx.used>=4){
      unsigned rv=match->tx.preview[0]&127;
      if((rv==0x70||rv==0x71)&&match->tx.used>=14){sk=match->tx.preview[2]&15;asc2=match->tx.preview[12];ascq=match->tx.preview[13];}
      else if(rv==0x72||rv==0x73){sk=match->tx.preview[1]&15;asc2=match->tx.preview[2];ascq=match->tx.preview[3];}
     }
-    clen2=snprintf(cmt,sizeof(cmt),"%s %s%s%s",
+    clen2=(int)strlen(dkpc_name(match->tx.cdb[0]));
+    sprintf(cmt,"%s %s%s%s",
      dkpc_name(match->tx.cdb[0]),
      match->status==0?"GOOD":match->status<0?"INCOMPLETE":"FAILED",
      sk?" SK=":"",sk?dkpc_sense_key(sk):"");
-    if(asc2||ascq){int r2=snprintf(cmt+(int)strlen(cmt),(int)sizeof(cmt)-(int)strlen(cmt)," ASC=%02X/%02X",asc2,ascq);(void)r2;}
+    clen2=(int)strlen(cmt);
+    if(asc2||ascq){r2=sprintf(cmt+strlen(cmt)," ASC=%02X/%02X",asc2,ascq);clen2+=(r2>0?r2:0);}
     /* Append epb_comment option (code=1) to EPB before trailing length */
-    /* EPB structure: type(4)+len(4)+ifid(4)+tshi(4)+tslo(4)+caplen(4)+origlen(4)+data+options+trlen(4) */
     /* Pad comment to 4-byte boundary */
-    unsigned padcmt=(((unsigned)clen2)+3)&~3u;
-    unsigned newlen=len+4+4+padcmt; /* opt_code+opt_len+padded value */
+    padcmt=(((unsigned)clen2)+3)&~3u;
+    newlen=len+4+4+padcmt; /* opt_code+opt_len+padded value */
     /* Write modified block */
-    {unsigned char *nb=(unsigned char*)malloc(newlen);
-     if(nb){
+    nb=(unsigned char*)malloc(newlen);
+    if(nb){
       memcpy(nb,buf,len-4); /* everything except trailing length */
       /* option: code=1 (epb_comment), len=clen2, value=cmt padded */
-      unsigned char *op=nb+len-4;
+      op=nb+len-4;
       op[0]=be?0:1; op[1]=be?1:0; /* code=1 LE */
       op[2]=be?(unsigned char)(clen2>>8):(unsigned char)(clen2&255);
       op[3]=be?(unsigned char)(clen2&255):(unsigned char)(clen2>>8);
@@ -525,8 +525,7 @@ static void dkpc_export_pcapng(const char *src,const dkpc_index *x,const char *d
        bl[2]=be?(unsigned char)((newlen>>8)&255):(unsigned char)((newlen>>16)&255);
        bl[3]=be?(unsigned char)(newlen&255):(unsigned char)(newlen>>24);}
       fwrite(nb,1,newlen,out);free(nb);
-     }else fwrite(buf,1,len,out);
-    }
+    }else fwrite(buf,1,len,out);
     continue;
    }
   }
@@ -719,14 +718,17 @@ static void dkpc_menu_row(int op,size_t count){
 
 /* ── HEX workspace (line-mode) ───────────────────────────────────────────── */
 static void dkpc_workspace(const dkpc_record *r){
- unsigned char cdb[16],*data=NULL,*buf;size_t len,off=0;int payload=0;
+#ifdef _WIN32
+ size_t wsi;
+#endif
+ unsigned char cdb[16],*data=NULL,*buf;size_t len,off=0;int payload=0,wb_trig;
  char line[128],name[100],extra;unsigned long long addr;unsigned value;
  memcpy(cdb,r->tx.cdb,r->tx.clen);
  if(r->tx.full_n){data=(unsigned char*)malloc(r->tx.full_n);if(!data){puts("OOM");return;}memcpy(data,r->tx.full,r->tx.full_n);}
  for(;;){
   buf=payload?data:cdb;len=payload?r->tx.full_n:r->tx.clen;
-  int wb_trig=payload&&r->tx.cdb[0]==0x3b&&r->tx.clen>=10&&r->tx.cdb[2]==0xFF&&
-              ((r->tx.cdb[1]&31)==0x04||(r->tx.cdb[1]&31)==0x05)&&len>=0x14;
+  wb_trig=payload&&r->tx.cdb[0]==0x3b&&r->tx.clen>=10&&r->tx.cdb[2]==0xFF&&
+          ((r->tx.cdb[1]&31)==0x04||(r->tx.cdb[1]&31)==0x05)&&(int)len>=0x14;
   printf("\n"C_HDR"HEX WORKSPACE"C_RESET" (private copy) | %s%s"C_RESET" | %zu bytes | offset %zu\n",
    payload?C_BMAGENTA:C_BCYAN,payload?"PAYLOAD":"CDB",len,off);
   dkpc_hexdump(stdout,buf+off,len-off<256?len-off:256,wb_trig);
@@ -746,8 +748,8 @@ static void dkpc_workspace(const dkpc_record *r){
 #ifdef _WIN32
    {HANDLE h=CreateFileA(name,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
     if(h==INVALID_HANDLE_VALUE){puts(C_BRED"Cannot create new file"C_RESET);continue;}
-    for(i=0;i<len;){DWORD done=0,w=(DWORD)((len-i)>65536?65536:len-i);if(!WriteFile(h,buf+i,w,&done,NULL)||done!=w)break;i+=done;}
-    CloseHandle(h);puts(i==len?C_BGREEN"Saved"C_RESET:C_BRED"Save incomplete"C_RESET);}
+    for(wsi=0;wsi<len;){DWORD done=0,w=(DWORD)((len-wsi)>65536?65536:len-wsi);if(!WriteFile(h,buf+wsi,w,&done,NULL)||done!=w)break;wsi+=done;}
+    CloseHandle(h);puts(wsi==len?C_BGREEN"Saved"C_RESET:C_BRED"Save incomplete"C_RESET);}
 #else
    {FILE *f=fopen(name,"wb");if(!f){puts(C_BRED"Cannot create file."C_RESET);continue;}
     fwrite(buf,1,len,f);fclose(f);printf(C_BGREEN"Saved %zu bytes to %s"C_RESET"\n",len,name);}
@@ -783,14 +785,16 @@ static size_t dkpc_memmem(const unsigned char *buf,size_t blen,const unsigned ch
 static void dkpc_cursor_workspace(const dkpc_record *r){
  unsigned char c[16],*p=NULL,*b;const unsigned char *orig;
  size_t len,at[2]={0,0},i,j,start;
- int part=0,k,nibble=0,v,undo=0,redo=0,up=0;size_t ua=0;
+ int part=0,k,nibble=0,v,undo=0,redo=0,up=0,wb_trig,csel,cmod;
+ size_t ua=0;
+ const char *cfc;
  unsigned char old_b=0,newval=0;
  memcpy(c,r->tx.cdb,r->tx.clen);
  if(r->tx.full_n){p=(unsigned char*)malloc(r->tx.full_n);if(!p){puts("OOM");return;}memcpy(p,r->tx.full,r->tx.full_n);}
  for(;;){
   b=part?p:c;orig=part?r->tx.full:r->tx.cdb;len=part?r->tx.full_n:r->tx.clen;
-  int wb_trig=part&&r->tx.cdb[0]==0x3b&&r->tx.clen>=10&&r->tx.cdb[2]==0xFF&&
-              ((r->tx.cdb[1]&31)==0x04||(r->tx.cdb[1]&31)==0x05)&&len>=0x14;
+  wb_trig=part&&r->tx.cdb[0]==0x3b&&r->tx.clen>=10&&r->tx.cdb[2]==0xFF&&
+          ((r->tx.cdb[1]&31)==0x04||(r->tx.cdb[1]&31)==0x05)&&(int)len>=0x14;
   start=at[part]/128*128;dkpc_clear();
   printf(C_HDR"PASS 012"C_RESET" | %s%s"C_RESET" | %zu bytes | cursor "C_CYAN"%08zX"C_RESET" | nibble %d\n",
    part?C_BMAGENTA:C_BCYAN,part?"PAYLOAD":"CDB",len,at[part],nibble+1);
@@ -798,18 +802,18 @@ static void dkpc_cursor_workspace(const dkpc_record *r){
    printf(C_CYAN"%08zX"C_RESET" ",i);
    for(j=0;j<16;j++){
     if(j>=len-i){printf("    ");continue;}
-    int sel=(i+j==at[part]),mod=(b[i+j]!=orig[i+j]);
-    const char *fc=wb_trig?dkpc_wb_byte_color(i+j):C_WHITE;
-    if(sel)printf(C_SEL"[%02X]"C_RESET,b[i+j]);
-    else if(mod)printf(C_BYELLOW" %02X*"C_RESET,b[i+j]);
-    else printf(" %s%02X"C_RESET" ",fc,b[i+j]);
+    csel=(int)(i+j==at[part]);cmod=(b[i+j]!=orig[i+j]);
+    cfc=wb_trig?dkpc_wb_byte_color(i+j):C_WHITE;
+    if(csel)printf(C_SEL"[%02X]"C_RESET,b[i+j]);
+    else if(cmod)printf(C_BYELLOW" %02X*"C_RESET,b[i+j]);
+    else printf(" %s%02X"C_RESET" ",cfc,b[i+j]);
    }
    printf(" "C_DIM"|"C_RESET);
    for(j=0;j<16&&j<len-i;j++){
     unsigned ch=b[i+j];
-    const char *fc=wb_trig?dkpc_wb_byte_color(i+j):C_WHITE;
+    cfc=wb_trig?dkpc_wb_byte_color(i+j):C_WHITE;
     if(i+j==at[part])printf(C_SEL"%c"C_RESET,ch>=32&&ch<=126?(int)ch:'.');
-    else if(ch>=32&&ch<=126)printf("%s%c"C_RESET,fc,(int)ch);
+    else if(ch>=32&&ch<=126)printf("%s%c"C_RESET,cfc,(int)ch);
     else printf(C_DIM"."C_RESET);
    }
    puts(C_DIM"|"C_RESET);
@@ -910,8 +914,9 @@ static void dkpc_diff(const dkpc_record *a,const dkpc_record *b2){
  size_t na=a->tx.full?a->tx.full_n:a->tx.used;
  const unsigned char *pb=b2->tx.full?b2->tx.full:b2->tx.preview;
  size_t nb=b2->tx.full?b2->tx.full_n:b2->tx.used;
- size_t maxn=na>nb?na:nb,i,j;
+ size_t maxn=na>nb?na:nb,i,j,doff;
  size_t ndiff=0;
+ int row_diff,dc; unsigned dca,dcb,dch;
  printf(C_HDR"\n=== PAYLOAD DIFF ==="C_RESET"\n");
  printf("A: frame "C_DIM"%" PRIu64 C_RESET" %s%s"C_RESET" (%zu bytes)\n",
   a->tx.frame,dkpc_op_color(a->tx.cdb[0]),dkpc_name(a->tx.cdb[0]),na);
@@ -920,38 +925,38 @@ static void dkpc_diff(const dkpc_record *a,const dkpc_record *b2){
  printf(C_DIM"offset   A:hex        A:ascii   B:hex        B:ascii   diff"C_RESET"\n");
  for(i=0;i<maxn;i+=16){
   /* Check if any difference in this row */
-  int row_diff=0;
+  row_diff=0;
   for(j=0;j<16;j++){
-   size_t off=i+j;
-   unsigned ca=off<na?pa[off]:256,cb=off<nb?pb[off]:256;
-   if(ca!=cb){row_diff=1;break;}
+   doff=i+j;dca=doff<na?pa[doff]:256;dcb=doff<nb?pb[doff]:256;
+   if(dca!=dcb){row_diff=1;break;}
   }
   if(!row_diff)continue; /* skip identical rows */
   printf(C_CYAN"%06X"C_RESET"   ",(unsigned)i);
   /* A hex */
   for(j=0;j<16;j++){
-   size_t off=i+j;
-   if(off>=na){printf("   ");continue;}
-   unsigned ca=pa[off],cb=off<nb?pb[off]:256;
-   if(ca!=cb)printf(C_BRED"%02X "C_RESET,ca);else printf(C_DIM"%02X "C_RESET,ca);
+   doff=i+j;
+   if(doff>=na){printf("   ");continue;}
+   dca=pa[doff];dcb=doff<nb?pb[doff]:256;
+   if(dca!=dcb)printf(C_BRED"%02X "C_RESET,dca);else printf(C_DIM"%02X "C_RESET,dca);
   }
   printf("  ");
   /* A ascii */
-  for(j=0;j<16&&i+j<na;j++){unsigned ch=pa[i+j];printf(ch>=32&&ch<=126?C_WHITE"%c"C_RESET:C_DIM"."C_RESET,(int)(ch>=32&&ch<=126?ch:'.')); }
+  for(j=0;j<16&&i+j<na;j++){dch=pa[i+j];printf(dch>=32&&dch<=126?C_WHITE"%c"C_RESET:C_DIM"."C_RESET,(int)(dch>=32&&dch<=126?dch:'.')); }
   printf("   ");
   /* B hex */
   for(j=0;j<16;j++){
-   size_t off=i+j;
-   if(off>=nb){printf("   ");continue;}
-   unsigned ca=off<na?pa[off]:256,cb=pb[off];
-   if(ca!=cb)printf(C_BGREEN"%02X "C_RESET,cb);else printf(C_DIM"%02X "C_RESET,cb);
+   doff=i+j;
+   if(doff>=nb){printf("   ");continue;}
+   dca=doff<na?pa[doff]:256;dcb=pb[doff];
+   if(dca!=dcb)printf(C_BGREEN"%02X "C_RESET,dcb);else printf(C_DIM"%02X "C_RESET,dcb);
   }
   printf("  ");
   /* B ascii */
-  for(j=0;j<16&&i+j<nb;j++){unsigned ch=pb[i+j];printf(ch>=32&&ch<=126?C_WHITE"%c"C_RESET:C_DIM"."C_RESET,(int)(ch>=32&&ch<=126?ch:'.')); }
+  for(j=0;j<16&&i+j<nb;j++){dch=pb[i+j];printf(dch>=32&&dch<=126?C_WHITE"%c"C_RESET:C_DIM"."C_RESET,(int)(dch>=32&&dch<=126?dch:'.')); }
   printf("   ");
   /* diff count in row */
-  {int dc=0;for(j=0;j<16;j++){size_t off=i+j;unsigned ca=off<na?pa[off]:256,cb=off<nb?pb[off]:256;if(ca!=cb)dc++;}printf(C_BRED"%d^"C_RESET,dc);ndiff+=dc;}
+  dc=0;for(j=0;j<16;j++){doff=i+j;dca=doff<na?pa[doff]:256;dcb=doff<nb?pb[doff]:256;if(dca!=dcb)dc++;}
+  printf(C_BRED"%d^"C_RESET,dc);ndiff+=(size_t)dc;
   puts("");
  }
  if(!ndiff)printf(C_BGREEN"Payloads are identical."C_RESET"\n");
@@ -974,21 +979,22 @@ static void dkpc_interactive(const char *path,dkpc_index *x,size_t *view,int opc
   if(mark!=SIZE_MAX)printf(" | "C_BYELLOW"MARK=%zu"C_RESET,mark+1);
   puts("");puts("");
   start=at/12*12;
+  {int lsel,lmrk;uint64_t lrel,lfrac;const char *lsc;dkpc_record *lr;
   for(i=start;i<n&&i-start<12;i++){
-   dkpc_record *r=&x->v[view[i]];
-   int sel=(i==at),mrk=(i==mark);
-   uint64_t rel_ms=(r->tx.ts_usec>=base_us)?(r->tx.ts_usec-base_us)/1000:0;
-   uint64_t frac=((r->tx.ts_usec>=base_us)?(r->tx.ts_usec-base_us):0)%1000/10;
-   const char *sc=dkpc_status_color(r->status);
-   if(sel)printf(C_SEL);
+   lr=&x->v[view[i]];
+   lsel=(i==at);lmrk=(int)(i==mark);
+   lrel=(lr->tx.ts_usec>=base_us)?(lr->tx.ts_usec-base_us)/1000:0;
+   lfrac=((lr->tx.ts_usec>=base_us)?(lr->tx.ts_usec-base_us):0)%1000/10;
+   lsc=dkpc_status_color(lr->status);
+   if(lsel)printf(C_SEL);
    printf("%c%c%5zu %s%8" PRIu64 "%s %s%6" PRIu64 ".%02" PRIu64 "ms%s %s%02X %-22s%s %3s %8" PRIu64 " %s%s"C_RESET"\n",
-    sel?'>':' ',mrk?'*':' ',i+1,
-    sel?"":C_DIM,r->tx.frame,sel?"":C_RESET,
-    sel?"":C_DIM,rel_ms,frac,sel?"":C_RESET,
-    sel?"":dkpc_op_color(r->tx.cdb[0]),r->tx.cdb[0],dkpc_name(r->tx.cdb[0]),sel?"":C_RESET,
-    r->tx.want?(r->tx.in?"IN":"OUT"):"-",r->tx.got,
-    sel?"":sc,r->status==0?"GOOD":r->status<0?"INCOMPLETE":"FAILED");
-  }
+    lsel?'>':' ',lmrk?'*':' ',i+1,
+    lsel?"":C_DIM,lr->tx.frame,lsel?"":C_RESET,
+    lsel?"":C_DIM,lrel,lfrac,lsel?"":C_RESET,
+    lsel?"":dkpc_op_color(lr->tx.cdb[0]),lr->tx.cdb[0],dkpc_name(lr->tx.cdb[0]),lsel?"":C_RESET,
+    lr->tx.want?(lr->tx.in?"IN":"OUT"):"-",lr->tx.got,
+    lsel?"":lsc,lr->status==0?"GOOD":lr->status<0?"INCOMPLETE":"FAILED");
+  }}
   /* Key hint bar */
   printf(C_HINT"\nUp/Dn | PgUp/Dn | Home/End | Enter Inspect"C_RESET
    " | "C_BWHITE"F"C_HINT" Filter | "C_RESET C_BMAGENTA"W"C_HINT" Write | "C_RESET C_BCYAN"R"C_HINT" Read"C_RESET

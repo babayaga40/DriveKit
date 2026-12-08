@@ -5,10 +5,11 @@
  * the shim headers in compat/ (declarations) and by this file (behaviour).
  *
  * STATUS
- *   Phase 1 (this file): everything needed for the OFFLINE commands
- *   (decryptkernel, decodenormal, scankey, disasm, pcapbrowse, ...).
- *   Drive access is stubbed: CreateFileA / DeviceIoControl fail cleanly.
- *   Phase 2 will add SG_IO pass-through + optical drive enumeration.
+ *   Phase 1: everything the OFFLINE commands need (decryptkernel, decodenormal,
+ *            scankey, disasm, pcapbrowse, ...).
+ *   Phase 2: live drive access via SG_IO (see "Drive access" below).  Verified
+ *            against a fake kernel handler (tests/fake_sgio.c, `make test`);
+ *            NOT yet verified on real hardware.
  */
 #define _GNU_SOURCE
 #include <windows.h>
@@ -20,7 +21,12 @@
 #include <unistd.h>
 #include <signal.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <ctype.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <sys/sysmacros.h>
+#include <scsi/sg.h>
 
 #include <stdarg.h>
 #undef printf
@@ -181,26 +187,227 @@ BOOL FindClose(HANDLE h)
     return TRUE;
 }
 
-/* ---- Drive access: PHASE 1 STUBS (phase 2 = SG_IO) ---- */
+/* ======================================================================
+ * Drive access (phase 2): SG_IO pass-through
+ *
+ * drivekit.c identifies a drive by ONE LETTER ("drivekit info D") and scans
+ * A:..Z: for CD-ROM class drives.  We keep that interface unchanged by
+ * mapping letters onto optical devices:
+ *
+ *      first drive  /dev/sr0 -> D:      second /dev/sr1 -> E:   ...
+ *
+ * Override / pin the list with  DK_DEVICES=/dev/sr1:/dev/sg3  (colon
+ * separated; first entry = D:).  The mapping is recomputed on every call, so
+ * a drive that re-enumerates after a reflash is found again.  With several
+ * drives, letters follow device order -- check the "[linux] D: = ..." line
+ * printed the first time each device is opened.
+ * ====================================================================== */
+#define DK_FIRST_LETTER 'D'
+#define DK_MAX_DEVS     ('Z' - DK_FIRST_LETTER + 1)
+#define DK_DEVPATH_MAX  96
+
+static int dk_sr_cmp(const void *a, const void *b)
+{
+    const char *x = (const char *)a, *y = (const char *)b;
+    int nx = atoi(x + strlen("/dev/sr")), ny = atoi(y + strlen("/dev/sr"));
+    return nx - ny;
+}
+
+/* Fill paths[] with the optical devices to expose as D:, E:, ... */
+static int dk_find_devices(char paths[][DK_DEVPATH_MAX], int max)
+{
+    const char *env = getenv("DK_DEVICES");
+    int n = 0;
+
+    if (env && *env) {
+        char tmp[DK_DEVPATH_MAX * 4];
+        char *tok, *save = NULL;
+        strncpy(tmp, env, sizeof(tmp) - 1);
+        tmp[sizeof(tmp) - 1] = 0;
+        for (tok = strtok_r(tmp, ":", &save); tok && n < max;
+             tok = strtok_r(NULL, ":", &save)) {
+            strncpy(paths[n], tok, DK_DEVPATH_MAX - 1);
+            paths[n][DK_DEVPATH_MAX - 1] = 0;
+            n++;
+        }
+        return n;
+    }
+
+    {
+        DIR *d = opendir("/dev");
+        struct dirent *e;
+        if (!d) return 0;
+        while ((e = readdir(d)) != NULL && n < max) {
+            const char *nm = e->d_name;
+            size_t i;
+            if (strncmp(nm, "sr", 2) != 0 || !nm[2]) continue;
+            for (i = 2; nm[i]; i++) if (!isdigit((unsigned char)nm[i])) break;
+            if (nm[i]) continue;
+            snprintf(paths[n], DK_DEVPATH_MAX, "/dev/%s", nm);
+            n++;
+        }
+        closedir(d);
+        qsort(paths, (size_t)n, DK_DEVPATH_MAX, dk_sr_cmp);
+    }
+    return n;
+}
+
+static DWORD dk_errno_to_win(int e)
+{
+    switch (e) {
+    case EACCES: case EPERM: return 5;     /* ERROR_ACCESS_DENIED  */
+    case ENOENT: case ENXIO: case ENODEV: return 2;   /* FILE_NOT_FOUND */
+    case EBUSY:  return 32;                /* ERROR_SHARING_VIOLATION */
+    case ETIMEDOUT: return 1460;           /* ERROR_TIMEOUT        */
+    case EINVAL: return 87;                /* ERROR_INVALID_PARAMETER */
+    default:     return 1117;              /* ERROR_IO_DEVICE      */
+    }
+}
+
+DWORD GetDriveTypeA(LPCSTR root)
+{
+    char paths[DK_MAX_DEVS][DK_DEVPATH_MAX];
+    int  n, idx;
+    int  c = root ? toupper((unsigned char)root[0]) : 0;
+    if (c < DK_FIRST_LETTER || c > 'Z') return DRIVE_UNKNOWN;
+    n   = dk_find_devices(paths, (int)DK_MAX_DEVS);
+    idx = c - DK_FIRST_LETTER;
+    return idx < n ? DRIVE_CDROM : DRIVE_UNKNOWN;
+}
+
+/* fd is stored as (fd + 1) so a valid handle is never NULL or -1. */
+#define DK_H2FD(h) ((int)((intptr_t)(h)) - 1)
+#define DK_FD2H(fd) ((HANDLE)(intptr_t)((fd) + 1))
+
 HANDLE CreateFileA(LPCSTR name, DWORD access, DWORD share, void *sec,
                    DWORD disp, DWORD flags, HANDLE tmpl)
 {
-    (void)name; (void)access; (void)share; (void)sec;
-    (void)disp; (void)flags; (void)tmpl;
-    g_last_error = ERROR_NOT_SUPPORTED;
-    return INVALID_HANDLE_VALUE;
+    char paths[DK_MAX_DEVS][DK_DEVPATH_MAX];
+    static char announced[DK_MAX_DEVS][DK_DEVPATH_MAX];
+    int  n, idx, fd, c;
+    (void)access; (void)share; (void)sec; (void)disp; (void)flags; (void)tmpl;
+
+    /* drivekit.c opens "\\.\X:" (X = drive letter) */
+    if (!name || strncmp(name, "\\\\.\\", 4) != 0 || !name[4]) {
+        g_last_error = 2; return INVALID_HANDLE_VALUE;
+    }
+    c = toupper((unsigned char)name[4]);
+    if (c < DK_FIRST_LETTER || c > 'Z') { g_last_error = 2; return INVALID_HANDLE_VALUE; }
+    n = dk_find_devices(paths, (int)DK_MAX_DEVS);
+    idx = c - DK_FIRST_LETTER;
+    if (idx >= n) {
+        fprintf(stderr, "[linux] no optical drive mapped to %c: "
+                        "(found %d; letters start at %c:)\n", c, n, DK_FIRST_LETTER);
+        g_last_error = 2; return INVALID_HANDLE_VALUE;
+    }
+
+    /* O_NONBLOCK: lets sr devices open with an empty tray / no medium. */
+    fd = open(paths[idx], O_RDWR | O_NONBLOCK);
+    if (fd < 0 && (errno == EACCES || errno == EROFS))
+        fd = open(paths[idx], O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
+        int e = errno;
+        fprintf(stderr, "[linux] cannot open %s: %s%s\n", paths[idx], strerror(e),
+                (e == EACCES || e == EPERM)
+                  ? "\n        run as root, or add yourself to the 'cdrom' group"
+                  : "");
+        g_last_error = dk_errno_to_win(e);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (strcmp(announced[idx], paths[idx]) != 0) {
+        strcpy(announced[idx], paths[idx]);
+        fprintf(stderr, "[linux] %c: = %s\n", c, paths[idx]);
+    }
+    return DK_FD2H(fd);
 }
 
-BOOL CloseHandle(HANDLE h) { (void)h; return TRUE; }
+BOOL CloseHandle(HANDLE h)
+{
+    int fd = DK_H2FD(h);
+    if (fd < 0) return FALSE;
+    return close(fd) == 0;
+}
+
+/* One-time hint when a big transfer is rejected by the block layer. */
+static void dk_hint_transfer_limit(int fd, unsigned len)
+{
+    static int told;
+    struct stat st;
+    char p[128], v[32];
+    FILE *f;
+    if (told || fstat(fd, &st) != 0 || !S_ISBLK(st.st_mode)) return;
+    snprintf(p, sizeof(p), "/sys/dev/block/%u:%u/queue/max_sectors_kb",
+             major(st.st_rdev), minor(st.st_rdev));
+    f = fopen(p, "r");
+    if (!f) return;
+    if (fgets(v, sizeof(v), f)) {
+        told = 1;
+        fprintf(stderr, "[linux] transfer of %u bytes was rejected; device limit "
+                        "max_sectors_kb = %s"
+                        "        (raise it with: echo <KB> > %s, up to "
+                        "max_hw_sectors_kb)\n", len, v, p);
+    }
+    fclose(f);
+}
 
 BOOL DeviceIoControl(HANDLE h, DWORD code, void *in, DWORD inLen,
                      void *out, DWORD outLen, DWORD *ret, void *ovl)
 {
-    (void)h; (void)code; (void)in; (void)inLen;
+    SCSI_PASS_THROUGH_DIRECT *sp = (SCSI_PASS_THROUGH_DIRECT *)in;
+    unsigned char *sense_dst;
+    struct sg_io_hdr hdr;
+    int fd = DK_H2FD(h);
     (void)out; (void)outLen; (void)ovl;
     if (ret) *ret = 0;
-    g_last_error = ERROR_NOT_SUPPORTED;
-    return FALSE;
+
+    if (code != IOCTL_SCSI_PASS_THROUGH_DIRECT || !sp || inLen < sizeof(*sp) || fd < 0) {
+        g_last_error = ERROR_NOT_SUPPORTED;
+        return FALSE;
+    }
+
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.interface_id = 'S';
+    switch (sp->DataIn) {
+    case SCSI_IOCTL_DATA_IN:  hdr.dxfer_direction = SG_DXFER_FROM_DEV; break;
+    case SCSI_IOCTL_DATA_OUT: hdr.dxfer_direction = SG_DXFER_TO_DEV;   break;
+    default:                  hdr.dxfer_direction = SG_DXFER_NONE;     break;
+    }
+    hdr.cmd_len = sp->CdbLength;
+    hdr.cmdp    = sp->Cdb;
+    if (hdr.dxfer_direction != SG_DXFER_NONE) {
+        hdr.dxfer_len = sp->DataTransferLength;
+        hdr.dxferp    = sp->DataBuffer;
+    }
+    sense_dst   = (unsigned char *)in + sp->SenseInfoOffset;
+    hdr.mx_sb_len = sp->SenseInfoLength;
+    hdr.sbp       = sense_dst;
+    memset(sense_dst, 0, sp->SenseInfoLength);
+    hdr.timeout = (sp->TimeOutValue ? sp->TimeOutValue : 30) * 1000u;  /* ms */
+
+    if (ioctl(fd, SG_IO, &hdr) < 0) {
+        int e = errno;
+        if (e == EINVAL || e == EIO || e == ENOMEM)
+            dk_hint_transfer_limit(fd, sp->DataTransferLength);
+        g_last_error = dk_errno_to_win(e);
+        return FALSE;
+    }
+
+    /* Transport-level failure (no SCSI status to report). */
+    if (hdr.host_status) {
+        g_last_error = (hdr.host_status == 0x03 /* DID_TIME_OUT */) ? 1460 : 1117;
+        return FALSE;
+    }
+    switch (hdr.driver_status & 0x0F) {
+    case 5: /* DRIVER_INVALID */ case 6: /* DRIVER_TIMEOUT */ case 7: /* DRIVER_HARD */
+        g_last_error = ((hdr.driver_status & 0x0F) == 6) ? 1460 : 1117;
+        return FALSE;
+    default: break;   /* OK / SENSE (= CHECK CONDITION, a normal result) */
+    }
+
+    sp->ScsiStatus = hdr.status;
+    sp->DataTransferLength = sp->DataTransferLength >= (ULONG)hdr.resid
+                           ? sp->DataTransferLength - (ULONG)hdr.resid : 0;
+    return TRUE;
 }
 
 /* NULL -> send_scsi() falls back to its direct blocking call. */
@@ -217,4 +424,3 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
     return WAIT_OBJECT_0;
 }
 
-DWORD GetDriveTypeA(LPCSTR root) { (void)root; return DRIVE_UNKNOWN; }

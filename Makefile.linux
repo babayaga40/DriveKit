@@ -27,7 +27,15 @@ build/drivekit_port.c: drivekit.c
 	@mkdir -p build
 	sed -e 's/\(0[xX][0-9a-fA-F]*\)ui64/\1ULL/g' drivekit.c > $@
 
+build/fake_sgio.so: tests/fake_sgio.c
+	@mkdir -p build
+	$(CC) -shared -fPIC -o $@ tests/fake_sgio.c -ldl
+
+# Hardware-free check of the SG_IO layer (fake kernel handler via LD_PRELOAD).
+test: build/drivekit build/fake_sgio.so
+	tests/linux_smoke.sh
+
 clean:
 	rm -rf build
 
-.PHONY: clean
+.PHONY: clean test

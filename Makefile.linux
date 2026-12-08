@@ -1,0 +1,33 @@
+# Makefile.linux -- build DriveKit on Linux WITHOUT modifying drivekit.c
+#
+#   make -f Makefile.linux          # builds build/drivekit
+#   make -f Makefile.linux clean
+#
+# Needs: gcc, make, zlib development files (e.g. apt install zlib1g-dev).
+# drivekit.c is compiled via compat/ shim headers + drivekit_linux.c; the only
+# text rewrite is the MSVC-only 0x...ui64 literal suffix -> ULL, applied to a
+# generated copy in build/ (the source file itself is never touched).
+
+CC      ?= gcc
+CFLAGS  ?= -O2
+WARN     = -Wall -Wno-unused -Wno-format -Wno-format-truncation
+INCS     = -I compat -I .
+FORCE    = -include compat/dk_force.h
+
+# drivekit_functions.c (makeasm) needs headers that are not in the repo yet;
+# link it only when they are present, otherwise a weak stub is used.
+EXTRA    = $(if $(and $(wildcard drivekit_pass84.h),$(wildcard drivekit_pass85.h)),drivekit_functions.c,)
+
+build/drivekit: build/drivekit_port.c drivekit_linux.c drivekit_editor_embedded.c $(EXTRA) $(wildcard *.h compat/*.h)
+	$(CC) -std=gnu99 $(CFLAGS) $(WARN) $(INCS) $(FORCE) \
+	    build/drivekit_port.c drivekit_linux.c drivekit_editor_embedded.c $(EXTRA) \
+	    -lz -o $@
+
+build/drivekit_port.c: drivekit.c
+	@mkdir -p build
+	sed -e 's/\(0[xX][0-9a-fA-F]*\)ui64/\1ULL/g' drivekit.c > $@
+
+clean:
+	rm -rf build
+
+.PHONY: clean

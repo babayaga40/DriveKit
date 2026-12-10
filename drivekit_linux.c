@@ -303,8 +303,12 @@ HANDLE CreateFileA(LPCSTR name, DWORD access, DWORD share, void *sec,
 
     /* O_NONBLOCK: lets sr devices open with an empty tray / no medium. */
     fd = open(paths[idx], O_RDWR | O_NONBLOCK);
-    if (fd < 0 && (errno == EACCES || errno == EROFS))
+    if (fd < 0 && (errno == EACCES || errno == EROFS)) {
         fd = open(paths[idx], O_RDONLY | O_NONBLOCK);
+        if (fd >= 0)
+            fprintf(stderr, "[linux] %s opened read-only: write-type commands will be "
+                            "refused. Run as root (sudo).\n", paths[idx]);
+    }
     if (fd < 0) {
         int e = errno;
         fprintf(stderr, "[linux] cannot open %s: %s%s\n", paths[idx], strerror(e),
@@ -386,6 +390,19 @@ BOOL DeviceIoControl(HANDLE h, DWORD code, void *in, DWORD inLen,
 
     if (ioctl(fd, SG_IO, &hdr) < 0) {
         int e = errno;
+        if (e == EPERM || e == EACCES) {
+            /* The kernel refuses many raw/vendor SCSI commands to
+               unprivileged users before they reach the drive, so what the
+               tool then reports is not an answer from the drive itself. */
+            static int warned;
+            if (!warned) {
+                warned = 1;
+                fprintf(stderr,
+                    "[linux] the kernel refused a SCSI command (%s).\n"
+                    "        Run DriveKit as root (sudo); results without root are not reliable.\n",
+                    strerror(e));
+            }
+        }
         if (e == EINVAL || e == EIO || e == ENOMEM)
             dk_hint_transfer_limit(fd, sp->DataTransferLength);
         g_last_error = dk_errno_to_win(e);

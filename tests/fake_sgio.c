@@ -12,11 +12,13 @@
  *             anything else  -> CHECK CONDITION, ILLEGAL REQUEST / 20h
  * Every request is logged to stderr as: [fake] CDB=.. dir=.. len=.. timeout=..
  * FAKE_SGIO_MODE=timeout  -> report host_status=DID_TIME_OUT for every command
+ * FAKE_SGIO_MODE=eperm    -> fail the ioctl with EPERM (kernel command filter, no root)
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <scsi/sg.h>
@@ -48,6 +50,10 @@ int ioctl(int fd, unsigned long req, ...)
         h->resid = 0; h->sb_len_wr = 0; h->status = 0;
         h->host_status = 0; h->driver_status = 0;
 
+        if (getenv("FAKE_SGIO_MODE") && !strcmp(getenv("FAKE_SGIO_MODE"), "eperm")) {
+            errno = EPERM;
+            return -1;
+        }
         if (getenv("FAKE_SGIO_MODE") && !strcmp(getenv("FAKE_SGIO_MODE"), "timeout")) {
             h->host_status = 0x03;           /* DID_TIME_OUT */
             return 0;

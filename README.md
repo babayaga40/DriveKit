@@ -380,7 +380,7 @@ sudo systemctl stop udisks2       # stop desktop auto-probing before live comman
 sudo ./build/drivekit info D
 ```
 
-Live commands need root (or `cdrom` group membership plus the right capabilities); the kernel filters raw SCSI commands for unprivileged users. A statically linked binary (`cc ... -static`) runs on other distributions without matching glibc.
+Run live commands with `sudo`: the kernel filters raw SCSI commands for unprivileged users, so results without root are not reliable. A statically linked binary (`cc ... -static`) runs on other distributions without matching glibc.
 
 **Tested so far:**
 - Offline tools on Linux: PCAP analyzer and the full-screen PCAP browser (arrow keys, filters, inline disassembler), `disasm`, the ASM editor, `decryptkernel`.

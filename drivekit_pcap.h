@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdarg.h>
 #include <inttypes.h>
 
 #if defined(_WIN32) && !defined(DKPC_NO_WIN32)
@@ -281,6 +282,11 @@ static void dkpc_wb_annotate(FILE *o, const unsigned char *cdb, size_t clen,
         else if (bufid == 0xF0)
             fprintf(o,
                 C_BMAGENTA "  WB Normal FW chunk" C_RESET
+                ": offset=" C_CYAN "0x%06X" C_RESET " len=%u (0x%X)\n",
+                offset, len, len);
+        else if (bufid == 0x00)
+            fprintf(o,
+                C_BCYAN "  WB Kernel chunk (pre-cutoff, bufID 00)" C_RESET
                 ": offset=" C_CYAN "0x%06X" C_RESET " len=%u (0x%X)\n",
                 offset, len, len);
         else
@@ -2100,6 +2106,16 @@ typedef struct {
     unsigned char layout_byte;/* plaintext[0x28]  (normal only)         */
     int has_gen;        /* 1 if gen_marker is valid */
     int has_layout;     /* 1 if layout_byte is valid */
+    /* Human-readable 512-byte text header ("ID : ...", "Revision Level : ...")
+       present at the start of Pioneer kernel AND normal firmware files. */
+    int  has_text;
+    char model[40];     /* "PIONEER BD-RW  BDR-XD06U"  */
+    char revision[16];  /* "1.11"                      */
+    char hw[16];        /* "SAT 8B30"                  */
+    char kver[16];      /* "ID69"                      */
+    char dest[16];      /* "ID69"                      */
+    char ftype[16];     /* "Kernel" / "Normal"         */
+    char gdate[16];     /* "17/06/22"                  */
 } dkpc_fw_info;
 
 /* Extract printable ASCII string from src[0..maxlen-1] into dst (NUL terminated). */
@@ -2109,6 +2125,75 @@ static void dkpc_fw_str(char *dst, const unsigned char *src, size_t maxlen)
     for (i = 0; i < maxlen && src[i] >= 0x20 && src[i] < 0x7F; i++)
         dst[i] = (char)src[i];
     dst[i] = '\0';
+}
+
+/*
+ * Parse the plaintext header block that starts every Pioneer firmware file:
+ *
+ *   ********  Copyright(c) 2000 Pioneer Corporation  ********
+ *   This is microcode file.
+ *   ID : PIONEER BD-RW  BDR-XD06U
+ *   Revision Level : 1.11
+ *   Hardware Version : SAT 8B30
+ *   Kernel Version : ID69
+ *   Destination : ID69
+ *   File Type : Kernel            (or "Normal")
+ *   Generated Date : 17/06/22
+ *
+ * Sets info->has_text (and the text fields) when at least the model line and
+ * one more field are found.  Only the first 0x200 bytes are examined.
+ */
+static void dkpc_fw_text_field(char *dst, size_t dstsz,
+                               const unsigned char *h, size_t n, const char *key)
+{
+    size_t kl = strlen(key), i, o;
+    dst[0] = '\0';
+    for (i = 0; i + kl + 3 <= n; i++) {
+        if (i && h[i - 1] != '\n') continue;             /* must start a line */
+        if (memcmp(h + i, key, kl) != 0) continue;
+        if (h[i + kl] != ' ' || h[i + kl + 1] != ':' || h[i + kl + 2] != ' ')
+            continue;                                      /* "Key : " exactly  */
+        i += kl + 3;
+        for (o = 0; i < n && o + 1 < dstsz && h[i] >= 0x20 && h[i] < 0x7F; i++, o++)
+            dst[o] = (char)h[i];
+        while (o && dst[o - 1] == ' ') o--;                /* trim padding      */
+        dst[o] = '\0';
+        return;
+    }
+}
+
+static void dkpc_fw_parse_text_hdr(const unsigned char *data, size_t data_n,
+                                   dkpc_fw_info *info)
+{
+    size_t n = data_n < 0x200 ? data_n : 0x200;
+    int found;
+    info->has_text = 0;
+    if (n < 0x40 || memcmp(data, "********", 8) != 0) return;
+    dkpc_fw_text_field(info->model,    sizeof(info->model),    data, n, "ID");
+    dkpc_fw_text_field(info->revision, sizeof(info->revision), data, n, "Revision Level");
+    dkpc_fw_text_field(info->hw,       sizeof(info->hw),       data, n, "Hardware Version");
+    dkpc_fw_text_field(info->kver,     sizeof(info->kver),     data, n, "Kernel Version");
+    dkpc_fw_text_field(info->dest,     sizeof(info->dest),     data, n, "Destination");
+    dkpc_fw_text_field(info->ftype,    sizeof(info->ftype),    data, n, "File Type");
+    dkpc_fw_text_field(info->gdate,    sizeof(info->gdate),    data, n, "Generated Date");
+    found = (info->model[0] != 0) + (info->revision[0] != 0) + (info->hw[0] != 0)
+          + (info->kver[0] != 0)  + (info->ftype[0] != 0);
+    info->has_text = (info->model[0] && found >= 2);
+}
+
+/* One banner row: "║  <text padded to the box width>║" (visible width 58). */
+static void dkpc_box_row(const char *col, const char *fmt, ...)
+{
+    char    buf[160];
+    int     len;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    len = (int)strlen(buf);
+    if (len > 54) { buf[54] = '\0'; len = 54; }
+    printf(C_HDR "\xE2\x95\x91  " C_RESET "%s%s" C_RESET "%*s" C_HDR "\xE2\x95\x91" C_RESET "\n",
+           col, buf, 56 - len, "");
 }
 
 /*
@@ -2146,13 +2231,20 @@ static int dkpc_fw_decrypt(const unsigned char *data, size_t data_n,
             if (!plain) return 0;
             dkpc_kf_decrypt(data + 0x200, data + 0x1200, plain);
             /* Pull header fields from the 512-byte envelope header */
-            dkpc_fw_str(info->platform,  data + 0x10, 8);
-            dkpc_fw_str(info->kernel_id, data + 0x18, 6);
+            dkpc_fw_parse_text_hdr(data, data_n, info);
+            if (info->has_text) {
+                strncpy(info->platform,  info->hw,       sizeof(info->platform)  - 1);
+                strncpy(info->kernel_id, info->kver,     sizeof(info->kernel_id) - 1);
+                strncpy(info->build_ver, info->revision, sizeof(info->build_ver) - 1);
+            } else {
+                dkpc_fw_str(info->platform,  data + 0x10, 8);
+                dkpc_fw_str(info->kernel_id, data + 0x18, 6);
+            }
             /* Generation marker lives at plaintext body offset 0xFE */
             info->gen_marker = plain[0xFE];
             info->has_gen    = 1;
             /* Version string: scan header for "X.XX" numeric pattern */
-            {
+            if (!info->has_text) {
                 size_t hi;
                 for (hi = 0; hi + 4 <= 0x10; hi++) {
                     if (data[hi] >= '0' && data[hi] <= '9' &&
@@ -2275,6 +2367,31 @@ static void dkpc_clear(void)
 #endif
 }
 
+/* Describe which parts of a kernel-layout file [off, off+len) a chunk covers:
+ *   0x0000-0x01FF header (text) | 0x0200-0x11FF key block | 0x1200.. body (enc) */
+static void dkpc_kernel_cover(uint32_t off, size_t len, int *has_body,
+                              char *out, size_t cap)
+{
+    static const struct { uint32_t a, b; const char *nm; } R[] = {
+        { 0x0000u, 0x0200u, "hdr" },
+        { 0x0200u, 0x1200u, "key" },
+        { 0x1200u, 0x11200u, "body" }
+    };
+    uint32_t end = off + (uint32_t)len;
+    size_t   i, o = 0;
+    *has_body = 0;
+    out[0] = '\0';
+    for (i = 0; i < 3; i++) {
+        uint32_t lo = off > R[i].a ? off : R[i].a;
+        uint32_t hi = end < R[i].b ? end : R[i].b;
+        if (lo >= hi) continue;
+        if (i == 2) *has_body = 1;
+        o += (size_t)snprintf(out + o, cap - o, "%s%s %X-%X", o ? ", " : "",
+                              R[i].nm, (unsigned)lo, (unsigned)(hi - 1));
+        if (o >= cap) break;
+    }
+}
+
 /*
  * dkpc_disasm_view — interactive H8S/2600 disassembler viewer.
  *
@@ -2308,7 +2425,12 @@ static void dkpc_disasm_view(const dkpc_tx *tx,
     unsigned wb_bufid    = 0;
     uint32_t wb_offset   = 0;
     size_t   wb_len      = 0;
-    const char *chunk_region = NULL; /* set when chunk is in a known region */
+    char     chunk_region[96];       /* what this chunk covers (may be empty) */
+    int      chunk_has_code = 0;     /* 1 only if chunk can hold plain code   */
+    int      kernel_like = 0;
+
+    memset(&info, 0, sizeof(info));
+    chunk_region[0] = '\0';
 
     /* Decode WB CDB if present */
     if (tx && tx->clen >= 10 && tx->cdb[0] == 0x3B) {
@@ -2320,19 +2442,26 @@ static void dkpc_disasm_view(const dkpc_tx *tx,
             wb_len      = ((size_t)tx->cdb[6] << 16)
                         | ((size_t)tx->cdb[7] <<  8)
                         |  (size_t)tx->cdb[8];
-            /* Identify region within the Pioneer kernel fw envelope */
-            if (wb_bufid == 0xFE) {
-                if      (wb_offset < 0x200)
-                    chunk_region = "kernel header (512 B, plaintext)";
-                else if (wb_offset < 0x1200)
-                    chunk_region = "kernel key block (4 KB, NOT code)";
-                else
-                    chunk_region = "kernel body (encrypted — press I on full blob)";
+            /* Pioneer sends the kernel under bufID 0xFE (post-cutoff) or 0x00
+               (pre-cutoff, e.g. XD06 captures: 3 chunks totalling 0x11200).
+               Both use the same file layout: 0x200 text header, 0x1000 key
+               block, 0x10000 encrypted body.                               */
+            kernel_like = (wb_bufid == 0xFE || wb_bufid == 0x00);
+            if (kernel_like) {
+                int body = 0;
+                dkpc_kernel_cover(wb_offset, wb_len ? wb_len : data_n, &body,
+                                  chunk_region, sizeof(chunk_region));
+                chunk_has_code = 0;   /* header / key / ciphertext: never plain code */
             } else if (wb_bufid == 0xF0) {
-                if (wb_offset == 0)
-                    chunk_region = "normal fw start (may include SNSK header)";
+                /* Only the first 0x200 bytes are known to be the text header;
+                   the layout beyond that is not assumed here. */
+                size_t cl = wb_len ? wb_len : data_n;
+                if (wb_offset == 0 && cl > 0x200)
+                    sprintf(chunk_region, "hdr 0-1FF, data 200-%X", (unsigned)(cl - 1));
                 else
-                    chunk_region = "normal fw body chunk";
+                    sprintf(chunk_region, "data %X-%X", (unsigned)wb_offset,
+                            (unsigned)(wb_offset + cl - 1));
+                chunk_has_code = 0;
             }
         }
     }
@@ -2341,6 +2470,8 @@ static void dkpc_disasm_view(const dkpc_tx *tx,
        or when we have no CDB context — partial chunks cannot be decrypted. */
     if (!is_wb_chunk || wb_offset == 0)
         fw_type = dkpc_fw_decrypt(data, data_n, &plain, &plain_n, &disp_base, &info);
+    if (fw_type == 0 && is_wb_chunk && wb_offset == 0)
+        dkpc_fw_parse_text_hdr(data, data_n, &info);   /* first chunk carries the header */
 
     dis_buf = (fw_type > 0 && plain) ? plain : data;
     dis_n   = (fw_type > 0 && plain) ? plain_n : data_n;
@@ -2366,6 +2497,13 @@ static void dkpc_disasm_view(const dkpc_tx *tx,
         printf(C_HDR "║  " C_RESET C_WHITE "Cipher   : " C_RESET C_DIM
                "ror32(ct ^ key, key & 31)  key@0x200 ct@0x1200" C_RESET
                C_HDR "  ║\n" C_RESET);
+        if (info.has_text) {
+            dkpc_box_row(C_BCYAN, "Model    : %s", info.model);
+            dkpc_box_row(C_DIM,   "File: %s   Dest: %s   Built: %s",
+                         info.ftype[0] ? info.ftype : "?",
+                         info.dest[0]  ? info.dest  : "?",
+                         info.gdate[0] ? info.gdate : "?");
+        }
     } else if (fw_type == 2) {
         printf(C_HDR "║  " C_BMAGENTA "H8S/2600  NORMAL FIRMWARE  — DECRYPTED" C_RESET
                C_HDR "                  ║\n" C_RESET);
@@ -2387,27 +2525,38 @@ static void dkpc_disasm_view(const dkpc_tx *tx,
                "ror32(ct ^ key, key & 31)  key@0x200 16384-DW " C_RESET
                C_HDR " ║\n" C_RESET);
     } else if (is_wb_chunk) {
-        /* Single WB chunk — cannot decrypt without the full blob */
-        const char *bufname = wb_bufid == 0xFE ? "Kernel (0xFE)"
-                            : wb_bufid == 0xF0 ? "Normal (0xF0)" : "?";
-        printf(C_HDR "║  " C_BYELLOW "H8S/2600  WB CHUNK  bufID=0x%02X  %-13s" C_RESET
-               C_HDR "         ║\n" C_RESET, wb_bufid, bufname);
+        /* Single WB chunk - cannot decrypt without the full blob */
+        char bufname[48];
+        if (info.has_text && info.ftype[0])
+            snprintf(bufname, sizeof(bufname), "%s (0x%02X)", info.ftype, wb_bufid);
+        else if (wb_bufid == 0xFE) strcpy(bufname, "Kernel (0xFE)");
+        else if (wb_bufid == 0x00) strcpy(bufname, "Kernel (pre-cutoff)");
+        else if (wb_bufid == 0xF0) strcpy(bufname, "Normal (0xF0)");
+        else                       strcpy(bufname, "?");
+        dkpc_box_row(C_BYELLOW, "H8S/2600  WB CHUNK  bufID=0x%02X  %s", wb_bufid, bufname);
         printf(C_HDR "╠══════════════════════════════════════════════════════════╣\n" C_RESET);
-        printf(C_HDR "║  " C_RESET C_WHITE "WB offset: " C_RESET C_CYAN "0x%06X" C_RESET
-               C_WHITE "   Chunk len: " C_RESET C_CYAN "%zu bytes" C_RESET
-               C_HDR "                ║\n" C_RESET,
-               (unsigned)wb_offset, wb_len ? wb_len : data_n);
-        if (chunk_region)
-            printf(C_HDR "║  " C_RESET C_WHITE "Region   : " C_RESET "%s%s" C_RESET
-                   C_HDR "                   ║\n" C_RESET,
-                   /* colour by whether this is actual code or not */
-                   (wb_offset >= 0x1200 || wb_bufid == 0xF0) ? C_DIM : C_BRED,
-                   chunk_region);
-        if (wb_offset >= 0x1200 || wb_bufid == 0xF0)
-            printf(C_HDR "║  " C_RESET C_DIM
-                   "  Tip: use Fw>Reconstruct (T key) then I on full blob" C_RESET
-                   C_HDR "   ║\n" C_RESET);
-        printf(C_HDR "╠══════════════════════════════════════════════════════════╣\n" C_RESET);
+        dkpc_box_row(C_CYAN, "WB offset: 0x%06X   Chunk len: %zu bytes",
+                     (unsigned)wb_offset, wb_len ? wb_len : data_n);
+        if (info.has_text) {
+            dkpc_box_row(C_BCYAN, "Model    : %s", info.model);
+            dkpc_box_row(C_WHITE, "Revision : %s   HW: %s   Kernel: %s",
+                         info.revision[0] ? info.revision : "?",
+                         info.hw[0]       ? info.hw       : "?",
+                         info.kver[0]     ? info.kver     : "?");
+            dkpc_box_row(C_DIM,   "File: %s   Dest: %s   Built: %s",
+                         info.ftype[0] ? info.ftype : "?",
+                         info.dest[0]  ? info.dest  : "?",
+                         info.gdate[0] ? info.gdate : "?");
+        }
+        if (chunk_region[0])
+            dkpc_box_row(chunk_has_code ? C_WHITE : C_BRED, "Covers   : %s", chunk_region);
+        if (!chunk_has_code && kernel_like) {
+            dkpc_box_row(C_DIM, "No plain code here: header / key / ciphertext.");
+            dkpc_box_row(C_DIM, "Tip: T = reconstruct + export, then decryptkernel.");
+        } else if (!chunk_has_code && wb_bufid == 0xF0) {
+            dkpc_box_row(C_DIM, "Header + encrypted data - not plain code.");
+            dkpc_box_row(C_DIM, "Tip: T = reconstruct + export the full file.");
+        }
     } else {
         printf(C_HDR "║  " C_DIM "H8S/2600  RAW PAYLOAD  (no firmware envelope detected)" C_RESET
                C_HDR " ║\n" C_RESET);
@@ -2417,10 +2566,8 @@ static void dkpc_disasm_view(const dkpc_tx *tx,
     }
 
     printf(C_HDR "╠══════════════════════════════════════════════════════════╣\n" C_RESET);
-    printf(C_HDR "║  " C_RESET C_WHITE "Base addr: " C_RESET C_CYAN "0x%06X" C_RESET
-           C_WHITE "   Size: " C_RESET C_CYAN "%zu bytes" C_RESET
-           "  (%zu instructions est.)" C_HDR "   ║\n" C_RESET,
-           (unsigned)disp_base, dis_n, dis_n / 2);
+    dkpc_box_row(C_WHITE, "Base: 0x%06X   Size: %zu B   (~%zu insns)",
+                 (unsigned)disp_base, dis_n, dis_n / 2);
     printf(C_HDR "╚══════════════════════════════════════════════════════════╝\n" C_RESET);
     /* ── Pass 1: collect branch targets → build label table ─────────────── */
     /*
@@ -3433,6 +3580,7 @@ rebuild:
                    "  " C_BCYAN    "1" C_RESET ": 0xFE - Kernel\n"
                    "  " C_BMAGENTA "2" C_RESET ": 0xF0 - Normal firmware\n"
                    "  " C_WHITE    "3" C_RESET ": Enter hex bufID\n"
+                   "  " C_BCYAN    "4" C_RESET ": 0x00 - Kernel (pre-cutoff, e.g. XD06)\n"
                    "  " C_DIM      "Enter: cancel" C_RESET "\n");
             fflush(stdout);
             sel = dkpc_key();
@@ -3440,6 +3588,8 @@ rebuild:
                 dkpc_reconstruct_fw(x, 0xFE, "Kernel");
             } else if (sel == '2') {
                 dkpc_reconstruct_fw(x, 0xF0, "Normal firmware");
+            } else if (sel == '4') {
+                dkpc_reconstruct_fw(x, 0x00, "Kernel (pre-cutoff)");
             } else if (sel == '3') {
                 char buf[8];
                 unsigned bid;
@@ -3605,10 +3755,12 @@ rebuild:
         else if (line[0] == 't') {
             printf("Reconstruct: "
                    C_BCYAN "k" C_RESET "=Kernel(FE)  "
+                   C_BCYAN "p" C_RESET "=Kernel(00, pre-cutoff)  "
                    C_BMAGENTA "n" C_RESET "=Normal(F0)  or hex bufID: ");
             fflush(stdout);
             if (!fgets(line, sizeof(line), stdin)) break;
             if      (line[0] == 'k') dkpc_reconstruct_fw(&x, 0xFE, "Kernel");
+            else if (line[0] == 'p') dkpc_reconstruct_fw(&x, 0x00, "Kernel (pre-cutoff)");
             else if (line[0] == 'n') dkpc_reconstruct_fw(&x, 0xF0, "Normal firmware");
             else {
                 unsigned bid = (unsigned)strtoul(line, NULL, 16);

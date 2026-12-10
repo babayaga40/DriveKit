@@ -32,6 +32,16 @@
 #include <io.h>
 #endif
 
+/* Linux/Unix: the full-screen browser reads single keys through termios
+   (see dkpc_key below) instead of conio's _getch(). */
+#if !defined(_WIN32) && (defined(__linux__) || defined(__unix__) || defined(__APPLE__))
+#define DKPC_POSIX_TTY 1
+#include <termios.h>
+#include <unistd.h>
+#include <poll.h>
+#include <signal.h>
+#endif
+
 #define DKPC_MAX_BLOCK  (64u * 1024u * 1024u)
 #define DKPC_PREVIEW    256u
 
@@ -2933,7 +2943,87 @@ static void dkpc_workspace(const dkpc_record *r)
     free(data);
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(DKPC_POSIX_TTY)
+#ifdef DKPC_POSIX_TTY
+/* ── POSIX terminal helpers ──────────────────────────────────────────────── */
+static void dkpc_vt_init(void) { /* ANSI is native on Unix terminals */ }
+
+/* Read one byte, waiting at most ms (ms < 0 = forever). -1 on timeout/EOF. */
+static int dkpc_getb(int ms)
+{
+    unsigned char c;
+    struct pollfd p;
+    p.fd = 0; p.events = POLLIN; p.revents = 0;
+    if (ms >= 0 && poll(&p, 1, ms) <= 0) return -1;
+    if (read(0, &c, 1) != 1) return -1;
+    return c;
+}
+
+/* Same key codes as the Windows build: arrows/page keys are 256 + the
+   conio scan code (Up=328 Down=336 Left=331 Right=333 PgUp=329 PgDn=337
+   Home=327 End=335 Del=339), Enter=13, Backspace=8, Esc=27.
+   The terminal is put into raw mode only while waiting for the key, so
+   the line-input prompts elsewhere in the browser keep working normally. */
+static int dkpc_key(void)
+{
+    struct termios oldt, raw;
+    int k;
+
+    fflush(stdout);
+    if (tcgetattr(0, &oldt) != 0) {          /* stdin is not a terminal */
+        k = getchar();
+        return k == EOF ? 'q' : k;
+    }
+    raw = oldt;
+    raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | ISIG);
+    raw.c_cc[VMIN]  = 1;
+    raw.c_cc[VTIME] = 0;
+    tcsetattr(0, TCSANOW, &raw);
+
+    k = dkpc_getb(-1);
+    if (k < 0) {
+        k = 'q';
+    } else if (k == 27) {
+        int c2 = dkpc_getb(40);
+        if (c2 == '[' || c2 == 'O') {
+            int num = 0, c3;
+            while ((c3 = dkpc_getb(40)) >= 0) {
+                if (c3 >= '0' && c3 <= '9') { num = num * 10 + (c3 - '0'); continue; }
+                if (c3 == ';') { num = 0; continue; }
+                switch (c3) {
+                case 'A': k = 328; break;
+                case 'B': k = 336; break;
+                case 'C': k = 333; break;
+                case 'D': k = 331; break;
+                case 'H': k = 327; break;
+                case 'F': k = 335; break;
+                case '~':
+                    switch (num) {
+                    case 1: case 7: k = 327; break;
+                    case 4: case 8: k = 335; break;
+                    case 5: k = 329; break;
+                    case 6: k = 337; break;
+                    case 3: k = 339; break;
+                    default: k = 0;  break;
+                    }
+                    break;
+                default: k = 0; break;
+                }
+                break;
+            }
+            if (k == 27) k = 0;              /* truncated sequence */
+        }                                     /* else: a bare Esc key */
+    } else if (k == '\n') {
+        k = 13;
+    } else if (k == 127) {
+        k = 8;
+    }
+
+    tcsetattr(0, TCSANOW, &oldt);
+    if (k == 3) { raise(SIGINT); k = 'q'; }   /* Ctrl-C, ISIG was off */
+    return k;
+}
+#else
 /* ── Windows console helpers ─────────────────────────────────────────────── */
 static void dkpc_vt_init(void)
 {
@@ -2950,6 +3040,7 @@ static int dkpc_key(void)
         return 256 + _getch();
     return k;
 }
+#endif /* DKPC_POSIX_TTY / Windows */
 
 /* ── Hex search helper ───────────────────────────────────────────────────── */
 /* Returns offset of first match of pat[plen] in buf[blen], or SIZE_MAX. */
@@ -3632,8 +3723,13 @@ static int dk_pcap_browse(const char *path, int opcode)
         if (!view) { dkpc_free_index(&x); return 1; }
     }
 
-#ifdef _WIN32
-    if (_isatty(_fileno(stdin)) && _isatty(_fileno(stdout))) {
+#if defined(_WIN32) || defined(DKPC_POSIX_TTY)
+#ifdef DKPC_POSIX_TTY
+#define DKPC_IS_TTY() (isatty(0) && isatty(1))
+#else
+#define DKPC_IS_TTY() (_isatty(_fileno(stdin)) && _isatty(_fileno(stdout)))
+#endif
+    if (DKPC_IS_TTY()) {
         dkpc_vt_init();
         dkpc_interactive(path, &x, view, opcode, base_us);
         free(view);

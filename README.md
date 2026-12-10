@@ -237,7 +237,7 @@ Note: WRITE BUFFER offsets ≠ file offsets; they are not proven physical NAND a
 - Protocol (same sequence as the pre-cutoff downgrade above, unchanged on Linux): session token (`READ BUFFER 0xA0`) → unlock trigger (`mode=0x04 bufID=0xFF`) → flat 3-chunk kernel (`FE` at `0x000000`/`0x008000`/`0x010000`, lengths `0x8000`/`0x8000`/`0x1200`) → Normal in 60 chunks → no extra pass → commit trigger (`mode=0x05`, 12-byte CDB `3B 05 FF 00 00 00 00 01 00 00 00 00`)
 - Model string: `PIONEER BDR-212T` (from `g_mdl_map[0x8F01]`); unlock/commit key: `0xEE9A5CDB` (platform 8F01 / kernel ID43)
 - Commit returned **GOOD**; the drive reflashed internally (~13-20 s). After a power cycle `drivekit info` identified the drive as BDR-S12U, firmware **1.02**, date `22/03/07`, kernel ID43
-- DriveKit's own pre/post check changed from `UHD: No` to `UHD: Yes`
+- DriveKit's own pre/post check changed from `UHD: No` to `UHD: Yes`; a real UHD test on the drive and a post-flash `b0dumpfw` comparison were both reported as passing by the tester
 - One flash on one drive so far; see [Linux](#linux-experimental)
 
 **UHD Blu-ray drive-level LibreDrive rip — BDR-XD07U (December 2026, DriveKit verified):**

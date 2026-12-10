@@ -2,7 +2,7 @@
 ### Optical Drive Research Toolkit
 **by cPix / Razor 1911 (c) 2026**
 
-Combined optical drive & storage research toolkit for Windows (Linux support planned), targeting Pioneer BD-R/BD-RE optical drives. All functionality is bundled into a single binary, with the operation selected via a command-line subcommand.
+Combined optical drive & storage research toolkit for Windows and Linux (the Linux port is experimental, see [Linux](#linux-experimental)), targeting Pioneer BD-R/BD-RE optical drives. All functionality is bundled into a single binary, with the operation selected via a command-line subcommand.
 
 ---
 
@@ -364,7 +364,41 @@ cl.exe drivekit.c ^
 
 Use the complete source tree with existing disassembler dependencies, `drivekit_pcap.h`, zlib and `zlib_decomp_stubs.c`. PCAP pass archives are incremental updates; do not compile the standalone `test.c` harness into DriveKit.
 
-**Linux (GCC):** Full application support is planned; the offline PCAP parser is portable C99. The Windows keyboard explorer is not available in the portable build.
+**Linux (GCC):** build with `make -f Makefile.linux` (needs `build-essential` and `zlib1g-dev`). `drivekit.c` is compiled unmodified; the Windows API surface is supplied by `compat/` and `drivekit_linux.c`. See the [Linux](#linux-experimental) section and `LINUX.md`.
+
+---
+
+## Linux (experimental)
+
+The same `drivekit.c` builds on Linux without changes. The Windows API calls it uses are provided by small shim headers in `compat/` and by `drivekit_linux.c`, which maps the SCSI pass-through to the Linux `SG_IO` ioctl. Optical drives `/dev/sr0`, `/dev/sr1`, ... appear as drive letters `D:`, `E:`, ... and the mapping is printed the first time a drive is opened (`[linux] D: = /dev/sr0`).
+
+```
+sudo apt install build-essential zlib1g-dev
+make -f Makefile.linux            # -> build/drivekit
+make -f Makefile.linux test       # hardware-free self-test of the SG_IO layer
+sudo systemctl stop udisks2       # stop desktop auto-probing before live commands
+sudo ./build/drivekit info D
+```
+
+Live commands need root (or `cdrom` group membership plus the right capabilities); the kernel filters raw SCSI commands for unprivileged users. A statically linked binary (`cc ... -static`) runs on other distributions without matching glibc.
+
+**Tested so far:**
+- Offline tools on Linux: PCAP analyzer and the full-screen PCAP browser (arrow keys, filters, inline disassembler), `disasm`, the ASM editor, `decryptkernel`.
+- Real drive (Pioneer BDR-S12U, SAT 8F01 / kernel ID43): `info`, `b0dumpfw` and a crossflash run.
+
+Flashing from Linux has been done once on one drive. Treat it as experimental, use a drive you can afford to lose, and keep the full terminal output.
+
+![PCAP Explorer on Linux](images/linux_pcap_browser.png)
+
+![Linux: drive information (BDR-S12U)](images/linux_drive_info.png)
+
+![Linux: b0dumpfw extracting Kernel, Normal and COMP streams](images/linux_b0dumpfw_result.png)
+
+![Linux: crossflash - compatibility check and confirmation](images/linux_crossflash_plan.png)
+
+![Linux: crossflash - transfer and commit](images/linux_crossflash_done.png)
+
+![Linux: ASM editor with firmware verification](images/linux_asm_editor.png)
 
 ---
 

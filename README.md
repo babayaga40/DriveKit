@@ -206,6 +206,8 @@ The encrypted kernel SHA-256 matched the complete kernel reconstructed from Heis
    Drive reflashes internally after GOOD — wait 13s before reconnecting
 ```
 
+**Linux:** the same downgrade sequence was run unchanged through the Linux `SG_IO` path on a pre-cutoff BDR-S12U (SAT 8F01 / ID43). There the Normal firmware is `0x1DBF00` bytes sent in 60 chunks, and the DriveKit output shows the kernel SHA-256 of the flat `0x11200` bytes before the transfer. See the entry under *Confirmed working*.
+
 **Commit timing:** In the successful Heisenberg upgrade capture, commit followed the last Normal transfer by about **62.5 ms**; the next captured device command occurred about **12.61 s after commit**. The successful DriveKit downgrade also committed immediately after the single Normal pass. The ~13-second validation/reflash interval is **after** commit, not a required sleep before it. Earlier `04/4C/02` failures were observed with different staging sequences; those captures do not isolate pre-commit delay as the sole cause.
 
 **Kernel file layout (0x11200 bytes total) — flat binary format (post-cutoff kernel):**
@@ -228,6 +230,15 @@ Note: WRITE BUFFER offsets ≠ file offsets; they are not proven physical NAND a
 ---
 
 ## ✅ CONFIRMED WORKING
+
+**Crossflash from Linux — BDR-S12U (December 2026, DriveKit verified, first flash through the Linux `SG_IO` path):**
+- Drive: BDR-S12U (SAT 8F01/ID43, serial prefix `SFDL`, pre-cutoff; firmware date `22/03/07`), run on native Linux as root with `udisks2` stopped
+- Files: Kernel `S8F01430.100` (revision 1.00, `19/01/10`, `0x11200` bytes) + Normal `S8F01431.102` (revision 1.02, `22/03/07`, `0x1DBF00` bytes = 60 chunks)
+- Protocol (same sequence as the pre-cutoff downgrade above, unchanged on Linux): session token (`READ BUFFER 0xA0`) → unlock trigger (`mode=0x04 bufID=0xFF`) → flat 3-chunk kernel (`FE` at `0x000000`/`0x008000`/`0x010000`, lengths `0x8000`/`0x8000`/`0x1200`) → Normal in 60 chunks → no extra pass → commit trigger (`mode=0x05`, 12-byte CDB `3B 05 FF 00 00 00 00 01 00 00 00 00`)
+- Model string: `PIONEER BDR-212T` (from `g_mdl_map[0x8F01]`); unlock/commit key: `0xEE9A5CDB` (platform 8F01 / kernel ID43)
+- Commit returned **GOOD**; the drive reflashed internally (~13-20 s). After a power cycle `drivekit info` identified the drive as BDR-S12U, firmware **1.02**, date `22/03/07`, kernel ID43
+- DriveKit's own pre/post check changed from `UHD: No` to `UHD: Yes`
+- One flash on one drive so far; see [Linux](#linux-experimental)
 
 **UHD Blu-ray drive-level LibreDrive rip — BDR-XD07U (December 2026, DriveKit verified):**
 - Drive: BDR-XD07U (SAT 8D31/ID69, firmware 1.06, post-cutoff / LibreDrive-capable via two-stage LOG SELECT)

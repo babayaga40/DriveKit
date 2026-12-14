@@ -8225,6 +8225,27 @@ static DWORD pioneer_key_lookup(WORD platform_id, const char *kernel_id)
     return PIONEER_DEFAULT_KEY;
 }
 
+/* Key-table value used by the diagnostic cross-checks (b0key, b0scankey, scankey).
+ * Prefer the exact (platform, kernel ID) row - the same row flash/crossflash use
+ * through pioneer_key_lookup() - and only fall back to the platform-only switch
+ * when the kernel ID is unknown or has no row. Comparing against the platform-only
+ * value alone reported a false MISMATCH on drives whose kernel ID has its own key
+ * (for example SAT 8F01 / ID43: 0xEE9A5CDB vs the generic 0xC2DAB751). */
+static DWORD pioneer_key_known(WORD platform_id, const char *kernel_id)
+{
+    size_t i;
+
+    if (platform_id && kernel_id && kernel_id[0]) {
+        for (i = 0; i < sizeof(pioneer_keys) / sizeof(pioneer_keys[0]); i++) {
+            if (pioneer_keys[i].platform_id == platform_id &&
+                pioneer_keys[i].kernel_id != NULL &&
+                strncmp(pioneer_keys[i].kernel_id, kernel_id, 4) == 0)
+                return pioneer_keys[i].key;
+        }
+    }
+    return pioneer_key(platform_id, 0);
+}
+
 
 static int cmd_keycheck(void)
 {
@@ -13642,10 +13663,9 @@ static int cmd_b0key(void)
            skm.key[0], skm.key[1], skm.key[2], skm.key[3]);
     printf("  LE DWORD               : 0x%08lX\n\n", (unsigned long)le);
 
-    /* Use pioneer_key() (switch-based, platform ID only) for cross-check.
-       pioneer_key_lookup() requires a kernel_id string and falls back to
-       the universal default when NULL is passed. */
-    known = pioneer_key(g_driveID, 0);
+    /* Cross-check against the (platform, kernel ID) key-table row when the
+       kernel ID is known, else the platform-only switch (pioneer_key_known). */
+    known = pioneer_key_known(g_driveID, g_kernelID);
     if (known && known == le)
         printf("  Cross-check: matches key-table entry 0x%08lX  OK\n", (unsigned long)known);
     else if (known && known != le)
@@ -13997,7 +14017,7 @@ static int cmd_b0scankey(void)
                 if (result == 1) {
                     DWORD le = (DWORD)m.key[0] | ((DWORD)m.key[1]<<8)
                              | ((DWORD)m.key[2]<<16) | ((DWORD)m.key[3]<<24);
-                    DWORD known = pioneer_key(g_driveID, 0);
+                    DWORD known = pioneer_key_known(g_driveID, g_kernelID);
                     printf("\n");
                     printf("  +--------------------------------------------------+\n");
                     printf("  |  B0SCANKEY — LIVE FIRMWARE IDENTIFICATION        |\n");
@@ -14584,7 +14604,7 @@ static int cmd_scankey(void)
             printf("           Extracted key is NOT valid. Use key-table entry or hardware capture.\n");
         }
         /* Cross-check against known key table */
-        DWORD known = pioneer_key(g_driveID, 0);
+        DWORD known = pioneer_key_known(g_driveID, g_kernelID);
         if (known && known != le) {
             printf("  WARNING: extracted key 0x%08lX differs from key-table entry 0x%08lX\n",
                    (unsigned long)le, (unsigned long)known);

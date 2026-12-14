@@ -837,7 +837,7 @@ Unlock key (LE DWORD)        : 0x08A98AF2
 Cross-check: matches key-table entry for SAT 8B30 / ID69  ✓ MATCH
 ```
 
-The cross-check uses `pioneer_key(driveID, 0)` — the platform-ID switch table — not `pioneer_key_lookup()`. A MATCH means the extracted value agrees with the compiled-in key; a mismatch is flagged with both values so you can decide which to trust. `b0key` does not write any firmware; it is a read-only diagnostic.
+The cross-check compares against the key-table row for the drive's platform **and kernel ID** (the same row `flash` uses), and falls back to the platform-only switch table `pioneer_key(driveID, 0)` only when the kernel ID is unknown or has no row. (Earlier versions compared against the platform-only value and reported a false MISMATCH on drives such as SAT 8F01 / ID43.) A MATCH means the extracted value agrees with the compiled-in key; a mismatch is flagged with both values so you can decide which to trust. `b0key` does not write any firmware; it is a read-only diagnostic.
 
 ### `b0scankey`
 

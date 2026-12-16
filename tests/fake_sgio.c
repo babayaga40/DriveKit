@@ -125,8 +125,8 @@ int ioctl(int fd, unsigned long req, ...)
                     for (i = 0; i < h->dxfer_len; i++) {
                         unsigned long w = (a + i) & 0x7FFFUL;
                         b[i] = (unsigned char)((w * 131UL + (w >> 8) * 17UL) ^ (w >> 3));
+                        if (w < 4) b[i] = (unsigned char)(w < 2 ? 0xFF : 0x02);
                     }
-                    if ((a & 0x7FFFUL) == 0 && h->dxfer_len >= 4) { b[0] = 0xFF; b[1] = 0xFF; b[2] = 0x02; b[3] = 0x02; }
                     return 0;
                 }
                 if ((c[1] & 0x1F) == 0x03) {                    /* buffer descriptor: 256 KiB */

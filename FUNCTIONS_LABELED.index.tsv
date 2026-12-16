@@ -1,0 +1,2 @@
+record_type	entry_hex	status	unique_call_sites	first_caller_hex	caller_addresses_hex	return_addresses_hex	instructions	return_count	failure_reason	evidence	discovery_occurrences	stop_address_hex	stop_bytes_hex	failure_category
+PASS45_AUDIT	entry_hex	status	stop_address_hex	instructions	returns	indirect_calls	decode_charges	limitations

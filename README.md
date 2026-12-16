@@ -453,6 +453,8 @@ Offline PCAP commands take a capture filename instead of a drive letter.
 | `probevendor` | Probe vendor commands 0xC0-0xFF |
 | `rawdump` | Raw READ BUFFER dump |
 | `checkcompat` | Check crossflash compatibility |
+| `diag` | Read-only diagnostics: reads the 16 KiB diagnostic circular buffer (READ BUFFER 0xFC) and the 0x400-word parameter surface (READ BUFFER 0xA0), prints a summary and saves `<base>_fc.bin`, a decoded `<base>_fc.txt` (record framing, codes, signed values) and `<base>_a0.bin` (`--out base`; `--more` adds the small fixed status/record surfaces D0, E0, E1, E5, E6, E7, A4, A8, 50). Writes nothing; drives that don't implement a selector just report it. Needs root on Linux |
+| `report` | Read-only, paste-ready drive summary: model, firmware, platform, kernel ID, era, unlock key (and whether the key table has a row for it). Serial is masked unless `--serial`; `--out file` also saves it. Also reports whether the drive's live Normal firmware carries the UHD signature (read-only 0xB0 access, the same route as `b0scankey`; `--no-uhd` skips it, `--uhd` forces it). No flash writes |
 | `sendcdb` | Send raw SCSI CDB |
 | `resetnormal` | Attempt to exit kernel/service mode |
 | `hwdump` | Dump H8S/2600 kernel from RAM via `0xB0` — works on both pre and post-cutoff |
@@ -743,8 +745,10 @@ year letter (N=2022, O=2023, P=2024...)
 |----|-------------|
 | `0x41` | H8S/2600 kernel dump enable — zero-length WRITE BUFFER (12-byte CDB). Pre-cutoff: offset `0x00AAAA`. Post-cutoff: offset `0xA5AAAA`. Drive requires power cycle between attempts |
 | `0x92` | Drive config + factory calibration |
-| `0xA0` | Model string + unlock key (post-cutoff) / capability data (pre-cutoff) |
-| `0xB0` | Live firmware/memory stream containing decrypted Kernel and Normal on tested drives. Sequential capture begins at live offset `0x100000`; Kernel at `0x400000`, Normal at `0x410000`. `hwdump` uses 2 KiB chunks; `b0dumpfw`/`b0scankey` use 32 KiB chunks. **Treat as a sequential stream; do not assume arbitrary seeking works.** See [Live Firmware Extraction](#live-firmware-extraction-b0scankey--b0dumpfw). |
+| `0xA0` | Parameter surface: 0x400 big-endian words. Holds ASCII text with each byte pair swapped (hardware model name, serial), a factory adjustment string and calibration tables; `0xFFFF` = erased, `0xAAAA` = unused fill. Also model string + unlock key (post-cutoff) / capability data (pre-cutoff). `diag` reads it (read only) |
+| `0xFC` | Diagnostic circular log, 16 KiB (`READ BUFFER` 0xFC, 0x4000 bytes). Records: `55 AA <ts:3> <id:3> <len> <payload>`, with periodic `55 BB` blocks (`SAT 8D31` + 4 bytes). The identity block (firmware revision/date, serial, factory string) is logged one character per record at each power-up. Event ids are not yet decoded. `diag` reads and decodes it (read only); seen on a BDR-XD07U (SAT 8D31), support on other firmware not confirmed |
+| `0xD0` `0xE0` `0xE1` `0xE5` `0xE6` `0xE7` `0xA4` `0xA8` `0x50` | Small fixed status/record surfaces read by `diag --more` (support varies by firmware; contents not yet decoded) |
+| `0xB0` | Live firmware/memory stream containing decrypted Kernel and Normal on tested drives. Sequential capture begins at live offset `0x100000`; Kernel at `0x400000`, Normal at `0x410000`. `hwdump` uses 2 KiB chunks; `b0dumpfw`/`b0scankey` use 32 KiB chunks. **Seeking works at least on a post-cutoff BDR-XD07U (SAT 8D31/ID69, FW 1.06): `report` read the Normal image directly at `0x410000` without crawling from `0x100000`. Not yet confirmed on pre-cutoff drives, so the tools keep the sequential stream as a fallback.** See [Live Firmware Extraction](#live-firmware-extraction-b0scankey--b0dumpfw). |
 | `0xF1` | Drive identity: serial, platform, kernel ID, firmware version |
 | `0xF4` | NAND flash contents — readable without unlock on post-cutoff drives. MakeMKV reads in sequential `0xA4` chunks |
 | `0xFE` | Kernel/token write target (crossflash protocol) |

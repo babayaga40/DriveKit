@@ -9642,6 +9642,8 @@ static void print_help(void)
     printf("  modelcheck    Pioneer model lookup and internal model string\n");
     printf("  keycheck      Show unlock key for connected drive\n");
     printf("  checkcompat   Check drive against compatibility.json\n");
+    printf("  report        Read-only drive summary to paste into posts (--out file, --serial, --uhd, --no-uhd)\n");
+    printf("  diag          Read-only diagnostics: 0xFC diagnostic log + 0xA0 parameter words (--out base, --more)\n");
     printf("  probevendor   Probe vendor opcodes 0xC0-0xFF\n");
     printf("  probef0       Probe READ BUFFER IDs 0xF0-0xFF (dumps all buffers incl 0xF1)\n");
     printf("  probeb0       Read/decode RS8801 buffer 0xB0\n");
@@ -11592,6 +11594,9 @@ static int dk_pcap_command(int argc, char **argv)
     return dk_pcap_analyze(path, opcode, stdout, detail);
 }
 
+#include "drivekit_report.h"   /* report command (read-only drive summary) */
+#include "drivekit_diag.h"     /* diag command (read-only 0xFC log + 0xA0 parameters) */
+
 int main(int argc, char *argv[])
 {
     int    ret = 0;
@@ -11639,6 +11644,16 @@ int main(int argc, char *argv[])
             g_force = 1;
         } else if (strcmp(argv[i], "--key") == 0 && i+1 < argc) {
             g_key_override = (DWORD)strtoul(argv[++i], NULL, 16);
+        } else if (strcmp(argv[i], "--serial") == 0) {
+            g_report_serial = 1;
+        } else if (strcmp(argv[i], "--more") == 0) {
+            g_diag_more = 1;
+        } else if (strcmp(argv[i], "--uhd") == 0) {
+            g_report_uhd = 1;
+        } else if (strcmp(argv[i], "--no-uhd") == 0) {
+            g_report_uhd = -1;
+        } else if (strcmp(argv[i], "--out") == 0 && i+1 < argc) {
+            strncpy(g_report_out, argv[++i], sizeof(g_report_out)-1);
         } else if (strcmp(argv[i], "--patch") == 0) {
             g_patch_flag = 1;
         } else if (strcmp(argv[i], "--fakedate") == 0) {
@@ -11881,12 +11896,16 @@ int main(int argc, char *argv[])
         strcmp(cmd, "xordiff")     != 0 &&
         strcmp(cmd, "triggerflash")!= 0 &&
         strcmp(cmd, "dumpfw")      != 0 &&
+        strcmp(cmd, "report")      != 0 &&
+        strcmp(cmd, "diag")        != 0 &&
         strcmp(cmd, "unlock")      != 0 &&
         strcmp(cmd, "brutekey")    != 0)
         print_drive_info(g_hDrive, g_drivePath);
 
     if      (strcmp(cmd, "inquiry")     == 0) ret = cmd_inquiry();
     else if (strcmp(cmd, "info")        == 0) ret = cmd_inquiry();
+    else if (strcmp(cmd, "report")      == 0) ret = cmd_report();
+    else if (strcmp(cmd, "diag")        == 0) ret = cmd_diag();
     else if (strcmp(cmd, "driveinfo")  == 0) ret = cmd_driveinfo2();
     else if (strcmp(cmd, "probef0")     == 0) ret = cmd_probef0();
     else if (strcmp(cmd, "rawdump")     == 0) ret = cmd_rawdump();

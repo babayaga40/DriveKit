@@ -413,6 +413,40 @@ static int cmd_f4scan(void)
                             verdict = "different data";
                         printf("    offset 0x%06lX: %s\n", (unsigned long)po, verdict);
                     }
+                    /* does a longer single transfer return more distinct data? */
+                    printf("\n  length test (one read of N bytes at offset 0; do later 32 KiB windows differ from the first?):\n");
+                    {
+                        static const DWORD lens[] = { 0x10000UL, 0x20000UL, 0x80000UL, 0x100000UL };
+                        size_t li;
+                        for (li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+                            UCHAR *tmp = (UCHAR *)malloc(lens[li]);
+                            DWORD  w, nw = lens[li] / 0x8000UL, differ = 0;
+                            if (!tmp) continue;
+                            memset(tmp, 0, lens[li]);
+                            if (rb_data(0xF4, 0, tmp, lens[li], sense) != 0) {
+                                printf("    length 0x%06lX: refused (key=%02X ASC=%02X/%02X)\n", (unsigned long)lens[li],
+                                       (unsigned)(sense[2] & 0x0F), sense[12], sense[13]);
+                            } else {
+                                for (w = 1; w < nw; w++)
+                                    if (memcmp(tmp + w * 0x8000UL, tmp, 0x8000UL) != 0) differ++;
+                                printf("    length 0x%06lX: answered, %lu of %lu later 32 KiB window(s) differ from the first\n",
+                                       (unsigned long)lens[li], (unsigned long)differ, (unsigned long)(nw - 1));
+                            }
+                            free(tmp);
+                        }
+                    }
+                    /* is there a read pointer? three small reads in a row at offset 0 */
+                    {
+                        UCHAR r1[0xA4], r2[0xA4], r3[0xA4];
+                        if (rb_data(0xF4, 0, r1, 0xA4, sense) == 0 && rb_data(0xF4, 0, r2, 0xA4, sense) == 0
+                            && rb_data(0xF4, 0, r3, 0xA4, sense) == 0)
+                            printf("\n  three consecutive 0xA4-byte reads at offset 0: %s\n",
+                                   (memcmp(r1, r2, 0xA4) == 0 && memcmp(r2, r3, 0xA4) == 0)
+                                   ? "identical (no read pointer that advances per read)"
+                                   : "DIFFERENT (the buffer advances between reads)");
+                        else
+                            printf("\n  small-read test: refused\n");
+                    }
                     printf("\n");
                 }
                 if (off == 2 * F4_CHUNK && memcmp(buf + F4_CHUNK, buf, F4_CHUNK) == 0

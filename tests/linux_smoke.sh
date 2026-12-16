@@ -72,6 +72,8 @@ rm -f /tmp/dk_f4_t_f4.bin /tmp/dk_f4_t2.bin
 out=$(FAKE_SGIO_DRIVE=s12u FAKE_SGIO_F4=wrap run $BIN f4scan D --out /tmp/dk_f4_w </dev/null)
 check "f4scan: bogus capacity noticed"        "$out" "capacity equals bytes 1..3 of the data"
 check "f4scan: offset test runs"              "$out" "offset test"
+check "f4scan: length test runs"             "$out" "length 0x100000: answered, 0 of 31 later"
+check "f4scan: no advancing pointer"          "$out" "identical (no read pointer"
 check "f4scan: repeating window stops sweep"  "$out" "first three 32 KiB reads are identical"
 check "f4scan: only 32 KiB saved"             "$out" "saved 32768 bytes"
 rm -f /tmp/dk_f4_w_f4.bin

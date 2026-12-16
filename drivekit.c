@@ -9644,6 +9644,7 @@ static void print_help(void)
     printf("  checkcompat   Check drive against compatibility.json\n");
     printf("  report        Read-only drive summary to paste into posts (--out file, --serial, --uhd, --no-uhd)\n");
     printf("  diag          Read-only diagnostics: 0xFC diagnostic log + 0xA0 parameter words (--out base, --more)\n");
+    printf("  f4scan        Read-only survey of the 0xF4 NAND buffer, or analyse a saved dump (--file dump.bin [--file2 other.bin])\n");
     printf("  probevendor   Probe vendor opcodes 0xC0-0xFF\n");
     printf("  probef0       Probe READ BUFFER IDs 0xF0-0xFF (dumps all buffers incl 0xF1)\n");
     printf("  probeb0       Read/decode RS8801 buffer 0xB0\n");
@@ -11596,6 +11597,7 @@ static int dk_pcap_command(int argc, char **argv)
 
 #include "drivekit_report.h"   /* report command (read-only drive summary) */
 #include "drivekit_diag.h"     /* diag command (read-only 0xFC log + 0xA0 parameters) */
+#include "drivekit_f4.h"       /* f4scan command (read-only 0xF4 survey / offline analysis) */
 
 int main(int argc, char *argv[])
 {
@@ -11690,6 +11692,7 @@ int main(int argc, char *argv[])
     } /* end arg parse block */
 
     /* File-only commands need no drive, no banner, no prompts — dispatch immediately */
+    if (strcmp(cmd, "f4scan") == 0 && g_outFile[0]) return cmd_f4scan();   /* offline analysis of a saved dump */
     if (strcmp(cmd, "xordiff")       == 0) return cmd_xordiff();
     if (strcmp(cmd, "patchfw")       == 0) return cmd_patchfw();
     if (strcmp(cmd, "decryptkernel")    == 0) return cmd_decryptkernel();
@@ -11898,6 +11901,7 @@ int main(int argc, char *argv[])
         strcmp(cmd, "dumpfw")      != 0 &&
         strcmp(cmd, "report")      != 0 &&
         strcmp(cmd, "diag")        != 0 &&
+        strcmp(cmd, "f4scan")      != 0 &&
         strcmp(cmd, "unlock")      != 0 &&
         strcmp(cmd, "brutekey")    != 0)
         print_drive_info(g_hDrive, g_drivePath);
@@ -11906,6 +11910,7 @@ int main(int argc, char *argv[])
     else if (strcmp(cmd, "info")        == 0) ret = cmd_inquiry();
     else if (strcmp(cmd, "report")      == 0) ret = cmd_report();
     else if (strcmp(cmd, "diag")        == 0) ret = cmd_diag();
+    else if (strcmp(cmd, "f4scan")      == 0) ret = cmd_f4scan();
     else if (strcmp(cmd, "driveinfo")  == 0) ret = cmd_driveinfo2();
     else if (strcmp(cmd, "probef0")     == 0) ret = cmd_probef0();
     else if (strcmp(cmd, "rawdump")     == 0) ret = cmd_rawdump();

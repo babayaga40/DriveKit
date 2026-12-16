@@ -55,6 +55,20 @@ out=$(FAKE_SGIO_DRIVE=s12u FAKE_SGIO_DIAG=1 run $BIN diag D --more --out /tmp/dk
 check "diag --more: answered surface saved"  "$out" "saved 32 bytes to /tmp/dk_diag_m_status_e0.bin"
 check "diag --more: refusal reported"         "$out" "refused (key=05 ASC=20/00)"
 rm -f /tmp/dk_diag_m_*
+out=$(FAKE_SGIO_DRIVE=s12u FAKE_SGIO_F4=1 run $BIN f4scan D --out /tmp/dk_f4_t </dev/null)
+check "f4scan: capacity from descriptor"      "$out" "capacity reported by the drive: 0x40000"
+check "f4scan: dump saved"                    "$out" "dk_f4_t_f4.bin"
+check "f4scan: map shows erased, zero, random"    "$out" "000000  F0RR"
+check "f4scan: finds the 64 KiB repeat period" "$out" "period 0x10000"
+check "f4scan: finds the plaintext header"    "$out" "plaintext header at 0x010000"
+check "f4scan: serial masked in strings"      "$out" "SFDLxxxxxxxx"
+case "$out" in *123456*) echo "  FAIL  f4scan leaked the serial"; fail=1;; *) echo "  ok    f4scan does not leak the serial";; esac
+out=$(run $BIN f4scan --file /tmp/dk_f4_t_f4.bin </dev/null)
+check "f4scan offline analysis"               "$out" "period 0x10000"
+cp /tmp/dk_f4_t_f4.bin /tmp/dk_f4_t2.bin; printf 'Z' | dd of=/tmp/dk_f4_t2.bin bs=1 seek=70000 conv=notrunc 2>/dev/null
+out=$(run $BIN f4scan --file /tmp/dk_f4_t_f4.bin --file2 /tmp/dk_f4_t2.bin </dev/null)
+check "f4scan diff finds the changed block"   "$out" "1 of 64 blocks differ"
+rm -f /tmp/dk_f4_t_f4.bin /tmp/dk_f4_t2.bin
 out=$(FAKE_SGIO_DRIVE=s12u run $BIN diag D </dev/null)
 check "diag: unsupported drive handled"       "$out" "Summary: 0xFC log unavailable"
 rm -f diag_fc.bin diag_a0.bin

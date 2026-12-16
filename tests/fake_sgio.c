@@ -112,6 +112,29 @@ int ioctl(int fd, unsigned long req, ...)
                 for (i = 0; i < h->dxfer_len; i++) b[i] = (unsigned char)(c[2] ^ i);
                 return 0;
             }
+            if (s12u && c[0] == 0x3C && c[2] == 0xF4 && h->dxferp && getenv("FAKE_SGIO_F4")) {
+                unsigned char *b = (unsigned char *)h->dxferp;
+                unsigned long a = ((unsigned long)c[3] << 16) | ((unsigned long)c[4] << 8) | c[5];
+                unsigned long i, ab;
+                if ((c[1] & 0x1F) == 0x03) {                    /* buffer descriptor: 256 KiB */
+                    memset(b, 0, h->dxfer_len);
+                    if (h->dxfer_len >= 4) { b[1] = 0x04; b[2] = 0x00; b[3] = 0x00; }
+                    return 0;
+                }
+                for (i = 0; i < h->dxfer_len; i++) {
+                    ab = a + i;
+                    if (ab < 0x10000UL) b[i] = 0xFF;                               /* erased */
+                    else if (ab < 0x20000UL) {                                      /* text then zero */
+                        static const char t[] = "ID : PIONEER BD-RW  BDR-TEST  serial SFDL123456WL end";
+                        unsigned long o = ab - 0x10000UL;
+                        b[i] = (o < sizeof(t) - 1) ? (unsigned char)t[o] : 0;
+                    } else {                                                        /* random, period 64 KiB */
+                        unsigned long x = ((ab & 0xFFFFUL) * 2654435761UL) >> 7;
+                        b[i] = (unsigned char)(x ^ (x >> 8) ^ (x >> 16));
+                    }
+                }
+                return 0;
+            }
             if (s12u && c[0] == 0x3B) {          /* WRITE BUFFER (0xB0 enable): accept */
                 return 0;
             }

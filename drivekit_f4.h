@@ -363,13 +363,14 @@ static int cmd_f4scan(void)
     } else {
         DWORD cap = 0, off, nblk;
         UCHAR sense[SENSE_SIZE];
-        int   fails = 0, aborted = 0;
+        int   fails = 0, aborted = 0, repeat_stop = 0, cap_from_drive = 0;
         DWORD got = 0, nbad = 0;
         char  name[300];
 
         if (rb_descriptor(0xF4, &cap) == 0 && cap > 0 && cap <= F4_MAXSIZE) {
             printf("0xF4 capacity reported by the drive: 0x%lX bytes (%lu KiB)\n",
                    (unsigned long)cap, (unsigned long)(cap / 1024));
+            cap_from_drive = 1;
         } else {
             printf("0xF4 capacity not reported (or refused); trying 16 MiB, refused ranges will be skipped\n");
             cap = (DWORD)F4_MAXSIZE;
@@ -385,6 +386,43 @@ static int cmd_f4scan(void)
             if (rb_data(0xF4, off, buf + off, len, sense) == 0) {
                 fails = 0;
                 got += len;
+                if (off == 0 && len >= 4) {
+                    static const DWORD probe_off[] = { 0x100, 0x1000, 0x8000, 0x8100, 0x10000, 0x100000, 0x800000, 0xFF0000 };
+                    size_t pi;
+                    UCHAR  pb[0x100];
+                    /* the descriptor read may just have returned the first data bytes */
+                    if (cap_from_drive && cap == (((DWORD)buf[1] << 16) | ((DWORD)buf[2] << 8) | buf[3]))
+                        printf("\n  note: the reported capacity equals bytes 1..3 of the data (%02X %02X %02X):\n"
+                               "        the drive probably answered the descriptor request with data, so the capacity is not reliable\n",
+                               buf[1], buf[2], buf[3]);
+                    printf("\n  offset test (0x100 bytes at several offsets, compared with the first 32 KiB window):\n");
+                    for (pi = 0; pi < sizeof(probe_off) / sizeof(probe_off[0]); pi++) {
+                        DWORD po = probe_off[pi];
+                        const char *verdict;
+                        if (len < 0x8000UL || po >= cap) continue;
+                        memset(pb, 0, sizeof(pb));
+                        if (rb_data(0xF4, po, pb, 0x100, sense) != 0) {
+                            printf("    offset 0x%06lX: refused\n", (unsigned long)po);
+                            continue;
+                        }
+                        if (memcmp(pb, buf, 0x100) == 0 && po != 0)
+                            verdict = "same as offset 0: the offset is ignored, or the data wraps at the start";
+                        else if ((po & 0x7FFF) + 0x100 <= 0x8000 && memcmp(pb, buf + (po & 0x7FFF), 0x100) == 0)
+                            verdict = "equals the window at (offset mod 0x8000): addressed inside a repeating 32 KiB window";
+                        else
+                            verdict = "different data";
+                        printf("    offset 0x%06lX: %s\n", (unsigned long)po, verdict);
+                    }
+                    printf("\n");
+                }
+                if (off == 2 * F4_CHUNK && memcmp(buf + F4_CHUNK, buf, F4_CHUNK) == 0
+                                        && memcmp(buf + 2 * F4_CHUNK, buf, F4_CHUNK) == 0) {
+                    printf("\n  the first three 32 KiB reads are identical: the buffer shows one 32 KiB window that repeats.\n"
+                           "  Stopping the sweep here; only the first 32 KiB is real data.\n");
+                    n = (DWORD)F4_CHUNK;
+                    repeat_stop = 1;
+                    break;
+                }
             } else {
                 for (j = off / F4_BLK; j < (off + len + F4_BLK - 1) / F4_BLK && j < nblk; j++)
                     if (!bad[j]) { bad[j] = 1; nbad++; }
@@ -398,6 +436,7 @@ static int cmd_f4scan(void)
                    (unsigned long)off, (unsigned)(sense[2] & 0x0F), sense[12], sense[13]);
             for (j = off / F4_BLK; j < nblk; j++) if (!bad[j]) { bad[j] = 1; nbad++; }
         }
+        if (repeat_stop) got = (DWORD)F4_CHUNK;
         printf("\r  read 0x%lX of 0x%lX bytes, %lu unreadable 4 KiB block(s)\n",
                (unsigned long)got, (unsigned long)cap, (unsigned long)nbad);
         sprintf(name, "%s_f4.bin", g_report_out[0] ? g_report_out : "f4");
@@ -406,7 +445,7 @@ static int cmd_f4scan(void)
             free(buf); free(bad);
             return 1;
         }
-        dg_save(name, buf, cap);
+        dg_save(name, buf, repeat_stop ? (DWORD)F4_CHUNK : cap);
         printf("  (the dump may contain the drive's serial number: do not post it)\n");
     }
 

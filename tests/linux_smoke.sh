@@ -69,6 +69,12 @@ cp /tmp/dk_f4_t_f4.bin /tmp/dk_f4_t2.bin; printf 'Z' | dd of=/tmp/dk_f4_t2.bin b
 out=$(run $BIN f4scan --file /tmp/dk_f4_t_f4.bin --file2 /tmp/dk_f4_t2.bin </dev/null)
 check "f4scan diff finds the changed block"   "$out" "1 of 64 blocks differ"
 rm -f /tmp/dk_f4_t_f4.bin /tmp/dk_f4_t2.bin
+out=$(FAKE_SGIO_DRIVE=s12u FAKE_SGIO_F4=wrap run $BIN f4scan D --out /tmp/dk_f4_w </dev/null)
+check "f4scan: bogus capacity noticed"        "$out" "capacity equals bytes 1..3 of the data"
+check "f4scan: offset test runs"              "$out" "offset test"
+check "f4scan: repeating window stops sweep"  "$out" "first three 32 KiB reads are identical"
+check "f4scan: only 32 KiB saved"             "$out" "saved 32768 bytes"
+rm -f /tmp/dk_f4_w_f4.bin
 out=$(FAKE_SGIO_DRIVE=s12u run $BIN diag D </dev/null)
 check "diag: unsupported drive handled"       "$out" "Summary: 0xFC log unavailable"
 rm -f diag_fc.bin diag_a0.bin

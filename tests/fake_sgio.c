@@ -116,6 +116,19 @@ int ioctl(int fd, unsigned long req, ...)
                 unsigned char *b = (unsigned char *)h->dxferp;
                 unsigned long a = ((unsigned long)c[3] << 16) | ((unsigned long)c[4] << 8) | c[5];
                 unsigned long i, ab;
+                if (!strcmp(getenv("FAKE_SGIO_F4"), "wrap")) {      /* real-drive behaviour: 32 KiB window repeats */
+                    if ((c[1] & 0x1F) == 0x03) {                    /* answers the descriptor with data */
+                        memset(b, 0, h->dxfer_len);
+                        if (h->dxfer_len >= 4) { b[0] = 0xFF; b[1] = 0xFF; b[2] = 0x02; b[3] = 0x02; }
+                        return 0;
+                    }
+                    for (i = 0; i < h->dxfer_len; i++) {
+                        unsigned long w = (a + i) & 0x7FFFUL;
+                        b[i] = (unsigned char)((w * 131UL + (w >> 8) * 17UL) ^ (w >> 3));
+                    }
+                    if ((a & 0x7FFFUL) == 0 && h->dxfer_len >= 4) { b[0] = 0xFF; b[1] = 0xFF; b[2] = 0x02; b[3] = 0x02; }
+                    return 0;
+                }
                 if ((c[1] & 0x1F) == 0x03) {                    /* buffer descriptor: 256 KiB */
                     memset(b, 0, h->dxfer_len);
                     if (h->dxfer_len >= 4) { b[1] = 0x04; b[2] = 0x00; b[3] = 0x00; }

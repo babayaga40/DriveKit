@@ -413,6 +413,24 @@ static int cmd_f4scan(void)
                             verdict = "different data";
                         printf("    offset 0x%06lX: %s\n", (unsigned long)po, verdict);
                     }
+                    /* the b0 enable trigger reads 0xF4 at offset 0x8394B4, length 0xA4: probe around it (reads only) */
+                    printf("\n  trigger-region test (0xA4 bytes at offsets around 0x8394B4, compared with offset 0):\n");
+                    {
+                        static const long deltas[] = { -0x1000L, -0x100L, -0x10L, -1L, 0L, 1L, 0x10L, 0x100L, 0x1000L };
+                        static const DWORD fixed[] = { 0x839000UL, 0x83A000UL, 0x830000UL, 0x840000UL };
+                        size_t di, nd = sizeof(deltas) / sizeof(deltas[0]), nf = sizeof(fixed) / sizeof(fixed[0]);
+                        for (di = 0; di < nd + nf; di++) {
+                            DWORD po = (di < nd) ? (DWORD)(0x8394B4L + deltas[di]) : fixed[di - nd];
+                            UCHAR tb[0xA4];
+                            memset(tb, 0, sizeof(tb));
+                            if (rb_data(0xF4, po, tb, 0xA4, sense) != 0)
+                                printf("    offset 0x%06lX: refused (key=%02X ASC=%02X/%02X)\n", (unsigned long)po,
+                                       (unsigned)(sense[2] & 0x0F), sense[12], sense[13]);
+                            else
+                                printf("    offset 0x%06lX: %s\n", (unsigned long)po,
+                                       memcmp(tb, buf, 0xA4) == 0 ? "same as offset 0" : "DIFFERENT from offset 0");
+                        }
+                    }
                     /* does a longer single transfer return more distinct data? */
                     printf("\n  length test (one read of N bytes at offset 0; do later 32 KiB windows differ from the first?):\n");
                     {

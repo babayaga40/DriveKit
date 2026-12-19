@@ -4880,51 +4880,15 @@ static int libredrive_activate(void) {
         printf("[LD] Trying MODE SELECT microcode (pre-cutoff path)...\n");
         fflush(stdout);
 
-        /* Step 2a: knock (ID69 only) + state reset (all pre-cutoff drives).
-           ID69 (XD06U fw1.11) needs knock to arm microcode-load path.
-           ID05 (XD07U downgraded): no knock in capture, but state @ 0x0d3c = 07
-           may be blocking the MODE SELECT microcode load — reset it for both. */
-        if (strncmp(g_kernelID, "ID69", 4) == 0) {
-            printf("[LD]   ID69 (XD06U) — sending knock (3B 02 41 A5 AA AA)...\n");
-            {
-                UCHAR knock_cdb[12] = {0x3B,0x02,0x41,0xA5,0xAA,0xAA,
-                                       0x00,0x00,0x00,0x00,0x00,0x00};
-                UCHAR knock_sense[SENSE_SIZE] = {0};
-                int   knock_st = 0;
-                send_scsi(g_hDrive, knock_cdb, 12, NULL, 0,
-                          SCSI_IOCTL_DATA_OUT, knock_sense, &knock_st);
-                printf("[LD]   Knock: %s", knock_st == 0 ? "GOOD" : "FAIL");
-                if (knock_st) printf(" (SK=%02X ASC=%02X)",
-                                     knock_sense[2]&0x0F, knock_sense[12]);
-                printf("\n");
-            }
-            Sleep(50);
-        }
-        /* State reset for all pre-cutoff drives: WB 0x92 @ 0x0d3c = 0x00.
-           Clears loaded/checked/result flags (07 00 00 00 → 00 00 00 00).
-           Drive may protect this register — treat failure as non-fatal. */
-        {
-            UCHAR rst_cdb[12] = {0x3B,0x02,0x92,0x00,0x0D,0x3C,
-                                 0x00,0x00,0x01,0x00,0x00,0x00};
-            UCHAR rst_data[1] = {0x00};
-            UCHAR rst_sense[SENSE_SIZE] = {0};
-            int   rst_st = 0;
-            send_scsi(g_hDrive, rst_cdb, 12, rst_data, 1,
-                      SCSI_IOCTL_DATA_OUT, rst_sense, &rst_st);
-            printf("[LD]   State reset (WB 0x92 @ 0x0d3c = 0x00): %s",
-                   rst_st == 0 ? "GOOD" : "FAIL");
-            if (rst_st) printf(" (SK=%02X ASC=%02X — non-fatal)",
-                               rst_sense[2]&0x0F, rst_sense[12]);
-            printf("\n");
-            Sleep(50);
-            /* Read back to confirm */
-            {
-                UCHAR sv_buf[4] = {0};
-                if (!diag_read(0x92, 0x0d3c, sv_buf, 4))
-                    printf("[LD]   State @ 0x0d3c after reset: %02X %02X %02X %02X\n",
-                           sv_buf[0], sv_buf[1], sv_buf[2], sv_buf[3]);
-            }
-        }
+        /* No knock, no state reset: real MakeMKV captures (today's 0x8B30/ID69
+           capture, makemkv_XD06U.pcapng, makemkv_intro_readk_g.pcapng) contain
+           ZERO WRITE BUFFER commands anywhere before MODE SELECT on this path.
+           A prior pass added a knock (3B 02 41 A5 AA AA) and a WB 0x92 @ 0x0d3c
+           state reset here on a guess that they were needed -- confirmed 2026-12-19
+           against real captures and on real hardware that they are not: sending
+           them did not produce a successful activation (RB 0x77 verify stayed
+           all-zero), and the captures show the real sequence goes straight from
+           probing into the (expected-to-fail) MODE SELECT with no WB at all. */
 
         /* pcapng cmd [30]: RB 0xB0+0x0004 (fw dump, 0xA4 bytes) — sent between first RB 0xF1
            and the handler-ptr read. We were skipping this; add it to match MakeMKV exactly. */
@@ -5000,28 +4964,59 @@ static int libredrive_activate(void) {
             int ms_st = -1;
             UCHAR ms_sense[SENSE_SIZE] = {0};
             /* Attempt 1: PF=1 (exact MakeMKV CDB).
-               ID05 (XD07U): 0x720-byte blob, CDB param_len=0x0720.
-               ID69 (XD06U): 0x4E0-byte blob, CDB param_len=0x04E0.
-               New XD07U capture confirms both MODE SELECTs send the same 0x720 blob. */
+               Dispatch key is PLATFORM + KERNEL ID together, not kernel ID alone --
+               kernel ID "ID69" is shared across multiple platforms/drives that need
+               different blobs (confirmed 2026-12-19: a BDR-XD05 crossflashed to
+               XD06U firmware reports platform 0x8B30 / kernel ID69, same kernel ID
+               as other families, but needs its own blob).
+
+               0x8B30 + ID69 (confirmed real BDR-XD06U/crossflashed-XD05, by capture,
+                 2026-12-19): 0x770-byte blob (modesel_xd07u_1_06_warm), CDB
+                 param_len=0x0770. This replaces the former ms_id69_blob (0x4E0
+                 bytes) -- CORRECTED 2026-12-19, second pass: the 0x4E0-byte blob IS
+                 the real trigger after all. Full-sequence re-check of makemkv_XD06U.pcapng
+                 shows BOTH blob sizes appear in that single capture, at different times:
+                 the 0x4E0-byte MODE SELECT fires first and is followed 3ms later by the
+                 real WB buf=0xB0 offset=0x0E20 handler-patch and a successful RB 0x77
+                 verify (MMkv/LbDr). The 0x770-byte MODE SELECT (modesel_xd07u_1_06_warm)
+                 fires separately ~500ms later as a periodic re-attempt, with NO WB patch
+                 following it at all -- it's redundant, sent after the drive is already
+                 active from the first round. So 0x4E0 is the one that actually matters;
+                 0x770 was a red herring from only checking which blob a capture contains,
+                 not which one precedes the real WB trigger.
+               ID05 (XD07U): 0x720-byte blob, CDB param_len=0x0720 -- unchanged,
+                 not implicated by today's finding. */
             {
-                int is_id05 = (strncmp(g_kernelID, "ID05", 4) == 0);
+                int is_id05    = (strncmp(g_kernelID, "ID05", 4) == 0);
+                int is_8b30_69 = (g_driveID == 0x8B30 && strncmp(g_kernelID, "ID69", 4) == 0);
                 UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
                 const UCHAR *ms_blob;
                 size_t ms_blob_len;
+                const char *ms_variant_label;
                 if (is_id05) {
                     ms_cdb[7] = 0x07; ms_cdb[8] = 0x20;
                     ms_blob = ms_id05_blob2; ms_blob_len = sizeof(ms_id05_blob2);
-                } else {
+                    ms_variant_label = "ID05 blob (0x720)";
+                } else if (is_8b30_69) {
                     ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
                     ms_blob = ms_id69_blob; ms_blob_len = sizeof(ms_id69_blob);
+                    ms_variant_label = "0x8B30/ID69 blob (0x4E0, WB-triggering variant)";
+                } else {
+                    /* Unconfirmed platform+kernelID combo -- no real capture backs this
+                       blob for anything other than 8B30/ID69 or ID05. Send it anyway
+                       (MODE SELECT failure is tolerated/expected either way) but flag
+                       loudly that this combination hasn't been verified against a
+                       real capture, so a wrong blob here isn't mistaken for a working one. */
+                    ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
+                    ms_blob = ms_id69_blob; ms_blob_len = sizeof(ms_id69_blob);
+                    ms_variant_label = "ID69 blob (0x4E0) -- UNVERIFIED for this platform/kernelID, no real capture confirms it";
                 }
                 memset(ms_sense, 0, SENSE_SIZE); ms_st = 0;
                 send_scsi(g_hDrive, ms_cdb, 10,
                           (UCHAR *)ms_blob, (DWORD)ms_blob_len,
                           SCSI_IOCTL_DATA_OUT, ms_sense, &ms_st);
-                printf("[LD]   MODE SELECT(10) PF=1 (%s bytes, %s): %s",
-                       is_id05 ? "0x720" : "0x4E0",
-                       is_id05 ? "ID05 blob" : "ID69 blob",
+                printf("[LD]   MODE SELECT(10) PF=1 (%zu bytes, %s): %s",
+                       ms_blob_len, ms_variant_label,
                        ms_st == 0 ? "GOOD" : "FAIL");
                 if (ms_st) printf(" (SK=%02X ASC=%02X ASCQ=%02X)",
                                   ms_sense[2]&0x0F, ms_sense[12], ms_sense[13]);
@@ -5036,12 +5031,21 @@ static int libredrive_activate(void) {
                    SCSI status; the WB write is what actually activates LibreDrive. */
                 printf("[LD]   MODE SELECT returned error (expected on pre-cutoff drives) — continuing to WB patch.\n");
             }
-            Sleep(100);
+            /* No Sleep(100) here: a genuine from-cold capture on this exact drive
+               (2026-12-19) shows MODE SELECT -> REQUEST SENSE -> WB as three back-to-back
+               commands only ~1.4ms and ~1.7ms apart, with nothing else in between. The
+               previous code slept 100ms and then inserted two extra diagnostic reads
+               (an early RB 0x77 check and a ptr re-read) before ever reaching WB --
+               confirmed on real hardware to prevent the activation from taking (the
+               tight real sequence's REQUEST SENSE still shows SK=05/26 un-cleared;
+               ours came back SK=00/00, proving something had already reset by the time
+               we got there). Removed entirely to match the real, proven-working timing. */
 
-            /* REQ SENSE: exact MakeMKV sequence (pcapng cmd [35], CDB 03 00 00 00 40 00...)
-               Sent between MODE SELECT and WB in the capture. MakeMKV always sends this after
-               a failed command. It may be what causes the microcode to finalise loading —
-               the ptr check that follows should show CHANGED if microcode loaded correctly. */
+            /* REQ SENSE: exact MakeMKV sequence (pcapng cmd [35], CDB 03 00 00 00 40 00...).
+               Immediately followed by WB in every real capture checked -- no ptr check,
+               no verify-before-patch. Sent as-is; its sense code is logged for comparison
+               against the real captures (expect SK=05/26, matching the MODE SELECT error,
+               not SK=00/00 -- a 00/00 here would mean our timing has drifted again). */
             {
                 UCHAR rs_cdb[12] = {0x03,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00};
                 UCHAR rs_buf[0x40] = {0};
@@ -5052,37 +5056,16 @@ static int libredrive_activate(void) {
                 printf("[LD]   REQ SENSE (post-MS, pcapng cmd[35]): SK=%02X ASC=%02X ASCQ=%02X\n",
                        rs_buf[2]&0x0F, rs_buf[12], rs_buf[13]);
             }
-
-            /* Diagnostic: re-read handler ptrs at 0x0E20 after MODE SELECT+SENSE (info only).
-               On a genuine pre-cutoff drive the blob rewrites these; log but don't bail. */
-            {
-                UCHAR post_ms_cdb[12] = {0x3C,0x02,0xB0,0x00,0x0E,0x20,0x00,0x00,0x10,0x00,0x00,0x00};
-                UCHAR post_ms_buf[16] = {0};
-                UCHAR post_ms_sense[SENSE_SIZE] = {0};
-                int   post_ms_st = 0;
-                send_scsi(g_hDrive, post_ms_cdb, 12, post_ms_buf, 16,
-                          SCSI_IOCTL_DATA_IN, post_ms_sense, &post_ms_st);
-                if (post_ms_st == 0) {
-                    int ptrs_changed = (memcmp(post_ms_buf, slot_buf, 16) != 0);
-                    printf("[LD]   RB 0xB0+0x0E20 post-MS: [%02X%02X%02X%02X] ptrs %s\n",
-                           post_ms_buf[0],post_ms_buf[1],post_ms_buf[2],post_ms_buf[3],
-                           ptrs_changed ? "CHANGED ✓" : "unchanged");
-                    if (!ptrs_changed) {
-                        /* Ptrs unchanged — but send WB anyway, exactly like the pcapng.
-                           MakeMKV does not check ptrs before WB; it fires unconditionally.
-                           The drive did not crash with unchanged ptrs in earlier testing
-                           (LED stayed on). Log a warning and continue to WB. */
-                        printf("[LD]   Ptrs unchanged after MODE SELECT — sending WB anyway (pcapng behaviour).\n");
-                    }
-                }
-            }
         }
 
         /* Step 4: WB mode=0x02 buf=0xB0 offset=0x0E20 — write patched handler pointers.
            ptr[0] = 0x00A103CE  (microcode entry point, replaces whatever was at slot[0])
            ptr[1..3] = unchanged (copy from slot_buf read in step 2)
            Captured WB data: 00 A1 03 CE  00 5B 63 0A  00 5B 63 32  00 5B 62 BA
-           Only reached if post-MS ptr check confirmed ptrs changed (microcode loaded). */
+           Sent immediately after REQUEST SENSE, matching every real capture checked
+           (including a genuine from-cold capture on this exact drive, 2026-12-19) —
+           no ptr pre-check, no gate. The real sequence never verifies before patching;
+           RB 0x77 right after WB is the only real verify step, matching Step 5 below. */
         {
             UCHAR wb_data[16];
             /* ptr[0]: microcode entry point (fixed from capture) */

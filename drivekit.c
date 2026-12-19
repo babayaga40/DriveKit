@@ -118,6 +118,7 @@ static int     g_stream_rip = 0;        /* --stream: rip largest .m2ts instead o
 static char    g_speedArg[16] = {0};    /* --speed: target for setspeed (standard|2x|4x|6x) */
 static char    g_modeArg[16] = {0};     /* --mode: target for setpureread (standard|master|perfect) */
 static volatile int g_rip_abort = 0;   /* set by Ctrl+C handler during ripuhd; checked between reads */
+static int     g_list_drives = 0;       /* --drives: print supported-drive table and exit, no drive needed */
 
 /* Forward typedef so PIONEER_DRIVE can be used in early functions */
 typedef struct PIONEER_DRIVE_S {
@@ -6531,6 +6532,7 @@ static int cmd_uhdinfo(void) {
      drivekit ripuhd E output.iso --keydb keydb.cfg      -- decrypted
      drivekit ripuhd E output.iso --keydb keydb.cfg --raw -- force raw
      drivekit ripuhd E --stream [--out movie.m2ts]        -- rip largest .m2ts
+     drivekit ripuhd --drives                             -- list supported drives/firmware, no drive needed
 
    ========================================================= */
 
@@ -6758,6 +6760,50 @@ static void rip_drain_drive(void) {
     send_scsi(g_hDrive, pamr, 6, NULL, 0, SCSI_IOCTL_DATA_IN, sense2, &st2);
 }
 
+/* --drives: print the platforms/kernel-IDs/firmware revisions libredrive_activate()
+   actually has a real activation sequence for. This is NOT the g_tkey_map/scankey
+   reference tables elsewhere in this file (those are generic AACS-unlock-key data
+   covering a huge range of Pioneer platforms from reference material, most of which
+   this codebase has no activation microcode for at all) -- this lists only the
+   platform+kernelID (+firmware, where gated) combinations that libredrive_activate()
+   will actually send a real, hardware-confirmed MODE SELECT/WB or LOG SELECT sequence
+   for. Anything not listed here is refused outright (see libredrive_activate()) --
+   there is no generic fallback blob. Kept hand-in-sync with libredrive_activate();
+   update this table in the same edit as any change to its platform/kernelID/firmware
+   gates (is_id05/is_8b30_69/is_8801_58/is_8d31_69, fw_8b30_69[]/fw_8801_58[]/
+   fw_8d31_69[], and fw106_logselect's platform_ok/date_ok gate). */
+static void print_supported_drives(void) {
+    static const struct {
+        const char *platform, *kernel, *model, *path, *firmware;
+    } rows[] = {
+        { "0x8B30", "ID69", "PIONEER BDR-XS06 (XD06U)", "pre-cutoff",  "1.11" },
+        { "0x8801", "ID58", "PIONEER BDR-211  (211M)",  "pre-cutoff",  "1.53" },
+        { "0x8D31", "ID05", "PIONEER BDR-BDS7 (XD07U)", "pre-cutoff",  "(any -- no firmware gate, known gap)" },
+        { "0x8D31", "ID69", "PIONEER BDR-BDS7 (XD07U)", "pre-cutoff",  "1.04" },
+        { "0x8D31", "ID69", "PIONEER BDR-BDS7 (XD07U)", "post-cutoff", "1.06 (requires exact platform+date match)" },
+    };
+    size_t i;
+    printf("=== Supported drives (LibreDrive activation) ===\n\n");
+    printf("  %-8s  %-6s  %-24s  %-12s  %s\n",
+           "Platform", "Kernel", "Model", "Path", "Confirmed firmware");
+    printf("  %-8s  %-6s  %-24s  %-12s  %s\n",
+           "--------", "------", "------------------------", "------------", "------------------");
+    for (i = 0; i < sizeof(rows)/sizeof(rows[0]); i++) {
+        printf("  %-8s  %-6s  %-24s  %-12s  %s\n",
+               rows[i].platform, rows[i].kernel, rows[i].model, rows[i].path, rows[i].firmware);
+    }
+    printf("\n");
+    printf("  Notes:\n");
+    printf("   - \"pre-cutoff\"/\"post-cutoff\" is the drive's own activation-sequence\n");
+    printf("     generation, determined from its INQUIRY firmware date -- not a choice\n");
+    printf("     you make (see --postcutoff to override for testing).\n");
+    printf("   - Any platform/kernel-ID/firmware combination not listed above is REFUSED\n");
+    printf("     outright by libredrive_activate() -- there is no generic fallback blob.\n");
+    printf("   - 0x8D31/ID05 has no firmware-revision gate (matched by kernel ID alone);\n");
+    printf("     this is a known gap, not a guarantee every firmware revision works.\n");
+    printf("\n");
+}
+
 static int cmd_ripuhd(void) {
     uint32_t part_start=0, aacs_lba=0;
     size_t   inf_size=0;
@@ -6769,6 +6815,11 @@ static int cmd_ripuhd(void) {
     char     iso_path[260] = {0};
     int      i;
     int      st2=0;
+
+    if (g_list_drives) {
+        print_supported_drives();
+        return 0;
+    }
 
     /* iso path: g_outFile2 (from positional arg after drive letter, or --file2) */
     if (g_outFile2[0])
@@ -6783,6 +6834,7 @@ static int cmd_ripuhd(void) {
         fprintf(stderr, "Usage: drivekit ripuhd E output.iso [--keydb keydb.cfg]\n");
         fprintf(stderr, "       drivekit ripuhd E output.iso --keydb keydb.cfg --raw\n");
         fprintf(stderr, "       drivekit ripuhd E --stream [--out movie.m2ts]\n");
+        fprintf(stderr, "       drivekit ripuhd --drives\n");
         return 1;
     }
     /* --stream with --out: pick up output name from --out / g_outFile */
@@ -12412,6 +12464,8 @@ int main(int argc, char *argv[])
             g_unlock_mode = 0x01;  /* force post-cutoff mode */
         } else if (strncmp(argv[i], "--maxsize", 9) == 0 && argv[i+1]) {
             g_maxDumpSize = (DWORD)strtoul(argv[++i], NULL, 0);
+        } else if (strcmp(argv[i], "--drives") == 0) {
+            g_list_drives = 1;
         } else if (!drv) {
             /* Drive letter: single letter A-Z, not a flag or path */
             int isFlag = (argv[i][0] == '-');
@@ -12576,6 +12630,14 @@ int main(int argc, char *argv[])
         printf("          Razor 1911   /__\\   Since 1985 \n");
         printf("                      /\\  /\\ \n");
         printf("                     /__\\/__\\ \n");
+        return 0;
+    }
+
+    /* ripuhd --drives: print the supported-drive table and exit. No drive
+       needed at all -- skip the drive-letter requirement/open_drive() below
+       entirely, same as --help does above. */
+    if (g_list_drives && !strcmp(cmd, "ripuhd")) {
+        print_supported_drives();
         return 0;
     }
 

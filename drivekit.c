@@ -4574,46 +4574,8 @@ static int libredrive_activate(void) {
     UCHAR buf77[4] = {0};
     UCHAR s77[SENSE_SIZE] = {0};
 
-    /* ---- Check if already active (post-cutoff signature) ----
-       Offset 0x120100 confirmed against a real MakeMKV UHD-rip capture
-       (the signature only ever appeared there, never at offset 0 --
-       offset 0 was an unverified guess that always failed 05/24
-       ILLEGAL REQUEST on live hardware, so this fast path had never
-       actually fired on any tested drive). */
-    if (rb_data(0x77, 0x120100, buf77, 4, s77) == 0 &&
-        buf77[0]==0xAA && buf77[1]==0x0B &&
-        buf77[2]==0xE0 && buf77[3]==0xFF) {
-        printf("[LD] LibreDrive already active (AA 0B E0 FF)\n\n");
-        return 0;
-    }
-
-    /* ---- Check if already active (pre-cutoff signature) ----
-       2026-12-19: confirmed this shortcut was MISSING. Real captures show
-       that once a pre-cutoff drive is activated (MODE SELECT -> WB patch ->
-       RB 0x77 @ 0x0000 verify = MMkv/LbDr), the drive STAYS active until a
-       genuine power cycle -- MakeMKV itself never re-sends the WB patch on
-       a later run, it only ever re-checks the activation state (MODE SELECT
-       + a plain verify read, no WB). Without this check, running drivekit
-       against an already-active pre-cutoff drive (e.g. one just used with
-       MakeMKV) fell through into the full MODE SELECT+WB sequence again,
-       and re-sending the WB patch to an already-active drive is not
-       something any real capture ever shows -- it corrupted the verify
-       marker back to all zeros instead of leaving MMkv/LbDr intact
-       (confirmed on the 8801/ID58 "211M" drive: activation "failed" with
-       RB 0x77 verify = 00000000 right after a prior MakeMKV session had
-       left it active). */
-    {
-        UCHAR buf77_32[32] = {0};
-        UCHAR s77_32[SENSE_SIZE] = {0};
-        if (rb_data(0x77, 0, buf77_32, 32, s77_32) == 0 &&
-            buf77_32[12]==0x4D && buf77_32[13]==0x4D &&
-            buf77_32[14]==0x6B && buf77_32[15]==0x76) {
-            printf("[LD] LibreDrive already active (RB 0x77 @ 0x0000 = MMkv/LbDr)\n\n");
-            return 0;
-        }
-    }
-
-    /* ---- Disc recognition / spin-up (2026-12-19) ----
+    /* ---- Disc recognition / spin-up (2026-12-19; MOVED before the already-
+       active RB 0x77 checks on 2026-12-19) ----
        A real test on hardware showed no audible drive activity at all
        during activation, and the 0xB0 diagnostic buffer came back all
        zero where the real capture has it populated with log data (and
@@ -4626,7 +4588,20 @@ static int libredrive_activate(void) {
        -> more INQUIRY/GET CONFIGURATION) before touching any vendor
        diagnostic buffer. The drive may simply not have the disc spun up
        and engaged yet when we hit it cold with vendor commands.
-       All read-only/non-destructive. */
+
+       This block originally ran AFTER the two "already active" RB 0x77
+       checks below, which defeated its own point for the fast path: on a
+       second drivekit run against the XD07U at firmware 1.04, the very
+       first command sent was a vendor READ BUFFER 0x77 before any TEST
+       UNIT READY/INQUIRY had been done, and that wedged the drive at the
+       hardware level -- not a slow response, a real hang recoverable only
+       by a power cycle, with every subsequent command (including the
+       plain TEST UNIT READY further down) then also hanging. Moving this
+       standard, read-only MMC handshake to run FIRST -- before any vendor
+       command touches the drive at all -- matches real MakeMKV's own
+       command ordering exactly and is the same fix this comment already
+       argued for; it just wasn't applied to the already-active fast path
+       when that was added. All read-only/non-destructive. */
     printf("[LD] Disc recognition (spin-up)...\n");
     {
         UCHAR tur[6] = {0x00,0,0,0,0,0};
@@ -4701,7 +4676,14 @@ static int libredrive_activate(void) {
 
     /* ---- Probe: is this a Renesas/Pioneer drive? ----
        READ BUFFER mode=0x02 buffer_id=0xF1 → bytes[16..18] == "SAT"
-       CDB: [0x3c, 0x02, 0xF1, 0,0,0, 0,0, 0x30, 0] */
+       CDB: [0x3c, 0x02, 0xF1, 0,0,0, 0,0, 0x30, 0]
+
+       2026-12-19: MOVED here, before the already-active RB 0x77 checks
+       below -- it needs to run first anyway so those checks know the
+       platform, and it's a read-only identity probe that has run safely
+       at this exact point (right after disc recognition) throughout this
+       whole project, unlike the 0x77 reads below which have now hung on
+       one platform twice. */
     printf("[LD] Probing drive (Renesas identity check)...\n");
     {
         UCHAR probe_cdb[10] = {0x3C, 0x02, 0xF1, 0,0,0, 0,0, 0x30, 0};
@@ -4751,6 +4733,65 @@ static int libredrive_activate(void) {
         }
     }
 
+    /* ---- Already-active RB 0x77 shortcuts: confirmed-safe platforms only ----
+       2026-12-19: both shortcuts below read buffer 0x77 cold, as the first
+       vendor command after disc recognition/identity probe, with no
+       precursor sequence. On the XD07U (0x8D31/ID69, firmware 1.04) this
+       has now hung TWICE on a second run (once already active from a prior
+       run) -- first at offset 0x120100 (the post-cutoff check), and after
+       gating that one behind the INQUIRY date, at offset 0 (the pre-cutoff
+       check) instead. That's two different offsets both misbehaving on the
+       same platform while its RAM-resident pre-cutoff microcode patch is
+       loaded and active, which points at "cold RB 0x77 reads aren't safe on
+       this platform once patched" rather than any one specific offset being
+       the problem. Rather than keep guessing at a third offset/condition,
+       only attempt either shortcut on platforms it's actually been
+       confirmed safe on (0x8B30/ID69 and 0x8801/ID58 -- a second run on at
+       least one of those did not hang earlier today). Everything else,
+       0x8D31/ID69 included, skips both shortcuts and falls straight through
+       to the full, proven MODE SELECT+WB (or knock+LOG SELECT) sequence
+       every time -- worst case there (per the 211M precedent) is a soft
+       "verify came back zero" failure you re-run, not a drive that needs a
+       power cycle. */
+    if (g_driveID == 0x8B30 || g_driveID == 0x8801) {
+        /* ---- Check if already active (post-cutoff signature) ----
+           Offset 0x120100 confirmed against a real MakeMKV UHD-rip capture
+           (the signature only ever appeared there, never at offset 0 --
+           offset 0 was an unverified guess that always failed 05/24
+           ILLEGAL REQUEST on live hardware, so this fast path had never
+           actually fired on any tested drive). */
+        if (rb_data(0x77, 0x120100, buf77, 4, s77) == 0 &&
+            buf77[0]==0xAA && buf77[1]==0x0B &&
+            buf77[2]==0xE0 && buf77[3]==0xFF) {
+            printf("[LD] LibreDrive already active (AA 0B E0 FF)\n\n");
+            return 0;
+        }
+
+        /* ---- Check if already active (pre-cutoff signature) ----
+           2026-12-19: confirmed this shortcut was MISSING. Real captures show
+           that once a pre-cutoff drive is activated (MODE SELECT -> WB patch ->
+           RB 0x77 @ 0x0000 verify = MMkv/LbDr), the drive STAYS active until a
+           genuine power cycle -- MakeMKV itself never re-sends the WB patch on
+           a later run, it only ever re-checks the activation state (MODE SELECT
+           + a plain verify read, no WB). Without this check, running drivekit
+           against an already-active pre-cutoff drive (e.g. one just used with
+           MakeMKV) fell through into the full MODE SELECT+WB sequence again,
+           and re-sending the WB patch to an already-active drive is not
+           something any real capture ever shows -- it corrupted the verify
+           marker back to all zeros instead of leaving MMkv/LbDr intact
+           (confirmed on the 8801/ID58 "211M" drive: activation "failed" with
+           RB 0x77 verify = 00000000 right after a prior MakeMKV session had
+           left it active). */
+        UCHAR buf77_32[32] = {0};
+        UCHAR s77_32[SENSE_SIZE] = {0};
+        if (rb_data(0x77, 0, buf77_32, 32, s77_32) == 0 &&
+            buf77_32[12]==0x4D && buf77_32[13]==0x4D &&
+            buf77_32[14]==0x6B && buf77_32[15]==0x76) {
+            printf("[LD] LibreDrive already active (RB 0x77 @ 0x0000 = MMkv/LbDr)\n\n");
+            return 0;
+        }
+    }
+
     /* ---- freemkv SET sequence via READ BUFFER mode=0x02 (Renesas control) ----
        The freemkv SET commands use READ BUFFER mode=0x02 with specific selector
        and address bytes targeting firmware control registers.
@@ -4784,16 +4825,25 @@ static int libredrive_activate(void) {
         }
     }
 
-    /* ---- Verify via RB 0x77 ---- */
-    memset(buf77, 0, 4);
-    rb_data(0x77, 0, buf77, 4, s77);
-    printf("[LD]   RB 0x77 = %02X %02X %02X %02X\n",
-           buf77[0], buf77[1], buf77[2], buf77[3]);
+    /* ---- Verify via RB 0x77 ----
+       2026-12-19: this is the SAME offset-0 RB 0x77 read already identified as
+       hanging 0x8D31/ID69 (fw 1.04) when the drive is already warm from a prior
+       run in this power cycle (see the gated shortcut checks above). This copy
+       ran unconditionally for every platform and was missed in that earlier fix
+       -- confirmed on real hardware to be the actual hang point here. Gate it
+       the same way: only platforms confirmed safe for a blind RB 0x77 probe
+       get it; everything else (0x8D31 included) skips straight to dispatch. */
+    if (g_driveID == 0x8B30 || g_driveID == 0x8801) {
+        memset(buf77, 0, 4);
+        rb_data(0x77, 0, buf77, 4, s77);
+        printf("[LD]   RB 0x77 = %02X %02X %02X %02X\n",
+               buf77[0], buf77[1], buf77[2], buf77[3]);
 
-    if (buf77[0]==0xAA && buf77[1]==0x0B &&
-        buf77[2]==0xE0 && buf77[3]==0xFF) {
-        printf("[LD] LibreDrive activated! (AA 0B E0 FF)\n\n");
-        return 0;
+        if (buf77[0]==0xAA && buf77[1]==0x0B &&
+            buf77[2]==0xE0 && buf77[3]==0xFF) {
+            printf("[LD] LibreDrive activated! (AA 0B E0 FF)\n\n");
+            return 0;
+        }
     }
 
     /* Flag set by dispatch block when RB 0x77 initial read was rejected (all zeros).
@@ -4839,22 +4889,34 @@ static int libredrive_activate(void) {
         }
         printf("[LD]   FW date (INQUIRY[0x25]): %s\n", date_valid ? fw_date : "(unreadable)");
 
-        /* Read RB 0x77 for secondary confirmation */
+        /* Read RB 0x77 for secondary confirmation --
+           2026-12-19: gated, same reason as the other RB 0x77 occurrences above
+           (confirmed hang point on 0x8D31/ID69 fw 1.04 when the drive is already
+           warm from a prior run). When the date is readable this read is purely
+           a diagnostic cross-check -- the actual dispatch decision uses the date,
+           not this -- so skip sending it for platforms not confirmed safe for a
+           blind probe. Only attempted regardless of platform when the date is
+           unreadable, since then it's the only signal we have to decide at all. */
         UCHAR rb77_dispatch[32] = {0};
         UCHAR rb77_sense[SENSE_SIZE] = {0};
         int   rb77_st = 0;
-        UCHAR rb77_cdb[12] = {0x3C,0x02,0x77,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00,0x00};
-        send_scsi(g_hDrive, rb77_cdb, 12, rb77_dispatch, 32,
-                  SCSI_IOCTL_DATA_IN, rb77_sense, &rb77_st);
-        /* command rejected = SCSI error status only.
-           All-zero payload is NOT a reliable rejection signal — a genuine pre-cutoff
-           drive in clean state also returns 00 00 00 00 from RB 0x77 before activation.
-           Only treat as rejected when the SCSI command itself fails (CHECK CONDITION). */
-        rb77_was_rejected = (rb77_st != 0);
-        printf("[LD]   RB 0x77 initial: %02X %02X %02X %02X%s\n",
-               rb77_dispatch[0], rb77_dispatch[1],
-               rb77_dispatch[2], rb77_dispatch[3],
-               rb77_was_rejected ? " (command rejected)" : "");
+        int   rb77_attempted = (g_driveID == 0x8B30 || g_driveID == 0x8801 || !date_valid);
+        if (rb77_attempted) {
+            UCHAR rb77_cdb[12] = {0x3C,0x02,0x77,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00,0x00};
+            send_scsi(g_hDrive, rb77_cdb, 12, rb77_dispatch, 32,
+                      SCSI_IOCTL_DATA_IN, rb77_sense, &rb77_st);
+            /* command rejected = SCSI error status only.
+               All-zero payload is NOT a reliable rejection signal — a genuine pre-cutoff
+               drive in clean state also returns 00 00 00 00 from RB 0x77 before activation.
+               Only treat as rejected when the SCSI command itself fails (CHECK CONDITION). */
+            rb77_was_rejected = (rb77_st != 0);
+            printf("[LD]   RB 0x77 initial: %02X %02X %02X %02X%s\n",
+                   rb77_dispatch[0], rb77_dispatch[1],
+                   rb77_dispatch[2], rb77_dispatch[3],
+                   rb77_was_rejected ? " (command rejected)" : "");
+        } else {
+            printf("[LD]   RB 0x77 initial: skipped (platform not confirmed safe for a blind probe; using date)\n");
+        }
 
         /* Decision */
         int is_pre_cutoff;
@@ -4863,13 +4925,15 @@ static int libredrive_activate(void) {
             is_pre_cutoff = (strcmp(fw_date, "22/12/27") < 0);
             printf("[LD]   Generation (date): %s\n",
                    is_pre_cutoff ? "pre-cutoff" : "post-cutoff");
-            /* Log if RB 0x77 disagrees */
-            int rb77_says_pre = (rb77_st == 0 &&
-                                 (rb77_dispatch[0] == 0x00 || rb77_dispatch[0] == 0xBD));
-            if (rb77_says_pre != is_pre_cutoff) {
-                printf("[LD]   NOTE: RB 0x77 (%s) disagrees with date (%s) — trusting date.\n",
-                       rb77_says_pre ? "pre" : "post",
-                       is_pre_cutoff ? "pre" : "post");
+            /* Log if RB 0x77 disagrees (only meaningful if we actually sent it) */
+            if (rb77_attempted) {
+                int rb77_says_pre = (rb77_st == 0 &&
+                                     (rb77_dispatch[0] == 0x00 || rb77_dispatch[0] == 0xBD));
+                if (rb77_says_pre != is_pre_cutoff) {
+                    printf("[LD]   NOTE: RB 0x77 (%s) disagrees with date (%s) — trusting date.\n",
+                           rb77_says_pre ? "pre" : "post",
+                           is_pre_cutoff ? "pre" : "post");
+                }
             }
         } else {
             /* Fallback: RB 0x77 only */
@@ -5678,27 +5742,30 @@ static int libredrive_activate(void) {
                 return 0;
             }
             printf("[LD]   Microcode installed but verify marker not found.\n");
-            printf("[LD]   Drive may need a moment — try running libredrive again.\n\n");
+            printf("[LD]   Drive may be in an inconsistent LibreDrive state (this can happen\n");
+            printf("[LD]   when re-activating a drive that was already active from a prior run).\n");
+            printf("[LD]   Try running libredrive again; if that doesn't recover it, power-cycle\n");
+            printf("[LD]   the drive (unplug 30s) before retrying.\n\n");
         }
 
 pre_cutoff_failed:
+        /* 2026-12-19: NO fallback from here to fw106_logselect, for ANY kernel ID.
+           The date-based dispatch above already decided this drive is pre-cutoff --
+           fw106_logselect sends a completely different generation's cold-unlock
+           sequence (knock + two-stage LOG SELECT), built against one specific
+           post-cutoff build. Guessing by sending that into a drive we've already
+           determined is pre-cutoff is exactly the kind of thing that leaves a
+           drive in limbo (confirmed on real hardware tonight for 0x8D31, and the
+           ID05/XD07U case below already documented the same risk independently).
+           If pre-cutoff activation fails, something else is wrong -- fail cleanly
+           and let the user power-cycle and retry, don't guess a different
+           generation's sequence. The ONLY legitimate route into fw106_logselect
+           is the direct date-based dispatch above, for a drive genuinely
+           identified as post-cutoff by its own INQUIRY date. */
         printf("[LD]   Pre-cutoff MODE SELECT activation failed.\n");
-        /* ID05 (XD07U): has post-cutoff protection despite pre-cutoff date.
-           Fall through to LOG SELECT path which bypasses the protection. */
-        if (strncmp(g_kernelID, "ID05", 4) == 0) {
-            /* LOG SELECT is NOT in the XD07U pcapng — sending it may corrupt drive RAM state
-               and prevent a subsequent cold-plug MODE SELECT attempt from working.
-               Fail cleanly so the user can power-cycle and retry the pre-cutoff path. */
-            printf("[LD]   ID05: LOG SELECT path disabled (not in pcapng — would corrupt RAM state).\n");
-            printf("[LD]   Power-cycle the drive (unplug 30s) and retry immediately.\n\n");
-            return 1;
-        }
-        /* ID69 (XD06U): fall through to LOG SELECT — that's the confirmed working path. */
-        if (strncmp(g_kernelID, "ID69", 4) == 0) {
-            printf("[LD]   ID69 detected — falling through to LOG SELECT path...\n\n");
-            goto fw106_logselect;
-        }
-        printf("[LD]   Activation failed.\n\n");
+        printf("[LD]   Not falling back to a different generation's activation sequence --\n");
+        printf("[LD]   that risks leaving the drive in a bad state.\n");
+        printf("[LD]   Power-cycle the drive (unplug 30s) and retry immediately.\n\n");
         return 1;
     } /* end pre-cutoff MODE SELECT path */
 

@@ -129,6 +129,8 @@ static const char *dkpc_op_color(unsigned op)
     case 0xa3: case 0xa4:            return C_MAGENTA;
     case 0x28: case 0x2a: case 0xa8: return C_BCYAN;
     case 0x03:                       return C_YELLOW;
+    case 0xbb:                       return C_BYELLOW;
+    case 0xac:                       return C_CYAN;
     case 0x00: case 0x4a:            return C_DIM;
     default:                         return C_WHITE;
     }
@@ -155,7 +157,9 @@ static const char *dkpc_name(unsigned op)
     case 0xa3: return "SEND KEY";
     case 0xa4: return "REPORT KEY";
     case 0xa8: return "READ(12)";
+    case 0xac: return "GET PERFORMANCE";
     case 0xad: return "READ DISC STRUCTURE";
+    case 0xbb: return "SET CD SPEED";
     default:   return "OTHER";
     }
 }
@@ -282,6 +286,30 @@ static void dkpc_wb_annotate(FILE *o, const unsigned char *cdb, size_t clen,
                 C_MAGENTA "  WB Trigger" C_RESET " (bufID=%02X mode=%02X)\n",
                 bufid, mode);
         }
+    } else if (mode == 0x02 && bufid == 0xFA) {
+        /* Read-speed / Pure Read commit-apply trigger. Payload layout
+         * (confirmed on Pioneer BD drives): 01 80 <b2> <b3> <b4> <flag> ...
+         * flag=0x00 -> plain speed commit (the actual speed value was
+         *              already sent via SET CD SPEED 0xBB; b2:b4 stay 0)
+         * flag=0x01 -> Pure Read commit; b2/b3 select the mode (b4 isn't
+         *              part of the mode signature -- confirmed to vary
+         *              independently of the selected mode) */
+        if (pay_n >= 6 && pay[0] == 0x01 && pay[1] == 0x80) {
+            unsigned flag = pay[5];
+            fprintf(o, C_BYELLOW "  WB Speed/PureRead commit" C_RESET " (0xFA)");
+            if (flag == 0x01) {
+                const char *name = "unknown";
+                if (pay[2] == 0x00 && pay[3] == 0x00) name = "standard";
+                else if (pay[2] == 0x01 && pay[3] == 0x08) name = "master";
+                else if (pay[2] == 0x01 && pay[3] == 0xFE) name = "perfect";
+                fprintf(o, ": Pure Read mode=%02X %02X (" C_BGREEN "%s" C_RESET ")\n",
+                        pay[2], pay[3], name);
+            } else {
+                fprintf(o, ": plain commit (speed value sent separately via SET CD SPEED)\n");
+            }
+        } else {
+            fprintf(o, C_MAGENTA "  WB Trigger" C_RESET " (bufID=%02X mode=%02X)\n", bufid, mode);
+        }
     } else if (mode == 0x07) {
         len = dkpc_be24(cdb + 6);
         if (bufid == 0xFE)
@@ -306,6 +334,86 @@ static void dkpc_wb_annotate(FILE *o, const unsigned char *cdb, size_t clen,
                 bufid, offset, len);
         (void)pay; (void)pay_n;
     }
+}
+
+/* Decode READ BUFFER mode=02 bufID=0xF4 status payload (confirmed on
+ * Pioneer BD drives): byte[2]/[3] = pending/active read speed,
+ * byte[4]/[5] = Pure Read mode (byte[6] is NOT part of the Pure Read
+ * signature -- confirmed to vary independently of the selected mode). */
+static void dkpc_rb_annotate(FILE *o, const unsigned char *cdb, size_t clen,
+                              const unsigned char *pay, size_t pay_n)
+{
+    unsigned bufid, mode;
+    static const char *dkpc_pioneer_speed[4] = { "Standard mode", "6x", "4x", "2x" };
+    const char *pureName = "unknown";
+    if (clen < 10 || cdb[0] != 0x3c)
+        return;
+    mode  = cdb[1] & 31;
+    bufid = cdb[2];
+    if (mode != 0x02 || bufid != 0xF4 || pay_n < 6)
+        return;
+
+    if (pay[4] == 0x00 && pay[5] == 0x00) pureName = "standard";
+    else if (pay[4] == 0x01 && pay[5] == 0x08) pureName = "master";
+    else if (pay[4] == 0x01 && pay[5] == 0xFE) pureName = "perfect";
+
+    fprintf(o, C_BYELLOW "  RB Speed/PureRead status" C_RESET " (0xF4):\n");
+    fprintf(o, "    Read speed: pending=%02X (%s)  active=%02X (%s)\n",
+            pay[2], pay[2] < 4 ? dkpc_pioneer_speed[pay[2]] : "unknown",
+            pay[3], pay[3] < 4 ? dkpc_pioneer_speed[pay[3]] : "unknown");
+    fprintf(o, "    Pure Read mode: %02X %02X (" C_BGREEN "%s" C_RESET ")\n",
+            pay[4], pay[5], pureName);
+}
+
+/* READ CAPACITY(10) response: 8 bytes -- Returned LBA + Block Length */
+static void dkpc_capacity_decode(FILE *o, const unsigned char *pay, size_t n)
+{
+    uint32_t lastLBA, blockLen;
+    if (n < 8)
+        return;
+    lastLBA  = dkpc_u32(pay, 1);
+    blockLen = dkpc_u32(pay + 4, 1);
+    fprintf(o,
+        "  " C_DIM "Capacity:" C_RESET " Last LBA=" C_CYAN "%" PRIu32 C_RESET
+        " Block length=%" PRIu32 " bytes  (~%.1f MiB)\n",
+        lastLBA, blockLen,
+        blockLen ? ((double)(lastLBA + 1) * blockLen) / (1024.0 * 1024.0) : 0.0);
+}
+
+/* GET CONFIGURATION response header: Data Length(4) + Reserved(2) +
+ * Current Profile(2). Only the well-established, stable profile codes
+ * are named here -- the variable-length Feature Descriptor list that
+ * follows is not parsed. */
+static void dkpc_getconfig_decode(FILE *o, const unsigned char *pay, size_t n)
+{
+    unsigned profile;
+    const char *name = "unknown";
+    if (n < 8)
+        return;
+    profile = dkpc_u16(pay + 6, 1);
+    switch (profile) {
+    case 0x0008: name = "CD-ROM";       break;
+    case 0x0009: name = "CD-R";         break;
+    case 0x000A: name = "CD-RW";        break;
+    case 0x0010: name = "DVD-ROM";      break;
+    case 0x0011: name = "DVD-R";        break;
+    case 0x0012: name = "DVD-RAM";      break;
+    case 0x0013: name = "DVD-RW (RO)";  break;
+    case 0x0014: name = "DVD-RW";       break;
+    case 0x001A: name = "DVD+RW";       break;
+    case 0x001B: name = "DVD+R";        break;
+    case 0x002B: name = "DVD+R DL";     break;
+    case 0x0040: name = "BD-ROM";       break;
+    case 0x0041: name = "BD-R SRM";     break;
+    case 0x0042: name = "BD-R RRM";     break;
+    case 0x0043: name = "BD-RE";        break;
+    case 0x0050: name = "HD DVD-ROM";   break;
+    default: break;
+    }
+    fprintf(o,
+        "  " C_DIM "GetConfig:" C_RESET " Data length=%" PRIu32
+        " Current Profile=%04X (" C_BGREEN "%s" C_RESET ")\n",
+        dkpc_u32(pay, 1), profile, name);
 }
 
 /* ── Index types ─────────────────────────────────────────────────────────── */
@@ -372,6 +480,85 @@ static void dkpc_fields(FILE *o, const unsigned char *c, size_t n)
         fprintf(o,
             "  Flags=%02X Parameter/allocation length=%u\n",
             c[1], dkpc_u16(c + 7, 1));
+    } else if (n >= 12 && c[0] == 0xbb) {
+        unsigned rot    = c[1] & 0x03;
+        unsigned rdSpd  = dkpc_u16(c + 2, 1);
+        unsigned wrSpd  = dkpc_u16(c + 4, 1);
+        fprintf(o,
+            "  RotationControl=%u ReadSpeed=%u WriteSpeed=%u",
+            rot, rdSpd, wrSpd);
+        /* Pioneer vendor repurposing (confirmed on Pioneer BD drives): the
+         * standard Read/Write Speed fields stay 0x0000 and the actual
+         * selection is packed into the low nibble of byte 10 instead,
+         * which the MMC spec otherwise lists as reserved. */
+        if ((c[10] & 0xF0) == 0xC0) {
+            static const char *dkpc_pioneer_speed[4] = { "Standard mode", "6x", "4x", "2x" };
+            unsigned code = c[10] & 0x0F;
+            fprintf(o, "  " C_BYELLOW "Pioneer speed (byte[10] low nibble)=%u (%s)" C_RESET,
+                    code, code < 4 ? dkpc_pioneer_speed[code] : "unknown");
+        }
+        fprintf(o, "\n");
+    } else if (n >= 10 && c[0] == 0x25) {
+        /* READ CAPACITY(10) -- LBA must be 0 unless PMI=1 */
+        fprintf(o,
+            "  LBA=" C_CYAN "%" PRIu32 C_RESET " PMI=%u Control=%02X\n",
+            dkpc_u32(c + 2, 1), c[8] & 1, c[9]);
+    } else if (n >= 10 && c[0] == 0x43) {
+        /* READ TOC/PMA/ATIP -- Format field (byte[2] bits 3:0) */
+        static const char *dkpc_toc_fmt[6] = {
+            "TOC", "Session Info", "Full TOC", "PMA", "ATIP", "CD-TEXT"
+        };
+        unsigned fmt = c[2] & 0x0F;
+        fprintf(o,
+            "  MSF=%u Format=%u (%s) Track/Session=%u Allocation=%u Control=%02X\n",
+            (c[1] >> 1) & 1, fmt, fmt < 6 ? dkpc_toc_fmt[fmt] : "unknown",
+            c[6], dkpc_u16(c + 7, 1), c[9]);
+    } else if (n >= 10 && c[0] == 0x46) {
+        /* GET CONFIGURATION -- RT field (byte[1] bits 1:0) */
+        static const char *dkpc_rt[4] = {
+            "all features", "current + changeable", "one feature (Starting Feature Number)", "reserved"
+        };
+        unsigned rt = c[1] & 0x03;
+        fprintf(o,
+            "  RT=%u (%s) Starting Feature=%04X Allocation=%u Control=%02X\n",
+            rt, dkpc_rt[rt], dkpc_u16(c + 2, 1), dkpc_u16(c + 7, 1), c[9]);
+    } else if (n >= 12 && c[0] == 0xac) {
+        /* GET PERFORMANCE -- byte[1] carries flag bits (data type/tolerance/
+         * write) whose exact bit layout isn't confidently decoded here yet;
+         * shown raw. Starting LBA, Max Descriptors, Type and Control are the
+         * well-established fields. Response = 8-byte header + N x 16-byte
+         * performance descriptors (MaxDescriptors*16+8 should match the
+         * expected transfer length). */
+        fprintf(o,
+            "  Flags(byte1)=%02X StartingLBA=" C_CYAN "%" PRIu32 C_RESET
+            " MaxDescriptors=%u Type=%02X Control=%02X\n",
+            c[1], dkpc_u32(c + 2, 1), dkpc_u16(c + 8, 1), c[10], c[11]);
+    } else if (n >= 12 && c[0] == 0xad) {
+        /* READ DISC STRUCTURE */
+        fprintf(o,
+            "  MediaType=%u Address=0x%08" PRIX32 " Layer=%u Format=%02X"
+            " Allocation=%u AGID=%u Control=%02X\n",
+            c[1] & 0x0F, dkpc_u32(c + 2, 1), c[6], c[7],
+            dkpc_u16(c + 8, 1), (c[10] >> 6) & 0x03, c[11]);
+    } else if (n >= 12 && (c[0] == 0xa3 || c[0] == 0xa4)) {
+        /* SEND KEY / REPORT KEY -- AACS/CSS key exchange.
+         * Key Format values below are the well-established CSS/RPC ones;
+         * AACS reuses this CDB shape with its own Key Class byte[6] and a
+         * different Key Format range not confidently mapped here yet. */
+        static const char *dkpc_keyfmt[0x10] = {
+            "AGID", "Challenge Key", "Key1", "Key2", "Title Key", "ASF",
+            "unknown", "unknown", "RPC State", "unknown", "unknown", "unknown",
+            "unknown", "unknown", "unknown", "unknown"
+        };
+        unsigned agid = (c[10] >> 6) & 0x03;
+        unsigned kfmt = c[10] & 0x3F;
+        fprintf(o,
+            "  LBA/KeyClass=0x%08" PRIX32 " KeyClass(byte6)=%02X AGID=%u KeyFormat=%02X (%s)"
+            " %sLength=%u Control=%02X\n",
+            dkpc_u32(c + 2, 1), c[6], agid, kfmt,
+            kfmt == 0x3F ? "Invalidate AGID" : (kfmt < 0x10 ? dkpc_keyfmt[kfmt] : "unknown/AACS-range"),
+            c[0] == 0xa3 ? "Parameter List " : "Allocation ",
+            dkpc_u16(c + 8, 1), c[11]);
     }
 }
 
@@ -535,8 +722,17 @@ static void dkpc_emit(FILE *o, dkpc_tx *t, int filter, int status,
     if (t->cdb[0] == 0x3b && t->clen >= 10)
         dkpc_wb_annotate(o, t->cdb, t->clen, t->preview, t->used);
 
+    if (t->cdb[0] == 0x3c && t->clen >= 10)
+        dkpc_rb_annotate(o, t->cdb, t->clen, t->preview, t->used);
+
     if (t->cdb[0] == 0x03 && t->used >= 4)
         dkpc_sense_decode(o, t->preview, t->used);
+
+    if (t->cdb[0] == 0x25 && t->used >= 8)
+        dkpc_capacity_decode(o, t->preview, t->used);
+
+    if (t->cdb[0] == 0x46 && t->used >= 8)
+        dkpc_getconfig_decode(o, t->preview, t->used);
 
     if (t->used) {
         wb_trig = (t->cdb[0] == 0x3b && t->clen >= 10 && t->cdb[2] == 0xFF

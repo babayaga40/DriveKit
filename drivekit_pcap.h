@@ -380,18 +380,99 @@ static void dkpc_capacity_decode(FILE *o, const unsigned char *pay, size_t n)
         blockLen ? ((double)(lastLBA + 1) * blockLen) / (1024.0 * 1024.0) : 0.0);
 }
 
-/* GET CONFIGURATION response header: Data Length(4) + Reserved(2) +
- * Current Profile(2). Only the well-established, stable profile codes
- * are named here -- the variable-length Feature Descriptor list that
- * follows is not parsed. */
+/* Feature Codes (MMC-5 Table 85), confirmed against the official T10
+ * draft (0000h-0110h plus the Vendor Specific range). Explicit "Reserved"
+ * / "Legacy" ranges are named as such per the spec rather than falling
+ * through to "unknown". */
+static const char *dkpc_feature_name(unsigned code)
+{
+    switch (code) {
+    case 0x0000: return "Profile List";
+    case 0x0001: return "Core";
+    case 0x0002: return "Morphing";
+    case 0x0003: return "Removable Medium";
+    case 0x0004: return "Write Protect";
+    case 0x0010: return "Random Readable";
+    case 0x001D: return "Multi-Read";
+    case 0x001E: return "CD Read";
+    case 0x001F: return "DVD Read";
+    case 0x0020: return "Random Writable";
+    case 0x0021: return "Incremental Streaming Writable";
+    case 0x0022: return "Sector Erasable";
+    case 0x0023: return "Formattable";
+    case 0x0024: return "Hardware Defect Management";
+    case 0x0025: return "Write Once";
+    case 0x0026: return "Restricted Overwrite";
+    case 0x0027: return "CD-RW CAV Write";
+    case 0x0028: return "MRW";
+    case 0x0029: return "Enhanced Defect Reporting";
+    case 0x002A: return "DVD+RW";
+    case 0x002B: return "DVD+R";
+    case 0x002C: return "Rigid Restricted Overwrite";
+    case 0x002D: return "CD Track at Once";
+    case 0x002E: return "CD Mastering";
+    case 0x002F: return "DVD-R/-RW Write";
+    case 0x0033: return "Layer Jump Recording";
+    case 0x0037: return "CD-RW Media Write Support";
+    case 0x0038: return "BD-R POW";
+    case 0x003A: return "DVD+RW Dual Layer";
+    case 0x003B: return "DVD+R Dual Layer";
+    case 0x0040: return "BD Read Feature";
+    case 0x0041: return "BD Write Feature";
+    case 0x0042: return "TSR (Timely, Safe Recording)";
+    case 0x0050: return "HD DVD Read";
+    case 0x0051: return "HD DVD Write";
+    case 0x0080: return "Hybrid Disc";
+    case 0x0100: return "Power Management";
+    case 0x0101: return "SMART";
+    case 0x0102: return "Embedded Changer";
+    case 0x0104: return "Microcode Upgrade";
+    case 0x0105: return "Timeout";
+    case 0x0106: return "DVD-CSS";
+    case 0x0107: return "Real Time Streaming";
+    case 0x0108: return "Drive Serial Number";
+    case 0x0109: return "Media Serial Number";
+    case 0x010A: return "DCBs";
+    case 0x010B: return "DVD CPRM";
+    case 0x010C: return "Firmware Information";
+    case 0x010D: return "AACS";
+    case 0x0110: return "VCPS";
+    case 0x0103: return "Legacy";
+    default:
+        if (code >= 0x0005 && code <= 0x000F) return "Reserved";
+        if (code >= 0x0011 && code <= 0x001C) return "Reserved";
+        if (code >= 0x0030 && code <= 0x0032) return "Legacy";
+        if (code >= 0x0034 && code <= 0x0036) return "Reserved";
+        if (code == 0x0039)                   return "Reserved";
+        if (code >= 0x003C && code <= 0x003F) return "Reserved";
+        if (code >= 0x0043 && code <= 0x004F) return "Reserved";
+        if (code >= 0x0052 && code <= 0x007F) return "Reserved";
+        if (code >= 0x0081 && code <= 0x00FF) return "Reserved";
+        if (code >= 0x010E && code <= 0x010F) return "Reserved";
+        if (code >= 0x0111 && code <= 0xFEFF) return "Reserved";
+        if (code >= 0xFF00)                   return "Vendor Specific";
+        return "unknown";
+    }
+}
+
+/* GET CONFIGURATION response: Feature Header (Data Length(4) + Reserved(2) +
+ * Current Profile(2), MMC-5 Table 83) followed by zero or more Feature
+ * Descriptors (Table 84: Feature Code(2) + flags(1) + Additional Length(1)
+ * + Feature Dependent Data). Only the well-established, stable profile
+ * codes are named here. */
 static void dkpc_getconfig_decode(FILE *o, const unsigned char *pay, size_t n)
 {
     unsigned profile;
     const char *name = "unknown";
+    size_t off;
     if (n < 8)
         return;
     profile = dkpc_u16(pay + 6, 1);
     switch (profile) {
+    /* Per MMC-5 5.2.1: zero here means no Profile is currently active
+     * (e.g. drive not ready, or no media mounted) -- not an unrecognized
+     * code. */
+    case 0x0000: name = "none active (not ready / no media)"; break;
     case 0x0008: name = "CD-ROM";       break;
     case 0x0009: name = "CD-R";         break;
     case 0x000A: name = "CD-RW";        break;
@@ -414,6 +495,21 @@ static void dkpc_getconfig_decode(FILE *o, const unsigned char *pay, size_t n)
         "  " C_DIM "GetConfig:" C_RESET " Data length=%" PRIu32
         " Current Profile=%04X (" C_BGREEN "%s" C_RESET ")\n",
         dkpc_u32(pay, 1), profile, name);
+
+    off = 8;
+    while (off + 4 <= n) {
+        unsigned fcode   = dkpc_u16(pay + off, 1);
+        unsigned version = (pay[off + 2] >> 2) & 0x0F;
+        unsigned persist = (pay[off + 2] >> 1) & 0x01;
+        unsigned current = pay[off + 2] & 0x01;
+        unsigned alen    = pay[off + 3];
+        fprintf(o,
+            "    Feature %04X (%s) Version=%u Persistent=%u Current=%u AdditionalLength=%u\n",
+            fcode, dkpc_feature_name(fcode), version, persist, current, alen);
+        off += 4 + alen;
+        if (alen == 0 && off >= n)
+            break; /* avoid spinning on a truncated/zero-length tail entry */
+    }
 }
 
 /* ── Index types ─────────────────────────────────────────────────────────── */
@@ -443,6 +539,55 @@ static void dkpc_collect(dkpc_index *x, dkpc_tx *t, int status,
     x->v[x->n++].end      = end;
 }
 
+/* WRITE BUFFER Mode field -- confirmed against the official T10 proposal
+ * document "SPC-4: Deferred Microcode Downloads" (T10/05-383 revision 3,
+ * George Penokie, IBM/Tivoli, 21 Dec 2005), which documents the full SPC
+ * mode table (and introduced modes 0Eh/0Fh). Modes 00h and 01h are
+ * explicitly marked "not recommended" in the spec text itself. Confirmed
+ * in real flash captures: modes 0x01, 0x02, 0x04, 0x05, 0x07 are all
+ * actually used by the Pioneer flashing sequence. */
+static const char *dkpc_wb_mode_name(unsigned mode)
+{
+    switch (mode) {
+    case 0x00: return "Write combined header and data (not recommended)";
+    case 0x01: return "Vendor specific (not recommended)";
+    case 0x02: return "Write data";
+    case 0x04: return "Download microcode";
+    case 0x05: return "Download microcode and save";
+    case 0x06: return "Download microcode with offsets";
+    case 0x07: return "Download microcode with offsets and save";
+    case 0x0A: return "Echo buffer";
+    case 0x0E: return "Download microcode with offsets and defer activation";
+    case 0x0F: return "Activate deferred microcode";
+    case 0x1A: return "Enable expander communications protocol and Echo buffer";
+    case 0x1B: return "Disable expander communications protocol";
+    case 0x1C: return "Download application log";
+    case 0x03: case 0x08: case 0x09:
+    case 0x0B: case 0x0C: case 0x0D:
+    case 0x10: case 0x11: case 0x12: case 0x13: case 0x14:
+    case 0x15: case 0x16: case 0x17: case 0x18: case 0x19:
+    case 0x1D: case 0x1E: case 0x1F:
+        return "Reserved";
+    default: return "unknown";
+    }
+}
+
+/* READ BUFFER Mode field (SPC). The source document above only covers
+ * WRITE BUFFER, so only the modes shared unambiguously with it (Data,
+ * Descriptor) are asserted confidently here; Echo buffer is shown with a
+ * "?" since READ BUFFER's own mode table hasn't been confirmed yet. */
+static const char *dkpc_rb_mode_name(unsigned mode)
+{
+    switch (mode) {
+    case 0x00: return "Combined header and data (obsolete)";
+    case 0x01: return "Vendor specific?";
+    case 0x02: return "Data";
+    case 0x03: return "Descriptor";
+    case 0x0A: return "Echo buffer?";
+    default:   return "unknown/reserved";
+    }
+}
+
 /* ── CDB field decoder ───────────────────────────────────────────────────── */
 static void dkpc_fields(FILE *o, const unsigned char *c, size_t n)
 {
@@ -452,10 +597,12 @@ static void dkpc_fields(FILE *o, const unsigned char *c, size_t n)
             dkpc_op_color(c[0]), dkpc_name(c[0]), c[0]);
 
     if (n >= 10 && (c[0] == 0x3b || c[0] == 0x3c)) {
+        unsigned mode = c[1] & 31;
+        const char *mname = c[0] == 0x3b ? dkpc_wb_mode_name(mode) : dkpc_rb_mode_name(mode);
         fprintf(o,
-            "  Mode=%02X Buffer=" C_BCYAN "%02X" C_RESET
+            "  Mode=%02X (%s) Buffer=" C_BCYAN "%02X" C_RESET
             " Offset=" C_CYAN "0x%06X" C_RESET " Length=%u Control=%02X\n",
-            c[1] & 31, c[2], dkpc_be24(c + 3), dkpc_be24(c + 6), c[9]);
+            mode, mname, c[2], dkpc_be24(c + 3), dkpc_be24(c + 6), c[9]);
     } else if (n >= 10 && (c[0] == 0x28 || c[0] == 0x2a)) {
         fprintf(o,
             "  LBA=" C_CYAN "%" PRIu32 C_RESET " Blocks=%u Control=%02X\n",

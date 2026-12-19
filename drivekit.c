@@ -3849,6 +3849,40 @@ static uint8_t aes_mul(uint8_t a,uint8_t b){
     uint8_t r=0,t=a; int i;
     for(i=0;i<8;i++){if(b&1)r^=t;t=aes_xtime(t);b>>=1;} return r;
 }
+
+/* 2026-12-19: performance fix. aes_mul() above is a correct but slow
+   bit-at-a-time GF(2^8) multiply (an 8-iteration branchy loop per call).
+   MixColumns/InvMixColumns call it 16 times per round, ~9-10 rounds per
+   16-byte block, 383 blocks per 6144-byte AACS Aligned Unit -- on the
+   order of tens of thousands of these tiny branchy loops per unit, and
+   a 100 GB UHD disc is ~16 million units. This was very likely the
+   dominant cost behind the ~0.4 MB/s decrypt throughput observed against
+   a drive capable of 15+ MB/s raw reads (confirmed on real hardware,
+   8B30/ID69 and 8801/ID58, December 2026).
+   Fix: precompute a 256-entry lookup table for each of the 6 constant
+   multipliers MixColumns/InvMixColumns actually use (2,3,9,11,13,14),
+   generated once from the already-correct aes_mul() above (kept
+   unchanged as the reference implementation), then replace every call
+   site with an O(1) table lookup. This changes nothing about the
+   cryptography -- same GF(2^8) field, same constants, same results --
+   only how each multiply is computed. */
+static uint8_t gf_mul2[256], gf_mul3[256], gf_mul9[256],
+               gf_mul11[256], gf_mul13[256], gf_mul14[256];
+static int gf_tables_ready = 0;
+static void gf_init_tables(void) {
+    int i;
+    if (gf_tables_ready) return;
+    for (i = 0; i < 256; i++) {
+        uint8_t v = (uint8_t)i;
+        gf_mul2[i]  = aes_mul(v, 2);
+        gf_mul3[i]  = aes_mul(v, 3);
+        gf_mul9[i]  = aes_mul(v, 9);
+        gf_mul11[i] = aes_mul(v, 11);
+        gf_mul13[i] = aes_mul(v, 13);
+        gf_mul14[i] = aes_mul(v, 14);
+    }
+    gf_tables_ready = 1;
+}
 static void aes128_expand_key(const uint8_t *key, uint32_t *rk) {
     static const uint8_t rcon[11]={0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36};
     int i; uint32_t t;
@@ -3865,6 +3899,7 @@ static void aes128_expand_key(const uint8_t *key, uint32_t *rk) {
 }
 static void aes128_encrypt_block(const uint32_t *rk, const uint8_t *in, uint8_t *out) {
     uint8_t s[16]; int r,c;
+    if (!gf_tables_ready) gf_init_tables();
     for(c=0;c<16;c++) s[c]=in[c]^((rk[c/4]>>((3-(c%4))*8))&0xFF);
     for(r=0;r<10;r++){
         /* SubBytes */
@@ -3873,13 +3908,13 @@ static void aes128_encrypt_block(const uint32_t *rk, const uint8_t *in, uint8_t 
         uint8_t t=s[1]; s[1]=s[5];s[5]=s[9];s[9]=s[13];s[13]=t;
         t=s[2];s[2]=s[10];s[10]=t; t=s[6];s[6]=s[14];s[14]=t;
         t=s[15];s[15]=s[11];s[11]=s[7];s[7]=s[3];s[3]=t;
-        /* MixColumns (skip last round) */
+        /* MixColumns (skip last round) -- table lookups, see gf_mulN above */
         if(r<9) for(c=0;c<4;c++){
             uint8_t a=s[c*4],b=s[c*4+1],cc=s[c*4+2],d=s[c*4+3];
-            s[c*4]  =aes_mul(a,2)^aes_mul(b,3)^cc^d;
-            s[c*4+1]=a^aes_mul(b,2)^aes_mul(cc,3)^d;
-            s[c*4+2]=a^b^aes_mul(cc,2)^aes_mul(d,3);
-            s[c*4+3]=aes_mul(a,3)^b^cc^aes_mul(d,2);
+            s[c*4]  =gf_mul2[a]^gf_mul3[b]^cc^d;
+            s[c*4+1]=a^gf_mul2[b]^gf_mul3[cc]^d;
+            s[c*4+2]=a^b^gf_mul2[cc]^gf_mul3[d];
+            s[c*4+3]=gf_mul3[a]^b^cc^gf_mul2[d];
         }
         /* AddRoundKey */
         uint32_t ri=r+1; int ci;
@@ -3962,6 +3997,7 @@ static const uint8_t aes_inv_sbox[256] = {
 static void aes128_decrypt_block(const uint32_t *rk, const uint8_t *in, uint8_t *out) {
     /* Standard Inverse Cipher (FIPS-197 §5.3) */
     uint8_t s[16]; int r,c;
+    if (!gf_tables_ready) gf_init_tables();
     /* AddRoundKey with round 10 key */
     for(c=0;c<16;c++) s[c]=in[c]^((rk[40+c/4]>>((3-(c%4))*8))&0xFF);
     for(r=9;r>=0;r--){
@@ -3973,13 +4009,13 @@ static void aes128_decrypt_block(const uint32_t *rk, const uint8_t *in, uint8_t 
         for(c=0;c<16;c++) s[c]=aes_inv_sbox[s[c]];
         /* AddRoundKey */
         for(c=0;c<16;c++) s[c]^=((rk[r*4+c/4]>>((3-(c%4))*8))&0xFF);
-        /* InvMixColumns (skip round 0) */
+        /* InvMixColumns (skip round 0) -- table lookups, see gf_mulN above */
         if(r>0) for(c=0;c<4;c++){
             uint8_t a=s[c*4],b=s[c*4+1],cc=s[c*4+2],d=s[c*4+3];
-            s[c*4]  =aes_mul(a,0x0e)^aes_mul(b,0x0b)^aes_mul(cc,0x0d)^aes_mul(d,0x09);
-            s[c*4+1]=aes_mul(a,0x09)^aes_mul(b,0x0e)^aes_mul(cc,0x0b)^aes_mul(d,0x0d);
-            s[c*4+2]=aes_mul(a,0x0d)^aes_mul(b,0x09)^aes_mul(cc,0x0e)^aes_mul(d,0x0b);
-            s[c*4+3]=aes_mul(a,0x0b)^aes_mul(b,0x0d)^aes_mul(cc,0x09)^aes_mul(d,0x0e);
+            s[c*4]  =gf_mul14[a]^gf_mul11[b]^gf_mul13[cc]^gf_mul9[d];
+            s[c*4+1]=gf_mul9[a]^gf_mul14[b]^gf_mul11[cc]^gf_mul13[d];
+            s[c*4+2]=gf_mul13[a]^gf_mul9[b]^gf_mul14[cc]^gf_mul11[d];
+            s[c*4+3]=gf_mul11[a]^gf_mul13[b]^gf_mul9[cc]^gf_mul14[d];
         }
     }
     for(c=0;c<16;c++) out[c]=s[c];
@@ -4005,9 +4041,26 @@ static void aacs_decrypt_unit(uint8_t *unit, const uint8_t *uk) {
     /* Derive per-unit key */
     uint8_t seed[16], per_uk[16];
     memcpy(seed, unit, 16);
+
+    /* 2026-12-19: performance fix. uk is the title's (CPS unit's) unit
+       key and does not change between Aligned Units within the same
+       title -- in the current build it is in fact always the same key
+       for the whole rip (uk_idx is hardcoded to 0 in cmd_ripuhd's rip
+       loop). Re-running the full AES-128 key schedule for it on every
+       single 6144-byte unit (millions of times over a 100 GB disc) was
+       pure waste. Cache it across calls and only re-expand when uk
+       actually changes, which a future per-clip uk_idx implementation
+       would still do correctly (the memcmp guard below catches it). */
+    static uint32_t cached_uk_rk[44];
+    static uint8_t cached_uk[16];
+    static int have_cached_uk = 0;
+    if (!have_cached_uk || memcmp(cached_uk, uk, 16) != 0) {
+        aes128_expand_key(uk, cached_uk_rk);
+        memcpy(cached_uk, uk, 16);
+        have_cached_uk = 1;
+    }
     uint32_t rk[44];
-    aes128_expand_key(uk, rk);
-    aes128_encrypt_block(rk, seed, per_uk);
+    aes128_encrypt_block(cached_uk_rk, seed, per_uk);
     for(j=0;j<16;j++) per_uk[j]^=seed[j];
 
     /* AES-128-CBC decrypt bytes 16..6143 (383 blocks) */

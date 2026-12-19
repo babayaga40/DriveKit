@@ -133,6 +133,8 @@ static const char *dkpc_op_color(unsigned op)
     case 0xac:                       return C_CYAN;
     case 0x00: case 0x4a:            return C_DIM;
     case 0x1b:                       return C_YELLOW;
+    case 0x15: case 0x55:            return C_GREEN;
+    case 0x1a: case 0x5a:            return C_GREEN;
     default:                         return C_WHITE;
     }
 }
@@ -144,6 +146,8 @@ static const char *dkpc_name(unsigned op)
     case 0x1b: return "START STOP UNIT";
     case 0x03: return "REQUEST SENSE";
     case 0x12: return "INQUIRY";
+    case 0x15: return "MODE SELECT(6)";
+    case 0x1a: return "MODE SENSE(6)";
     case 0x25: return "READ CAPACITY";
     case 0x28: return "READ(10)";
     case 0x2a: return "WRITE(10)";
@@ -225,6 +229,10 @@ static const char *dkpc_asc(unsigned asc, unsigned ascq)
     case 0x0407: return "LOGICAL UNIT NOT READY, OPERATION IN PROGRESS";
     case 0x0408: return "LOGICAL UNIT NOT READY, LONG WRITE IN PROGRESS";
     case 0x0409: return "LOGICAL UNIT NOT READY, SELF-TEST IN PROGRESS";
+    /* 0x0412 is outside MMC-5's own Annex F.10 subset (which stops at
+     * 0x0409) but is a standard entry in the general T10 ASC/ASCQ
+     * assignments list; seen live during Pioneer firmware flashing. */
+    case 0x0412: return "LOGICAL UNIT NOT READY, OFFLINE";
     case 0x0500: return "LOGICAL UNIT DOES NOT RESPOND TO SELECTION";
     case 0x0600: return "NO REFERENCE POSITION FOUND";
     case 0x0800: return "LOGICAL UNIT COMMUNICATION FAILURE";
@@ -943,23 +951,65 @@ static void dkpc_fields(FILE *o, const unsigned char *c, size_t n)
             "  Descriptor=%u Allocation=%u\n",
             c[1] & 1, c[4]);
     } else if (n >= 6 && c[0] == 0x1b) {
-        /* START STOP UNIT (SBC/MMC, well-established standard fields) */
+        /* START STOP UNIT -- MMC-5 Table 625/626/627 (MMC's own Power
+         * Conditions table, not the generic SBC/ATA one: byte[3] is the
+         * Format-Layer Number, not a "Power Condition Modifier"). */
         static const char *dkpc_pwrcond[16] = {
-            "No change (per LOEJ/Start)", "Active", "Idle", "Standby",
-            "unknown", "LU Control", "unknown", "Force Idle 0",
-            "Force Standby 0", "unknown", "unknown", "unknown",
-            "unknown", "unknown", "unknown", "unknown"
+            "No change in power conditions", "Reserved",
+            "Idle (standby timer reloaded)", "Standby",
+            "Reserved", "Sleep (buffers flushed; no new cmds after success)",
+            "Reserved", "Reserved", "Reserved", "Reserved", "Reserved",
+            "Reserved", "Reserved", "Reserved", "Reserved", "Reserved"
+        };
+        static const char *dkpc_loej_start[4] = {
+            "Stop the disc", "Start the disc and make ready for access",
+            "Eject the disc if permitted", "Load, start and make ready for access"
         };
         unsigned pwrcond = (c[4] >> 4) & 0x0F;
+        unsigned fl      = (c[4] >> 2) & 1;
+        unsigned loej    = (c[4] >> 1) & 1;
+        unsigned start   = c[4] & 1;
         fprintf(o,
-            "  Immed=%u PowerConditionModifier=%u PowerCondition=%u (%s)"
-            " LOEJ=%u Start=%u Control=%02X\n",
+            "  Immed=%u FormatLayerNumber=%u PowerCondition=%u (%s)"
+            " FL=%u LoEj=%u Start=%u Control=%02X",
             c[1] & 1, c[3] & 0x0F, pwrcond, dkpc_pwrcond[pwrcond],
-            (c[4] >> 1) & 1, c[4] & 1, c[5]);
-    } else if (n >= 10 && (c[0] == 0x55 || c[0] == 0x5a)) {
+            fl, loej, start, c[5]);
+        if (fl)
+            fprintf(o, "  -> Jump to Format-Layer %u", c[3] & 0x0F);
+        else if (pwrcond == 0)
+            fprintf(o, "  -> %s", dkpc_loej_start[(loej << 1) | start]);
+        fprintf(o, "\n");
+    } else if (n >= 6 && c[0] == 0x15) {
+        /* MODE SELECT(6) -- SPC Table 62 */
         fprintf(o,
-            "  Flags=%02X Parameter/allocation length=%u\n",
-            c[1], dkpc_u16(c + 7, 1));
+            "  PF=%u SP=%u ParameterListLength=%u Control=%02X\n",
+            (c[1] >> 4) & 1, c[1] & 1, c[4], c[5]);
+    } else if (n >= 6 && c[0] == 0x1a) {
+        /* MODE SENSE(6) -- SPC Table 65/66/67 */
+        static const char *dkpc_pc[4] = {
+            "Current values", "Changeable values", "Default values", "Saved values"
+        };
+        unsigned pc = (c[2] >> 6) & 0x03;
+        fprintf(o,
+            "  DBD=%u PC=%u (%s) PageCode=%02X SubPageCode=%02X Allocation=%u Control=%02X\n",
+            (c[1] >> 3) & 1, pc, dkpc_pc[pc], c[2] & 0x3F, c[3], c[4], c[5]);
+    } else if (n >= 10 && c[0] == 0x55) {
+        /* MODE SELECT(10) -- SPC Table 64 */
+        fprintf(o,
+            "  PF=%u SP=%u ParameterListLength=%u Control=%02X\n",
+            (c[1] >> 4) & 1, c[1] & 1, dkpc_u16(c + 7, 1), c[9]);
+    } else if (n >= 10 && c[0] == 0x5a) {
+        /* MODE SENSE(10) -- SPC (same PC/PageCode/SubPageCode layout as the
+         * 6-byte form, DBD moved to byte[1] bit3, LLBAA bit4 reserved for
+         * this device type, Allocation Length widened to 2 bytes) */
+        static const char *dkpc_pc[4] = {
+            "Current values", "Changeable values", "Default values", "Saved values"
+        };
+        unsigned pc = (c[2] >> 6) & 0x03;
+        fprintf(o,
+            "  LLBAA=%u DBD=%u PC=%u (%s) PageCode=%02X SubPageCode=%02X Allocation=%u Control=%02X\n",
+            (c[1] >> 4) & 1, (c[1] >> 3) & 1, pc, dkpc_pc[pc],
+            c[2] & 0x3F, c[3], dkpc_u16(c + 7, 1), c[9]);
     } else if (n >= 12 && c[0] == 0xbb) {
         unsigned rot    = c[1] & 0x03;
         unsigned rdSpd  = dkpc_u16(c + 2, 1);

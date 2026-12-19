@@ -106,6 +106,7 @@ static char    g_keydb_path[260] = {0}; /* --keydb: path to user's keydb.cfg */
 static int     g_raw_rip = 0;           /* --raw: skip decryption in ripuhd */
 static int     g_stream_rip = 0;        /* --stream: rip largest .m2ts instead of full ISO */
 static char    g_speedArg[16] = {0};    /* --speed: target for setspeed (standard|2x|4x|6x) */
+static char    g_modeArg[16] = {0};     /* --mode: target for setpureread (standard|master|perfect) */
 static volatile int g_rip_abort = 0;   /* set by Ctrl+C handler during ripuhd; checked between reads */
 
 /* Forward typedef so PIONEER_DRIVE can be used in early functions */
@@ -711,6 +712,141 @@ static int cmd_setspeed(const char *speedArg)
         return 1;
     }
     printf("  OK: speed change confirmed by the drive.\n");
+    return 0;
+}
+
+/* =========================================================
+   COMMAND: pureread (read-only) / setpureread
+   Pioneer's "Pure Read" audio-CD interpolation feature (Standard /
+   Master Mode / Perfect Mode) -- unrelated to BD/UHD work, but shares
+   the exact same 0xFA/0xF4 transport as read-speed control, so it was
+   captured and decoded the same way.
+
+   Unlike read speed, the mode value is NOT carried in the SET CD
+   SPEED (0xBB) command -- that command showed up in every capture
+   with its speed byte unchanged (0xC0, i.e. whatever the ambient
+   read-speed setting already was), confirming Pure Read is fully
+   independent of it. Instead, the value lives directly in the
+   WRITE BUFFER 0xFA payload:
+
+     01 80 <b2> <b3> <b4> 01  (rest zero)
+
+   byte[5]=0x01 here vs 0x00 in a pure speed-only commit -- a flag
+   marking this as a Pure-Read-type write. <b2:b4> is a 3-byte
+   vendor-chosen value, confirmed by captures of every option the
+   utility offers:
+     00 00 00 = Standard mode (off)
+     01 08 40 = Master Mode
+     01 FE 01 = Perfect Mode
+   These don't decode to anything arithmetic (not a counter/bitmask
+   progression) -- treated as opaque per-mode constants, same as
+   other vendor magic values elsewhere in this project.
+
+   The READ BUFFER 0xF4 confirm echoes <b2:b3> back at offsets [4:5]
+   (two bytes, not three -- see below).
+
+   Note on the third byte (b4 / 0xF4 offset [6]): it is NOT part of
+   the mode signature. A capture where Pure Read was never touched
+   all session showed offset [6] = 0x01 for the (untouched) Standard
+   state, while a capture that explicitly set Standard mode showed
+   offset [6] = 0x20 for the same mode -- two different values for
+   the same mode, confirmed on real hardware (a live `pureread` read
+   came back "00 00 20", which this code originally failed to match
+   because it required an exact 3-byte match). Bytes [4]/[5] stayed
+   consistent across both captures, so only those two are used to
+   identify/confirm the mode. b4 is still sent on write, since it's
+   the proven value the official app sends -- it's just not reliable
+   on readback.
+   ========================================================= */
+typedef struct {
+    const char *name;
+    UCHAR       b2, b3, b4;
+} PureReadMode;
+
+static const PureReadMode g_pureReadModes[] = {
+    { "standard", 0x00, 0x00, 0x00 },
+    { "master",   0x01, 0x08, 0x40 },
+    { "perfect",  0x01, 0xFE, 0x01 },
+};
+#define PUREREAD_MODE_COUNT (sizeof(g_pureReadModes)/sizeof(g_pureReadModes[0]))
+
+static const PureReadMode *pureread_mode_from_name(const char *name)
+{
+    size_t i;
+    for (i = 0; i < PUREREAD_MODE_COUNT; i++)
+        if (!_stricmp(name, g_pureReadModes[i].name))
+            return &g_pureReadModes[i];
+    return NULL;
+}
+
+/* Only b2/b3 identify the mode on readback -- see note above re: b4 */
+static const char *pureread_name_from_bytes(UCHAR b2, UCHAR b3)
+{
+    size_t i;
+    for (i = 0; i < PUREREAD_MODE_COUNT; i++)
+        if (g_pureReadModes[i].b2 == b2 && g_pureReadModes[i].b3 == b3)
+            return g_pureReadModes[i].name;
+    return "unknown";
+}
+
+static int cmd_pureread(void)
+{
+    UCHAR buf[0x100];
+    UCHAR sense[SENSE_SIZE];
+
+    memset(buf, 0, sizeof(buf));
+    if (rb_data(0xF4, 0, buf, sizeof(buf), sense)) {
+        fprintf(stderr, "READ BUFFER (0xF4) failed: sense %02X/%02X/%02X\n",
+                sense[2]&0x0F, sense[12], sense[13]);
+        return 1;
+    }
+
+    printf("Pure Read (audio CD interpolation):\n");
+    printf("  Mode: %02X %02X  (%s)\n",
+           buf[4], buf[5], pureread_name_from_bytes(buf[4], buf[5]));
+    return 0;
+}
+
+static int cmd_setpureread(const char *modeArg)
+{
+    const PureReadMode *mode;
+    UCHAR commitPayload[0x100];
+    UCHAR buf[0x100];
+    UCHAR sense[SENSE_SIZE];
+
+    mode = pureread_mode_from_name(modeArg);
+    if (!mode) {
+        fprintf(stderr, "setpureread: unknown mode '%s' (use: standard, master, perfect)\n", modeArg);
+        return 1;
+    }
+
+    /* WRITE BUFFER 0xFA: 01 80 <b2> <b3> <b4> 01, rest zero */
+    memset(commitPayload, 0, sizeof(commitPayload));
+    commitPayload[0] = 0x01;
+    commitPayload[1] = 0x80;
+    commitPayload[2] = mode->b2;
+    commitPayload[3] = mode->b3;
+    commitPayload[4] = mode->b4;
+    commitPayload[5] = 0x01;
+    if (xf_write_buffer(0x02, 0xFA, 0, commitPayload, sizeof(commitPayload), "pureread_commit"))
+        return 1;
+
+    /* Confirm: READ BUFFER 0xF4 echoes <b2:b4> back at offset [4:6] */
+    memset(buf, 0, sizeof(buf));
+    if (rb_data(0xF4, 0, buf, sizeof(buf), sense)) {
+        fprintf(stderr, "READ BUFFER (0xF4) confirm failed: sense %02X/%02X/%02X\n",
+                sense[2]&0x0F, sense[12], sense[13]);
+        return 1;
+    }
+
+    printf("Requested Pure Read mode: %s\n", mode->name);
+    printf("  Mode: %02X %02X  (%s)\n",
+           buf[4], buf[5], pureread_name_from_bytes(buf[4], buf[5]));
+    if (buf[4] != mode->b2 || buf[5] != mode->b3) {
+        fprintf(stderr, "  Warning: drive did not confirm the requested mode.\n");
+        return 1;
+    }
+    printf("  OK: Pure Read mode confirmed by the drive.\n");
     return 0;
 }
 
@@ -9797,6 +9933,8 @@ static void print_help(void)
     printf("  %sreport%s        %sRead-only%s drive summary to paste into posts (--out file, --serial, --uhd, --no-uhd)\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
     printf("  %sspeedcheck%s    %sRead-only%s: show selected/active read speed (Standard, 2x, 4x, 6x)\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
     printf("  %ssetspeed%s      Change read speed: --speed standard|2x|4x|6x (no flash writes)\n", HC_CMD, HC_RESET);
+    printf("  %spureread%s      %sRead-only%s: show Pure Read audio-CD interpolation mode (Standard, Master, Perfect)\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
+    printf("  %ssetpureread%s   Change Pure Read mode: --mode standard|master|perfect (audio CD only, no flash writes)\n", HC_CMD, HC_RESET);
     printf("  %sdiag%s          %sRead-only%s diagnostics: 0xFC diagnostic log + 0xA0 parameter words (--out base, --more)\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
     printf("                  diag --file before --file2 after   compare two saved snapshots (offline)\n");
     printf("  %sf4scan%s        %sRead-only%s survey of the 0xF4 NAND buffer, or analyse a saved dump (--file dump.bin [--file2 other.bin])\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
@@ -11845,6 +11983,8 @@ int main(int argc, char *argv[])
             g_stream_rip = 1;
         } else if (strcmp(argv[i], "--speed") == 0 && i+1 < argc) {
             strncpy(g_speedArg, argv[++i], sizeof(g_speedArg)-1);
+        } else if (strcmp(argv[i], "--mode") == 0 && i+1 < argc) {
+            strncpy(g_modeArg, argv[++i], sizeof(g_modeArg)-1);
         } else if (strcmp(argv[i], "--nounlock") == 0) {
             g_nounlock = 1;
         } else if (strcmp(argv[i], "--postcutoff") == 0) {
@@ -12080,6 +12220,8 @@ int main(int argc, char *argv[])
         strcmp(cmd, "f4scan")      != 0 &&
         strcmp(cmd, "speedcheck")  != 0 &&
         strcmp(cmd, "setspeed")    != 0 &&
+        strcmp(cmd, "pureread")    != 0 &&
+        strcmp(cmd, "setpureread") != 0 &&
         strcmp(cmd, "unlock")      != 0 &&
         strcmp(cmd, "brutekey")    != 0)
         print_drive_info(g_hDrive, g_drivePath);
@@ -12094,6 +12236,15 @@ int main(int argc, char *argv[])
             ret = 1;
         } else {
             ret = cmd_setspeed(g_speedArg);
+        }
+    }
+    else if (strcmp(cmd, "pureread")    == 0) ret = cmd_pureread();
+    else if (strcmp(cmd, "setpureread") == 0) {
+        if (!g_modeArg[0]) {
+            fprintf(stderr, "setpureread: missing --mode <standard|master|perfect>\n");
+            ret = 1;
+        } else {
+            ret = cmd_setpureread(g_modeArg);
         }
     }
     else if (strcmp(cmd, "diag")        == 0) ret = cmd_diag();

@@ -328,6 +328,8 @@ drivekit <command> <drive_letter> [options]
 | `report` | Skrivebeskyttet, lim-inn-klar stasjonsoppsummering: modell, fastvare, plattform, kjerne-ID, sperreperiode, opplåsingsnøkkel (og om nøkkeltabellen har en rad for den). Serienummeret maskeres med mindre `--serial` brukes; `--out file` lagrer den også. Rapporterer også om stasjonens live Normal-fastvare inneholder UHD-signaturen (skrivebeskyttet 0xB0-tilgang, samme metode som `b0scankey`; `--no-uhd` hopper over dette, `--uhd` tvinger det). Ingen flash-skriving |
 | `speedcheck` | Skrivebeskyttet: leser `0xF4`-bufferet (`READ BUFFER` modus `0x02`, offset 0, lengde `0x100`) og tolker valgt (ventende) og aktiv (lagret) lesehastighet — Standard, 2x, 4x eller 6x, etter Pioneer-verktøyets egen lagringsflyt. Melder fra hvis et valg er gjort men ikke lagret til stasjonen ennå |
 | `setspeed` | Endrer stasjonens lesehastighet: `--speed standard\|2x\|4x\|6x`. Sender `SET CD SPEED` (`0xBB`) med hastighetskoden i en Pioneer-spesifikk byte, lagrer den på samme måte som verktøyet gjør (`WRITE BUFFER` til `0xFA`), og leser deretter tilbake `0xF4` for å bekrefte at endringen ble tatt i bruk. Ingen flash-skriving |
+| `pureread` | Skrivebeskyttet: leser `0xF4`-bufferet og tolker lyd-CD-funksjonen «Pure Read» sin interpoleringsmodus — Standard mode, Master Mode eller Perfect Mode. Kun for lyd-CD, uten sammenheng med BD/UHD; se [Styring av lesehastighet](#styring-av-lesehastighet-speedcheck--setspeed) |
+| `setpureread` | Endrer Pure Read-modus: `--mode standard\|master\|perfect`. Samme `WRITE BUFFER`/`READ BUFFER`-transport som `setspeed`, men modusverdien ligger direkte i `0xFA`-nyttelasten i stedet for `0xBB`-kommandoen. Ingen flash-skriving |
 | `sendcdb` | Send en rå SCSI-CDB-kommando |
 | `resetnormal` | Forsøk å forlate kjerne-/servicemodus |
 | `hwdump` | Hent H8S/2600-kjernen fra RAM via `0xB0`; fungerer både før og etter sperredatoen |
@@ -613,6 +615,28 @@ Undersøkelsen startet med USB/SCSI-opptak av Pioneers eget verktøy, tatt mens 
 3. **`READ BUFFER` modus `0x02`, buffer `0xF4`, offset 0, lengde `0x100`** — bekrefter endringen: byte `[2]` er valgt/ventende verdi, byte `[3]` er aktiv/lagret verdi. Alle andre byte i de 256 byte lange svaret var identiske for alle fire innstillingene under testing.
 
 `speedcheck` utfører kun steg 3 (skrivebeskyttet). `setspeed --speed <standard|2x|4x|6x>` utfører alle tre stegene og bekrefter at stasjonen faktisk endte opp på ønsket hastighet før den melder suksess. Ingen opplåsing/autentisering kreves — dette fungerer på en helt ordinær, uendret stasjon, i motsetning til flashing.
+
+### Bonus: Pure Read (`pureread` / `setpureread`) — kun lyd-CD, uten sammenheng med BD/UHD
+
+Mens alternativene for lesehastighet ble kartlagt, dukket det opp en annen, uavhengig funksjon i det samme Pioneer-verktøyet: **Pure Read**, en interpoleringsinnstilling for lyd-CD (Standard mode / Master Mode / Perfect Mode) som jevner ut prøver stasjonen ikke klarer å lese rent. Den har ingenting med Blu-ray/UHD-arbeid å gjøre — selve fokuset til DriveKit — men gjenbruker nøyaktig samme `0xFA`/`0xF4`-transport, så den var rask å legge til når den først var kartlagt.
+
+I motsetning til lesehastighet ligger modusen **ikke** i `SET CD SPEED`-kommandoen (`0xBB`) — den kommandoen dukket opp i alle opptak med uendret hastighetsbyte, noe som bekrefter at Pure Read er helt uavhengig av lesehastigheten. I stedet ligger modusen direkte i nyttelasten til `WRITE BUFFER 0xFA`:
+
+```
+01 80 <b2> <b3> <b4> 01   (resten null)
+```
+
+`byte[5] = 0x01` her, mot `0x00` ved en ren hastighetslagring — tilsynelatende et flagg som markerer dette som en Pure-Read-skriving fremfor en hastighetslagring. `<b2:b4>` er en 3-byte verdi, bekreftet mot alle valgene verktøyet tilbyr:
+
+| Modus | `<b2> <b3> <b4>` |
+|---|---|
+| Standard mode (av) | `00 00 00` |
+| Master Mode | `01 08 40` |
+| Perfect Mode | `01 FE 01` |
+
+Disse lar seg ikke tolke aritmetisk (ikke en enkel teller- eller bitmaske-progresjon) — behandlet som ugjennomsiktige konstanter per modus, på samme måte som andre produsentspesifikke verdier ellers i dette prosjektet. `READ BUFFER 0xF4`-bekreftelsen gjentar `<b2:b3>` ved offset `[4:5]` — **kun to byte, ikke tre**: et opptak der Pure Read aldri ble rørt i hele økten viste offset `[6]` = `0x01` for den (urørte) Standard-tilstanden, mens et opptak som eksplisitt satte Standard mode viste offset `[6]` = `0x20` for samme modus — bekreftet live på fysisk maskinvare, der `pureread` leste tilbake `00 00 20` på en stasjon som stod i Standard mode. Så `<b4>`/offset `[6]` er ikke en del av modus-signaturen; kun `[4]`/`[5]` brukes for å identifisere og bekrefte modusen. `<b4>` sendes fortsatt ved skriving (det er verdien det offisielle verktøyet sender), men stoles ikke på ved tilbakelesing.
+
+`pureread` leser og tolker gjeldende modus (skrivebeskyttet). `setpureread --mode <standard|master|perfect>` skriver ny modus og bekrefter at stasjonen tok imot den.
 
 ---
 

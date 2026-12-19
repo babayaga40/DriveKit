@@ -458,6 +458,8 @@ Offline PCAP commands take a capture filename instead of a drive letter.
 | `report` | Read-only, paste-ready drive summary: model, firmware, platform, kernel ID, era, unlock key (and whether the key table has a row for it). Serial is masked unless `--serial`; `--out file` also saves it. Also reports whether the drive's live Normal firmware carries the UHD signature (read-only 0xB0 access, the same route as `b0scankey`; `--no-uhd` skips it, `--uhd` forces it). No flash writes |
 | `speedcheck` | Read-only: reads the `0xF4` buffer (`READ BUFFER` mode `0x02`, offset 0, length `0x100`) and decodes the selected (pending) and active (committed) read-speed setting — Standard mode, 2x, 4x or 6x, per the Pioneer utility's own save flow. Reports if a selection has been made but not yet saved to the drive |
 | `setspeed` | Changes the drive's read speed: `--speed standard\|2x\|4x\|6x`. Sends `SET CD SPEED` (`0xBB`) with the speed code in a Pioneer-specific byte, commits it the same way the utility does (`WRITE BUFFER` to `0xFA`), then reads back `0xF4` to confirm the change took. No flash writes |
+| `pureread` | Read-only: reads the `0xF4` buffer and decodes the audio-CD "Pure Read" interpolation mode — Standard mode, Master Mode or Perfect Mode. Audio CD only, unrelated to BD/UHD; see [Read Speed Control](#read-speed-control-speedcheck--setspeed) |
+| `setpureread` | Changes the Pure Read mode: `--mode standard\|master\|perfect`. Same `WRITE BUFFER`/`READ BUFFER` transport as `setspeed`, but the mode value is carried directly in the `0xFA` payload rather than the `0xBB` command. No flash writes |
 | `sendcdb` | Send raw SCSI CDB |
 | `resetnormal` | Attempt to exit kernel/service mode |
 | `hwdump` | Dump H8S/2600 kernel from RAM via `0xB0` — works on both pre and post-cutoff |
@@ -792,6 +794,28 @@ The investigation started from USB/SCSI captures of the Pioneer utility itself, 
 3. **`READ BUFFER` mode `0x02`, buffer `0xF4`, offset 0, length `0x100`** — confirms the change: byte `[2]` is the pending/selected value, byte `[3]` is the active/committed value. Every other byte in the 256-byte reply was identical across all four settings in testing.
 
 `speedcheck` performs step 3 only (read-only). `setspeed --speed <standard|2x|4x|6x>` performs all three steps and verifies the drive actually landed on the requested speed before reporting success. No unlock/authentication step is needed — this works on a stock, unmodified drive, unlike flashing.
+
+### Bonus: Pure Read (`pureread` / `setpureread`) — audio CD only, unrelated to BD/UHD
+
+While capturing the read-speed options, a second, independent feature in the same Pioneer utility turned up: **Pure Read**, an audio-CD data-interpolation setting (Standard mode / Master Mode / Perfect Mode) that smooths over samples the drive can't read cleanly. It has nothing to do with Blu-ray/UHD work — DriveKit's actual focus — but it reuses the exact same `0xFA`/`0xF4` transport, so once captured it was a quick addition.
+
+Unlike read speed, the mode is **not** carried in the `SET CD SPEED` (`0xBB`) command — that command appeared in every capture with its speed byte unchanged, confirming Pure Read is fully independent of read speed. Instead, the mode lives directly in the `WRITE BUFFER 0xFA` payload:
+
+```
+01 80 <b2> <b3> <b4> 01   (rest zero)
+```
+
+`byte[5] = 0x01` here vs `0x00` in a pure speed-only commit — apparently a flag marking this as a Pure-Read-type write rather than a speed commit. `<b2:b4>` is a 3-byte value, confirmed against every option the utility offers:
+
+| Mode | `<b2> <b3> <b4>` |
+|---|---|
+| Standard mode (off) | `00 00 00` |
+| Master Mode | `01 08 40` |
+| Perfect Mode | `01 FE 01` |
+
+These don't decode to anything arithmetic (not a simple counter or bitmask progression) — treated as opaque per-mode constants, same as other vendor magic values elsewhere in this project. The `READ BUFFER 0xF4` confirm echoes `<b2:b3>` back at offsets `[4:5]` — **only two bytes, not three**: a capture where Pure Read was never touched all session showed offset `[6]` = `0x01` for the (untouched) Standard state, while a capture that explicitly set Standard mode showed offset `[6]` = `0x20` for the same mode — confirmed live on real hardware, where `pureread` read back `00 00 20` for a drive sitting in Standard mode. So `<b4>`/offset `[6]` is not part of the mode signature; only `[4]`/`[5]` are used to identify and confirm the mode. `<b4>` is still sent on write (it's the value the official app sends), just not relied on when reading back.
+
+`pureread` reads and decodes the current mode (read-only). `setpureread --mode <standard|master|perfect>` writes the new mode and verifies the drive confirmed it.
 
 ---
 

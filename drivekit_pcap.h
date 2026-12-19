@@ -40,6 +40,7 @@
 #include <unistd.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #endif
 
 #define DKPC_MAX_BLOCK  (64u * 1024u * 1024u)
@@ -4217,23 +4218,52 @@ static void dkpc_cursor_workspace(const dkpc_record *r)
     free(p);
 }
 
+/* Current terminal height, used to size the opcode chooser's page so a
+ * tall terminal shows more commands per screen instead of always paging
+ * at a fixed count. Falls back to a conservative height (yielding the
+ * historical 12-row page) when the size can't be determined. */
+static int dkpc_term_rows(void)
+{
+    int rows = 17; /* 17 - 5 overhead = 12, matches the old fixed page size */
+#if defined(_WIN32) && !defined(DKPC_NO_WIN32)
+    CONSOLE_SCREEN_BUFFER_INFO w;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &w)) {
+        int r = w.srWindow.Bottom - w.srWindow.Top + 1;
+        if (r > 3) rows = r;
+    }
+#elif defined(DKPC_POSIX_TTY)
+    struct winsize w;
+    if (ioctl(1, TIOCGWINSZ, &w) == 0 && w.ws_row > 3)
+        rows = w.ws_row;
+#endif
+    return rows;
+}
+
 /* ── Opcode chooser (cursor UI) ──────────────────────────────────────────── */
 static int dkpc_choose(const dkpc_index *x, int current)
 {
     int    ops[257], k;
     size_t counts[256], n = dkpc_menu(x, ops, counts), at = 0, i, start;
+    size_t per_page = (size_t)dkpc_term_rows() - 5; /* header(3) + footer(2) */
+    size_t pages, page;
+
+    if (per_page < 12) per_page = 12; /* never worse than the old fixed size */
 
     for (i = 0; i < n; i++)
         if (ops[i] == current) at = i;
 
     for (;;) {
         dkpc_clear();
+        pages = n ? (n + per_page - 1) / per_page : 1;
+        page  = at / per_page + 1;
         printf(C_HDR "SELECT SCSI COMMAND" C_RESET
                " - " C_BGREEN "READ ONLY" C_RESET "\n"
-               C_DIM "Opcode / Command / Count" C_RESET "\n\n");
+               C_DIM "Opcode / Command / Count" C_RESET
+               "  " C_HINT "(page %zu/%zu, %zu commands)" C_RESET "\n\n",
+               page, pages, n);
 
-        start = at / 12 * 12;
-        for (i = start; i < n && i - start < 12; i++) {
+        start = at / per_page * per_page;
+        for (i = start; i < n && i - start < per_page; i++) {
             if (i == at) printf(C_BYELLOW "> " C_RESET);
             else         printf("  ");
             dkpc_menu_row(ops[i], ops[i] < 0 ? x->n : counts[ops[i]]);
@@ -4249,8 +4279,8 @@ static int dkpc_choose(const dkpc_index *x, int current)
             return ops[at];
         if      (k == 328 && at)         at--;
         else if (k == 336 && at + 1 < n) at++;
-        else if (k == 329) at = at >= 12 ? at - 12 : 0;
-        else if (k == 337) at = n - 1 - at < 12 ? n - 1 : at + 12;
+        else if (k == 329) at = at >= per_page ? at - per_page : 0;
+        else if (k == 337) at = n - 1 - at < per_page ? n - 1 : at + per_page;
         else if (k == 327) at = 0;
         else if (k == 335) at = n - 1;
     }

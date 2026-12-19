@@ -465,7 +465,8 @@ Offline PCAP commands take a capture filename instead of a drive letter.
 | `--bufid 0xF4` | Buffer ID for rawdump |
 | `--patch` | Apply generation marker patch (`decryptkernel`) |
 | `--keydb <path>` | Path to `keydb.cfg` for UHD ripping (auto-discovered in cwd if omitted) |
-| `--out <file>` | Output ISO path for `ripuhd` (default: `output.iso`) |
+| `--out <file>` | Output ISO path for `ripuhd` (default: `output.iso`); with `--stream`, output `.m2ts` path (default: derived from the disc's own stream filename) |
+| `--stream` | **Recommended** for `ripuhd`: rip just the largest `.m2ts` under `BDMV/STREAM` (the main feature) instead of the whole disc as an ISO — same decryption, a fraction of the data, much faster |
 
 ### Commands
 
@@ -500,7 +501,7 @@ Offline PCAP commands take a capture filename instead of a drive letter.
 | **`livedump`** | **Stream live H8S/2600 on-chip RAM via READ BUFFER; `--file` sets output filename.** |
 | **`disasm`** | **H8S/2600 disassembler — disassemble firmware extracted from 0xB0 or decryptkernel output** |
 | **`asmedit`** | **H8S/2600 ASM text editor — interactive text-mode assembly viewer and editor** |
-| **`ripuhd`** | **UHD Blu-ray ripper — walks UDF 2.5 Metadata Partition, reads AACS keys, rips decrypted ISO** |
+| **`ripuhd`** | **UHD Blu-ray ripper — walks UDF 2.5 Metadata Partition, reads AACS keys, rips decrypted ISO; `--stream` (recommended) rips just the main-feature `.m2ts` instead** |
 | `xordiff` | XOR two encrypted firmware files to find version bytes |
 | `patchfw` | Patch firmware ASCII header to spoof version |
 | `decryptkernel` | Decode KernelFront XOR/rotate cipher on a Pioneer H8S kernel file; outputs raw plaintext body for IDA analysis. `--patch` additionally flips the generation marker (`0xFF→0x01`) and recomputes the body checksum |
@@ -621,22 +622,27 @@ drivekit decodenormal --file S8D31051.104 --file2 decoded_body.bin
 
 ### ripuhd command
 
-**⚠️ Dangerous to use right now — see [the warning above](#️-ripuhd-is-dangerous-to-use-right-now-december-2026).** LibreDrive activation is under active development and has already left a real drive unable to load UHD discs correctly until it was reflashed. A power cycle alone did not fix it. Keep a firmware backup on hand and avoid running this repeatedly back-to-back.
+See [current status](#️-ripuhd--libredrive-activation--current-status-december-2026) above for what's confirmed safe and what still isn't. As with any tool talking to the drive at the raw SCSI level, keep a firmware backup on hand.
 
-Rips a UHD Blu-ray disc to a decrypted ISO image. Requires a LibreDrive-capable drive (e.g. BDR-XD06U/XD07U flashed to a pre-cutoff UHD firmware) and a `keydb.cfg` with the disc's Volume Unique Key.
+Rips a UHD Blu-ray disc to a decrypted ISO image, or (recommended, see below) to just the main-feature `.m2ts` stream. Requires a LibreDrive-capable drive (e.g. BDR-XD06U/XD07U flashed to a pre-cutoff UHD firmware) and a `keydb.cfg` with the disc's Volume Unique Key.
 
 ```
 drivekit ripuhd E
 drivekit ripuhd E --out movie.iso
 drivekit ripuhd E --keydb /path/to/keydb.cfg --out movie.iso
+drivekit ripuhd E --stream
+drivekit ripuhd E --stream --out movie.m2ts
 ```
+
+**`--stream` (recommended over a full ISO rip):** instead of reading the entire disc, DriveKit walks `BDMV/STREAM` on the UDF filesystem, finds the largest `.m2ts` file (the main feature — menus, extras and other junk on the disc live in much smaller files), and narrows the rip to just that file's sector range. Same AACS decryption as a full rip, but on a typical UHD disc this means ripping something closer to the actual movie's size instead of the full ~100 GB image — substantially less data and much faster, with no quality or completeness trade-off for the movie itself. Output defaults to a name derived from the disc's own `.m2ts` filename, or pass `--out movie.m2ts` to set it explicitly (the `.m2ts` extension is enforced either way).
 
 **Pipeline:**
 
 1. **LibreDrive activation** — sends the two-stage Renesas unlock sequence to put the drive in raw sector read mode (bypasses the drive's own AACS layer).
 2. **UDF 2.5 walk** — parses the UDF 2.5 Metadata Partition (Type 2 partition map, `*UDF Metadata Partition`). Reads the Metadata File's Extended File Entry (tag 266) to build the virtual-block → physical-LBA map, then walks Root FE → AACS directory ICB → `AACS/` File Entry.
 3. **Unit key extraction** — reads `AACS/Unit_Key_RO.inf` from the disc, computes its SHA-1 hash, and looks it up in `keydb.cfg` to find the Volume Unique Key (VUK).
-4. **Decrypted rip** — reads the full disc sector-by-sector, decrypts each AACS-protected unit using the derived unit keys, and writes the result to the output ISO.
+4. **`--stream` narrowing (optional)** — if `--stream` was given, walks `BDMV/STREAM` to find the largest `.m2ts` and narrows the read range to just that file instead of the whole disc.
+5. **Decrypted rip** — reads the disc (or just the narrowed stream range) sector-by-sector, decrypts each AACS-protected unit using the derived unit keys, and writes the result to the output file.
 
 **keydb.cfg discovery order:**
 

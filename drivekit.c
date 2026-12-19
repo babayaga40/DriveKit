@@ -95,6 +95,16 @@ static int     g_e5eng   = 0;    /* --e5: send WRITE BUFFER 0xE5 engineering mod
 static int     g_pre_cutoff = 0; /* set by cmd_crossflash when 0xB0 readable */
 static WORD    g_driveID = 0;     /* detected drive ID for trigger key selection */
 static char    g_kernelID[5] = {0}; /* kernel ID string from 0xF1 response (e.g. "9331") */
+static char    g_liveFwRev[5] = {0}; /* LIVE firmware revision from INQUIRY[32..35] of the
+                                        currently-inserted drive (e.g. "1.04", "1.06", "1.53").
+                                        Added 2026-12-19: platform+kernelID alone is not a
+                                        reliable key for which MODE SELECT blob to send --
+                                        confirmed by the XD07U (platform 0x8D31, kernel ID69),
+                                        which exists at firmware 1.04 (pre-cutoff) and 1.06
+                                        (post-cutoff) with the SAME platform+kernelID, and
+                                        other firmware revisions of this platform (1.05) are
+                                        already known from crossflash tooling elsewhere in
+                                        this file to not necessarily behave the same way. */
 static UCHAR   g_payload[PAYLOAD_SIZE]; /* unlock payload buffer — shared across commands */
 static char    g_fw_version[8] = {0}; /* firmware version from target file header */
 static UCHAR   g_bufID     = 0xF4;
@@ -3169,6 +3179,21 @@ static uint8_t *udf_read_file_from_dir(uint32_t dir_lba, const char *name,
     return NULL;
 }
 
+/* udf_find_aacs_dir()'s step-by-step [UDF] debug trace (62 printf call sites
+   below) was useful while this walker was being developed, but it's
+   overwhelming for ordinary ripuhd/uhdinfo use now that the walk is solid
+   and doesn't need that level of visibility day to day. Rather than delete
+   those printfs -- and lose them for the next time this code actually needs
+   debugging -- every one of them is routed through UDF_DBG_PRINTF, gated on
+   UDF_DEBUG immediately below. Flip UDF_DEBUG to 1 (and rebuild) to get the
+   full trace back; the code itself is untouched either way. */
+#define UDF_DEBUG 0
+#if UDF_DEBUG
+#define UDF_DBG_PRINTF(...) printf(__VA_ARGS__)
+#else
+#define UDF_DBG_PRINTF(...) do {} while (0)
+#endif
+
 /* Find the UDF partition start and AACS directory ICB sector.
    Reads the UDF anchor (sector 256), walks the VDS to find the
    root ICB, then scans root directory for "AACS" folder.
@@ -3190,16 +3215,16 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
     { uint8_t w[2048]; read10(0, 1, w, NULL); }
 
     /* UDF anchor at sector 256 (ECMA-167 §8.4.2) */
-    printf("    [UDF] Reading sector 256 (AVDP)...\n"); fflush(stdout);
+    UDF_DBG_PRINTF("    [UDF] Reading sector 256 (AVDP)...\n"); fflush(stdout);
     int r256 = read10(256, 1, sec, NULL);
     if (r256) {
-        printf("    [UDF] Sector 256 failed (err=%d), trying sector 512...\n", r256); fflush(stdout);
+        UDF_DBG_PRINTF("    [UDF] Sector 256 failed (err=%d), trying sector 512...\n", r256); fflush(stdout);
         int r512 = read10(512, 1, sec, NULL);
-        if (r512) { printf("    [UDF] Sector 512 also failed (err=%d). No anchor.\n", r512); fflush(stdout); return 1; }
+        if (r512) { UDF_DBG_PRINTF("    [UDF] Sector 512 also failed (err=%d). No anchor.\n", r512); fflush(stdout); return 1; }
     }
     uint16_t anchor_tag = le16(sec);
-    printf("    [UDF] Sector 256 tag ID = %u (want 2 for AVDP)\n", anchor_tag); fflush(stdout);
-    printf("    [UDF]   Raw bytes[0..7]: %02X %02X %02X %02X  %02X %02X %02X %02X\n",
+    UDF_DBG_PRINTF("    [UDF] Sector 256 tag ID = %u (want 2 for AVDP)\n", anchor_tag); fflush(stdout);
+    UDF_DBG_PRINTF("    [UDF]   Raw bytes[0..7]: %02X %02X %02X %02X  %02X %02X %02X %02X\n",
         sec[0],sec[1],sec[2],sec[3],sec[4],sec[5],sec[6],sec[7]); fflush(stdout);
     if (anchor_tag != 2) return 1; /* not an AVDP */
 
@@ -3208,26 +3233,26 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
     uint32_t main_vds_loc = le32(sec + 20);
     (void)main_vds_len;
     vds_lba = main_vds_loc;
-    printf("    [UDF] Main VDS: loc=%u len=%u\n", main_vds_loc, main_vds_len); fflush(stdout);
+    UDF_DBG_PRINTF("    [UDF] Main VDS: loc=%u len=%u\n", main_vds_loc, main_vds_len); fflush(stdout);
 
     /* Walk VDS descriptors to find PD (tag 5) and LVD (tag 6) */
     for (i = 0; i < 32; i++) {
         uint8_t vd[2048];
-        if (read10(vds_lba + i, 1, vd, NULL)) { printf("    [UDF]   VDS[%d]: read failed\n", i); fflush(stdout); break; }
+        if (read10(vds_lba + i, 1, vd, NULL)) { UDF_DBG_PRINTF("    [UDF]   VDS[%d]: read failed\n", i); fflush(stdout); break; }
         uint16_t tid = le16(vd);
-        printf("    [UDF]   VDS[%d] @ LBA %u: tag=%u\n", i, vds_lba+i, tid); fflush(stdout);
+        UDF_DBG_PRINTF("    [UDF]   VDS[%d] @ LBA %u: tag=%u\n", i, vds_lba+i, tid); fflush(stdout);
         if (tid == 8) break; /* Terminating Descriptor */
         if (tid == 5) {
             /* Partition Descriptor: partition starting location at byte 188 */
             uint32_t acc_type = le32(vd + 184);
             uint32_t ps = le32(vd + 188);
-            printf("    [UDF]   PD: acc_type=%u part_start=%u\n", acc_type, ps); fflush(stdout);
+            UDF_DBG_PRINTF("    [UDF]   PD: acc_type=%u part_start=%u\n", acc_type, ps); fflush(stdout);
             if (acc_type == 1 || acc_type == 3) { /* writable or rewritable */
                 part_start = ps;
             } else {
                 /* Take it regardless - BD-ROM uses acc_type=4 (read-only) */
                 part_start = ps;
-                printf("    [UDF]   PD: acc_type not 1/3, taking part_start anyway\n"); fflush(stdout);
+                UDF_DBG_PRINTF("    [UDF]   PD: acc_type not 1/3, taking part_start anyway\n"); fflush(stdout);
             }
         }
         if (tid == 6) {
@@ -3260,11 +3285,11 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                Actually ECMA-167 Table 5 (charspec) = 64 bytes each.
                LV Identifier = regid (32 bytes) + LVI string (128 bytes) = starts at byte 84
                ... Let's just dump the bytes at several candidate offsets. */
-            printf("    [UDF]   LVD raw (non-zero offsets, key: MapTableLen@264 NumMaps@268 Maps@440):\n"); fflush(stdout);
+            UDF_DBG_PRINTF("    [UDF]   LVD raw (non-zero offsets, key: MapTableLen@264 NumMaps@268 Maps@440):\n"); fflush(stdout);
             int off;
             for (off = 0; off <= 440; off += 4) {
                 if (le32(vd + off) != 0 || le32(vd+off+4) != 0)
-                    printf("    [UDF]     [%3d] %02X %02X %02X %02X  %02X %02X %02X %02X\n",
+                    UDF_DBG_PRINTF("    [UDF]     [%3d] %02X %02X %02X %02X  %02X %02X %02X %02X\n",
                         off,
                         vd[off],vd[off+1],vd[off+2],vd[off+3],
                         vd[off+4],vd[off+5],vd[off+6],vd[off+7]); fflush(stdout);
@@ -3286,19 +3311,19 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                 uint32_t num_maps      = le32(vd + 268);
                 uint32_t map_off = 440;
                 uint32_t mi;
-                printf("    [UDF]   LVD: map_table_len=%u num_maps=%u\n", map_table_len, num_maps);
+                UDF_DBG_PRINTF("    [UDF]   LVD: map_table_len=%u num_maps=%u\n", map_table_len, num_maps);
                 for (mi = 0; mi < num_maps && map_off + 2 <= 440 + map_table_len && map_off + 2 <= 2048; mi++) {
                     uint8_t mtype = vd[map_off];
                     uint8_t mlen  = vd[map_off + 1];
                     if (mlen < 6 || map_off + mlen > 2048) break;
-                    printf("    [UDF]   PartMap[%u]: type=%u len=%u\n", mi, mtype, mlen);
+                    UDF_DBG_PRINTF("    [UDF]   PartMap[%u]: type=%u len=%u\n", mi, mtype, mlen);
                     if (mtype == 2 && mlen >= 56) {
                         /* Type 2: check for Metadata Partition identifier */
                         /* partIdent is a 32-byte Entity Identifier at map+4:
                            [4..11]  = flags(1) + identifier(23 chars) */
                         char pid[24] = {0};
                         memcpy(pid, vd + map_off + 5, 23);
-                        printf("    [UDF]   Type2 partIdent: '%s'\n", pid);
+                        UDF_DBG_PRINTF("    [UDF]   Type2 partIdent: '%s'\n", pid);
                         if (memcmp(pid, "*UDF Metadata Partition", 23) == 0 ||
                             strstr(pid, "Metadata") != NULL) {
                             /* UDF 2.50 §2.2.10 Type 2 Partition Map layout:
@@ -3315,8 +3340,8 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                             uint32_t mml = le32(vd + map_off + 44);
                             meta_file_lba   = part_start + mfl;
                             meta_mirror_lba = part_start + mml;
-                            printf("    [UDF]   Metadata File LBA: %u (rel %u)\n", meta_file_lba, mfl);
-                            printf("    [UDF]   Metadata Mirror LBA: %u (rel %u)\n", meta_mirror_lba, mml);
+                            UDF_DBG_PRINTF("    [UDF]   Metadata File LBA: %u (rel %u)\n", meta_file_lba, mfl);
+                            UDF_DBG_PRINTF("    [UDF]   Metadata Mirror LBA: %u (rel %u)\n", meta_mirror_lba, mml);
                         }
                     }
                     map_off += mlen;
@@ -3326,20 +3351,20 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
         }
     }
     g_part_start = part_start; /* cache for meta_vb2phys() */
-    printf("    [UDF] part_start = %u, FSD rel LBA = %u\n", part_start, root_icb_lba); fflush(stdout);
+    UDF_DBG_PRINTF("    [UDF] part_start = %u, FSD rel LBA = %u\n", part_start, root_icb_lba); fflush(stdout);
 
     /* Resolve FSD absolute LBA using the LVD long_ad + partition start */
     uint32_t fsd_abs_lba = 0;
     /* Always scan for FSD — we need the LVD dump to find the right offset */
     {
         /* Scan first 128 sectors of partition for tag 256 (FSD) */
-        printf("    [UDF] Scanning partition for FSD (tag 256)...\n"); fflush(stdout);
+        UDF_DBG_PRINTF("    [UDF] Scanning partition for FSD (tag 256)...\n"); fflush(stdout);
         for (i = 0; i < 128; i++) {
             uint8_t fsd[2048];
-            if (read10(part_start + i, 1, fsd, NULL)) { printf("    [UDF]   scan[%d]: read failed\n", i); fflush(stdout); break; }
+            if (read10(part_start + i, 1, fsd, NULL)) { UDF_DBG_PRINTF("    [UDF]   scan[%d]: read failed\n", i); fflush(stdout); break; }
             uint16_t ftag = le16(fsd);
             if (ftag != 0) {
-                printf("    [UDF]   scan[%d] @ LBA %u: tag=%u\n", i, part_start+i, ftag); fflush(stdout);
+                UDF_DBG_PRINTF("    [UDF]   scan[%d] @ LBA %u: tag=%u\n", i, part_start+i, ftag); fflush(stdout);
             }
             if (ftag == 256) { fsd_abs_lba = part_start + i; break; }
         }
@@ -3350,10 +3375,10 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
     if (fsd_abs_lba) {
         uint8_t fsd[2048];
         if (read10(fsd_abs_lba, 1, fsd, NULL)) {
-            printf("    [UDF] FSD read failed @ LBA %u\n", fsd_abs_lba); fflush(stdout);
+            UDF_DBG_PRINTF("    [UDF] FSD read failed @ LBA %u\n", fsd_abs_lba); fflush(stdout);
         } else {
             uint16_t ftag = le16(fsd);
-            printf("    [UDF] FSD @ LBA %u: tag=%u (want 256)\n", fsd_abs_lba, ftag); fflush(stdout);
+            UDF_DBG_PRINTF("    [UDF] FSD @ LBA %u: tag=%u (want 256)\n", fsd_abs_lba, ftag); fflush(stdout);
             if (ftag == 256) {
                 /* Root Directory ICB: long_ad at bytes 400..415 (ECMA-167 §14.1)
                    long_ad layout:
@@ -3361,7 +3386,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                      [404..407] extent_location.lb_num  (4 bytes LE) ← partition-relative LBA
                      [408..409] extent_location.partition_reference_number (2 bytes LE)
                    Also dump raw bytes for verification */
-                printf("    [UDF]   FSD bytes[396..415]: "
+                UDF_DBG_PRINTF("    [UDF]   FSD bytes[396..415]: "
                        "%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
                        fsd[396],fsd[397],fsd[398],fsd[399],
                        fsd[400],fsd[401],fsd[402],fsd[403],
@@ -3371,7 +3396,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                 uint32_t root_ext_len = le32(fsd + 400);
                 uint32_t root_lb      = le32(fsd + 404);
                 uint16_t root_pr      = (uint16_t)(fsd[408] | (fsd[409]<<8));
-                printf("    [UDF]   FSD root ICB: ext_len=%u lb=%u part_ref=%u abs=%u\n",
+                UDF_DBG_PRINTF("    [UDF]   FSD root ICB: ext_len=%u lb=%u part_ref=%u abs=%u\n",
                        root_ext_len, root_lb, root_pr, part_start + root_lb); fflush(stdout);
                 /* For UDF with metadata partition (part_ref != 0):
                    The root ICB lb_num is a VIRTUAL block number in the metadata partition.
@@ -3387,10 +3412,10 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                 } else if (meta_file_lba) {
                     /* Metadata partition: resolve root_lb through Metadata File ADs */
                     uint8_t mfe[2048];
-                    printf("    [UDF]   Reading Metadata FE @ LBA %u...\n", meta_file_lba); fflush(stdout);
+                    UDF_DBG_PRINTF("    [UDF]   Reading Metadata FE @ LBA %u...\n", meta_file_lba); fflush(stdout);
                     if (read10(meta_file_lba, 1, mfe, NULL) == 0) {
                         uint16_t mfe_tag = le16(mfe);
-                        printf("    [UDF]   Metadata FE tag=%u\n", mfe_tag); fflush(stdout);
+                        UDF_DBG_PRINTF("    [UDF]   Metadata FE tag=%u\n", mfe_tag); fflush(stdout);
                         if (mfe_tag == 260 || mfe_tag == 266) {
                             uint32_t mfe_eal, mfe_adl, mfe_ad_off;
                             /* ICB Tag Flags at byte 32, bits[2:0] = AD type */
@@ -3403,13 +3428,13 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                             if (mfe_tag == 260) { mfe_eal = le32(mfe+168); mfe_adl = le32(mfe+172); mfe_ad_off = 176+mfe_eal; }
                             else                { mfe_eal = le32(mfe+208); mfe_adl = le32(mfe+212); mfe_ad_off = 216+mfe_eal; }
                             /* Dump raw bytes around ICB tag and EAL/ADL for diagnosis */
-                            printf("    [UDF]   MetaFE raw[16..35] ICBtag: "
+                            UDF_DBG_PRINTF("    [UDF]   MetaFE raw[16..35] ICBtag: "
                                    "%02X%02X %02X%02X %02X%02X %02X%02X %02X%02X "
                                    "%02X%02X %02X%02X %02X%02X %02X%02X %02X%02X\n",
                                    mfe[16],mfe[17],mfe[18],mfe[19],mfe[20],mfe[21],mfe[22],mfe[23],
                                    mfe[24],mfe[25],mfe[26],mfe[27],mfe[28],mfe[29],mfe[30],mfe[31],
                                    mfe[32],mfe[33],mfe[34],mfe[35]); fflush(stdout);
-                            printf("    [UDF]   MetaFE raw[160..231]: "
+                            UDF_DBG_PRINTF("    [UDF]   MetaFE raw[160..231]: "
                                    "%02X%02X%02X%02X %02X%02X%02X%02X "
                                    "%02X%02X%02X%02X %02X%02X%02X%02X "
                                    "%02X%02X%02X%02X %02X%02X%02X%02X "
@@ -3437,7 +3462,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                    mfe[220],mfe[221],mfe[222],mfe[223],
                                    mfe[224],mfe[225],mfe[226],mfe[227],
                                    mfe[228],mfe[229],mfe[230],mfe[231]); fflush(stdout);
-                            printf("    [UDF]   Metadata FE: ad_type=%u EAL=%u ADL=%u ad_off=%u\n",
+                            UDF_DBG_PRINTF("    [UDF]   Metadata FE: ad_type=%u EAL=%u ADL=%u ad_off=%u\n",
                                    mfe_ad_type, mfe_eal, mfe_adl, mfe_ad_off); fflush(stdout);
                             /* Walk ADs: each AD entry maps a contiguous run of virtual blocks
                                to physical LBAs in the main (physical) partition.
@@ -3455,7 +3480,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                 uint32_t ad_loc = le32(mfe + ad_i2 + 4); /* phys partition-relative LBA */
                                 if (ad_len == 0) break;
                                 uint32_t blocks_in_extent = (ad_len + 2047) / 2048;
-                                printf("    [UDF]   MetaFE AD[%u]: len=%u loc=%u vblock=%u..%u\n",
+                                UDF_DBG_PRINTF("    [UDF]   MetaFE AD[%u]: len=%u loc=%u vblock=%u..%u\n",
                                        (ad_i2-mfe_ad_off)/ad_sz, ad_len, ad_loc, vblock, vblock+blocks_in_extent-1); fflush(stdout);
                                 /* Save all extents in the global AD table */
                                 if (g_meta_ad_count < META_AD_MAX) {
@@ -3468,7 +3493,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                     candidate = part_start + ad_loc + (root_lb - vblock);
                                     meta_phys_offset = ad_loc;
                                     meta_vblock_base2 = vblock;
-                                    printf("    [UDF]   root_lb=%u → vblock_base=%u ad_loc=%u → phys LBA %u\n",
+                                    UDF_DBG_PRINTF("    [UDF]   root_lb=%u → vblock_base=%u ad_loc=%u → phys LBA %u\n",
                                            root_lb, vblock, ad_loc, candidate); fflush(stdout);
                                 }
                                 vblock += blocks_in_extent;
@@ -3477,14 +3502,14 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                     }
                     if (!candidate && meta_mirror_lba) {
                         /* Try mirror */
-                        printf("    [UDF]   Metadata FE failed, trying mirror @ LBA %u\n", meta_mirror_lba); fflush(stdout);
+                        UDF_DBG_PRINTF("    [UDF]   Metadata FE failed, trying mirror @ LBA %u\n", meta_mirror_lba); fflush(stdout);
                         uint8_t mmfe[2048];
                         if (read10(meta_mirror_lba, 1, mmfe, NULL) == 0) {
                             uint16_t mmfe_tag = le16(mmfe);
                             if (mmfe_tag == 260 || mmfe_tag == 266) {
                                 /* Same logic — simplified: just try part_start + root_lb as fallback */
                                 candidate = part_start + root_lb;
-                                printf("    [UDF]   Mirror tag=%u, fallback candidate=%u\n", mmfe_tag, candidate); fflush(stdout);
+                                UDF_DBG_PRINTF("    [UDF]   Mirror tag=%u, fallback candidate=%u\n", mmfe_tag, candidate); fflush(stdout);
                             }
                         }
                     }
@@ -3494,10 +3519,10 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                     uint8_t tmp[2048];
                     uint16_t tt = 0;
                     if (read10(candidate, 1, tmp, NULL) == 0) tt = le16(tmp);
-                    printf("    [UDF]   candidate LBA %u: tag=%u\n", candidate, tt); fflush(stdout);
+                    UDF_DBG_PRINTF("    [UDF]   candidate LBA %u: tag=%u\n", candidate, tt); fflush(stdout);
                     if (tt == 260 || tt == 266) {
                         root_icb_lba = candidate;
-                        printf("    [UDF]   Root FE found at LBA %u (tag %u)\n", candidate, tt); fflush(stdout);
+                        UDF_DBG_PRINTF("    [UDF]   Root FE found at LBA %u (tag %u)\n", candidate, tt); fflush(stdout);
                     }
                 }
                 if (!root_icb_lba) {
@@ -3519,7 +3544,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                         if (rc_st == 0)
                             last_lba = ((uint32_t)cap_buf[0]<<24)|((uint32_t)cap_buf[1]<<16)|
                                        ((uint32_t)cap_buf[2]<<8)|(uint32_t)cap_buf[3];
-                        printf("    [UDF]   Last LBA from CAPACITY: %u (0x%08X)\n", last_lba, last_lba);
+                        UDF_DBG_PRINTF("    [UDF]   Last LBA from CAPACITY: %u (0x%08X)\n", last_lba, last_lba);
                         fflush(stdout);
 
                         if (last_lba > 64) {
@@ -3530,11 +3555,11 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                 uint8_t vtmp[2048]; uint16_t vtt;
                                 if (read10(sk, 1, vtmp, NULL)) continue;
                                 vtt = le16(vtmp);
-                                if (vtt != 0) printf("    [UDF]   VAT scan LBA %u: tag=%u\n", sk, vtt);
+                                if (vtt != 0) UDF_DBG_PRINTF("    [UDF]   VAT scan LBA %u: tag=%u\n", sk, vtt);
                                 fflush(stdout);
                                 if (vtt == 260 || vtt == 266) {
                                     vat_fe_lba = sk;
-                                    printf("    [UDF]   VAT FE found at LBA %u\n", sk);
+                                    UDF_DBG_PRINTF("    [UDF]   VAT FE found at LBA %u\n", sk);
                                     fflush(stdout);
                                     break;
                                 }
@@ -3550,7 +3575,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                     } else {
                                         vfe_eal = le32(vfe+176); vfe_edl = le32(vfe+180); vfe_adoff = 184+vfe_eal;
                                     }
-                                    printf("    [UDF]   VAT FE tag=%u edl=%u adoff=%u\n", vfe_tag, vfe_edl, vfe_adoff);
+                                    UDF_DBG_PRINTF("    [UDF]   VAT FE tag=%u edl=%u adoff=%u\n", vfe_tag, vfe_edl, vfe_adoff);
                                     fflush(stdout);
                                     /* VAT data is inline or in AD; for small VAT it's inline in FE */
                                     /* Each VAT entry is a 4-byte physical LBA; entry[N] = phys for virtual N */
@@ -3558,11 +3583,11 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                     uint32_t vat_entry_off = vfe_adoff + root_lb * 4;
                                     if (vat_entry_off + 4 <= 2048) {
                                         uint32_t phys = le32(vfe + vat_entry_off);
-                                        printf("    [UDF]   VAT[%u] = physical LBA %u\n", root_lb, phys);
+                                        UDF_DBG_PRINTF("    [UDF]   VAT[%u] = physical LBA %u\n", root_lb, phys);
                                         fflush(stdout);
                                         if (phys && phys < last_lba) {
                                             root_icb_lba = part_start + phys;
-                                            printf("    [UDF]   Root ICB via VAT: LBA %u\n", root_icb_lba);
+                                            UDF_DBG_PRINTF("    [UDF]   Root ICB via VAT: LBA %u\n", root_icb_lba);
                                             fflush(stdout);
                                         }
                                     }
@@ -3573,16 +3598,16 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
 
                     if (!root_icb_lba) {
                         /* Fallback: linear scan from FSD+1, follow Indirect Entries (tag 257) */
-                        printf("    [UDF]   Scanning from FSD+1 for root FE (tag 260/261/257)...\n"); fflush(stdout);
+                        UDF_DBG_PRINTF("    [UDF]   Scanning from FSD+1 for root FE (tag 260/261/257)...\n"); fflush(stdout);
                         uint32_t sj;
                         for (sj = fsd_abs_lba + 1; sj < fsd_abs_lba + 64; sj++) {
                             uint8_t tmp[2048]; uint16_t tt;
                             if (read10(sj, 1, tmp, NULL)) continue;
                             tt = le16(tmp);
-                            if (tt != 0) printf("    [UDF]     LBA %u: tag=%u\n", sj, tt); fflush(stdout);
+                            if (tt != 0) UDF_DBG_PRINTF("    [UDF]     LBA %u: tag=%u\n", sj, tt); fflush(stdout);
                             if (tt == 260 || tt == 266) {
                                 root_icb_lba = sj;
-                                printf("    [UDF]   Root FE found at LBA %u (tag %u)\n", sj, tt); fflush(stdout);
+                                UDF_DBG_PRINTF("    [UDF]   Root FE found at LBA %u (tag %u)\n", sj, tt); fflush(stdout);
                                 break;
                             }
                             if (tt == 257) {
@@ -3590,14 +3615,14 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                                 uint32_t ind_lb  = le32(tmp + 16);
                                 uint16_t ind_pr  = (uint16_t)(tmp[20]|(tmp[21]<<8));
                                 uint32_t ind_abs = part_start + ind_lb;
-                                printf("    [UDF]     IE redirect → lb=%u part_ref=%u abs=%u\n",
+                                UDF_DBG_PRINTF("    [UDF]     IE redirect → lb=%u part_ref=%u abs=%u\n",
                                        ind_lb, ind_pr, ind_abs); fflush(stdout);
                                 uint8_t itmp[2048]; uint16_t itt = 0;
                                 if (read10(ind_abs, 1, itmp, NULL) == 0) itt = le16(itmp);
-                                printf("    [UDF]     IE target LBA %u: tag=%u\n", ind_abs, itt); fflush(stdout);
+                                UDF_DBG_PRINTF("    [UDF]     IE target LBA %u: tag=%u\n", ind_abs, itt); fflush(stdout);
                                 if (itt == 260 || itt == 266) {
                                     root_icb_lba = ind_abs;
-                                    printf("    [UDF]   Root FE via IE at LBA %u\n", ind_abs); fflush(stdout);
+                                    UDF_DBG_PRINTF("    [UDF]   Root FE via IE at LBA %u\n", ind_abs); fflush(stdout);
                                     break;
                                 }
                             }
@@ -3605,27 +3630,27 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                     }
                 }
             } else {
-                printf("    [UDF] Tag %u != 256, not an FSD\n", ftag); fflush(stdout);
+                UDF_DBG_PRINTF("    [UDF] Tag %u != 256, not an FSD\n", ftag); fflush(stdout);
             }
         }
     }
-    if (!root_icb_lba) { printf("    [UDF] No FSD found, root_icb_lba=0\n"); fflush(stdout); return 1; }
+    if (!root_icb_lba) { UDF_DBG_PRINTF("    [UDF] No FSD found, root_icb_lba=0\n"); fflush(stdout); return 1; }
 
     /* Read root directory FE and scan for "AACS" */
     uint8_t rfe[2048];
-    if (read10(root_icb_lba, 1, rfe, NULL)) { printf("    [UDF] Root FE read failed @ LBA %u\n", root_icb_lba); fflush(stdout); return 1; }
+    if (read10(root_icb_lba, 1, rfe, NULL)) { UDF_DBG_PRINTF("    [UDF] Root FE read failed @ LBA %u\n", root_icb_lba); fflush(stdout); return 1; }
     uint16_t rfe_tag = le16(rfe);
-    printf("    [UDF] Root FE tag=%u (want 260=FE or 266=EFE)\n", rfe_tag); fflush(stdout);
+    UDF_DBG_PRINTF("    [UDF] Root FE tag=%u (want 260=FE or 266=EFE)\n", rfe_tag); fflush(stdout);
     if (rfe_tag != 260 && rfe_tag != 266) return 1;
 
     /* Dump raw bytes for diagnosis */
-    printf("    [UDF] Root FE raw[16..35] ICBtag: "
+    UDF_DBG_PRINTF("    [UDF] Root FE raw[16..35] ICBtag: "
            "%02X%02X %02X%02X %02X%02X %02X%02X %02X%02X "
            "%02X%02X %02X%02X %02X%02X %02X%02X %02X%02X\n",
            rfe[16],rfe[17],rfe[18],rfe[19],rfe[20],rfe[21],rfe[22],rfe[23],
            rfe[24],rfe[25],rfe[26],rfe[27],rfe[28],rfe[29],rfe[30],rfe[31],
            rfe[32],rfe[33],rfe[34],rfe[35]); fflush(stdout);
-    printf("    [UDF] Root FE raw[160..231]: "
+    UDF_DBG_PRINTF("    [UDF] Root FE raw[160..231]: "
            "%02X%02X%02X%02X %02X%02X%02X%02X "
            "%02X%02X%02X%02X %02X%02X%02X%02X "
            "%02X%02X%02X%02X %02X%02X%02X%02X "
@@ -3666,10 +3691,10 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
     }
     /* ICB Tag Flags at byte 32, bits[2:0] = AD type (0=Short, 1=Long) */
     uint8_t rfe_ad_type = rfe[32] & 0x07;
-    printf("    [UDF] Root FE: EAL=%u ADL=%u ad_off=%u ad_type=%u\n",
+    UDF_DBG_PRINTF("    [UDF] Root FE: EAL=%u ADL=%u ad_off=%u ad_type=%u\n",
         rfe_ext_attr_len, rfe_ext_data_len, rfe_ad_off, rfe_ad_type); fflush(stdout);
     if (rfe_ad_type != 0 && rfe_ad_type != 1) {
-        printf("    [UDF] AD type %u not Short(0) or Long(1), cannot walk directory\n", rfe_ad_type); fflush(stdout);
+        UDF_DBG_PRINTF("    [UDF] AD type %u not Short(0) or Long(1), cannot walk directory\n", rfe_ad_type); fflush(stdout);
         return 1;
     }
 
@@ -3689,12 +3714,12 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
         /* e_loc is a virtual block; map to physical LBA via MetaFE AD table */
         uint32_t e_abs = meta_vb2phys(e_loc);
         uint32_t e_secs = (e_len + 2047) / 2048;
-        printf("    [UDF]   Root AD: len=%u vblock=%u abs=%u secs=%u\n", e_len, e_loc, e_abs, e_secs); fflush(stdout);
+        UDF_DBG_PRINTF("    [UDF]   Root AD: len=%u vblock=%u abs=%u secs=%u\n", e_len, e_loc, e_abs, e_secs); fflush(stdout);
         uint32_t si;
         for (si = 0; si < e_secs; si++) {
             uint8_t dsec[2048];
-            if (read10(e_abs + si, 1, dsec, NULL)) { printf("    [UDF]     Dir sector read failed\n"); fflush(stdout); continue; }
-            printf("    [UDF]     Dir sector @ LBA %u\n", e_abs+si); fflush(stdout);
+            if (read10(e_abs + si, 1, dsec, NULL)) { UDF_DBG_PRINTF("    [UDF]     Dir sector read failed\n"); fflush(stdout); continue; }
+            UDF_DBG_PRINTF("    [UDF]     Dir sector @ LBA %u\n", e_abs+si); fflush(stdout);
             /* Walk FIDs by proper stride (not byte-by-byte) to avoid false positives.
                ECMA-167 §14.4 FID: tag(16B) + fvn(2B) + fc(1B) + l_fi(1B) + ICB(16B) + l_iu(2B) + impl_use(l_iu) + file_id(l_fi), padded to 4B.
                Minimum FID size = 38 bytes (l_fi=0, l_iu=0). */
@@ -3723,7 +3748,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                             fn_buf[ci] = (char)fn[1+ci*2+1];
                     }
                 }
-                printf("    [UDF]     FID @ pos=%u fc=0x%02X l_fi=%u vblock=%u part=%u name='%s'\n",
+                UDF_DBG_PRINTF("    [UDF]     FID @ pos=%u fc=0x%02X l_fi=%u vblock=%u part=%u name='%s'\n",
                     pos, fc, l_fi, icb_vblock, icb_pref, fn_buf); fflush(stdout);
                 if ((fc & 0x02) && l_fi > 0) {
                     /* ECMA-167 §7.6: file characteristics bit 1 = Directory */
@@ -3732,7 +3757,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                         /* Map ICB virtual block through MetaFE AD table to physical LBA */
                         uint32_t aacs_phys = meta_vb2phys(icb_vblock);
                         *aacs_lba_out = aacs_phys;
-                        printf("    [UDF] Found AACS dir! vblock=%u aacs_lba=%u\n", icb_vblock, *aacs_lba_out); fflush(stdout);
+                        UDF_DBG_PRINTF("    [UDF] Found AACS dir! vblock=%u aacs_lba=%u\n", icb_vblock, *aacs_lba_out); fflush(stdout);
                         return 0;
                     }
                 }
@@ -3743,7 +3768,7 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
             }
         }
     }
-    printf("    [UDF] AACS dir not found in root directory listing\n"); fflush(stdout);
+    UDF_DBG_PRINTF("    [UDF] AACS dir not found in root directory listing\n"); fflush(stdout);
     return 1;
 }
 
@@ -4521,6 +4546,30 @@ static const UCHAR logsel2_xd07u_1_06[0x730] = {
     0xDA,0x42,0x04,0xE6,0x54,0x03,0x0B,0xF1,0x71,0xFB,0x95,0xF4,0x9A,0x83,0x7E,0xD4
 };
 
+/* 2026-12-19: is a live firmware revision string in a given confirmed-compatible
+   list? Used by the MODE SELECT blob dispatch below -- platform+kernelID alone
+   was found not to be a reliable key (the XD07U, platform 0x8D31/ID69, exists at
+   firmware 1.04 on the pre-cutoff MODE SELECT path and firmware 1.06 on the
+   entirely separate post-cutoff knock+LOG SELECT path; that particular split is
+   already handled correctly by the existing date-based pre/post-cutoff dispatch,
+   but it's a direct demonstration that platform+kernelID is not unique across
+   firmware revisions and shouldn't be trusted blindly for a brand-new platform).
+   This is deliberately NOT a single-exact-version check: 8B30/ID69's blob is
+   already confirmed working on two different firmware revisions of that same
+   platform+kernelID (1.11, the original capture, and 1.06, this session's
+   physical drive) -- so differing firmware revisions of the same kernel ID do
+   not automatically imply a different blob is needed, they just haven't all
+   been tested. Each dispatch entry below carries the list of revisions actually
+   confirmed so far; an unconfirmed revision of an otherwise-recognized platform
+   still refuses rather than assuming compatibility. */
+static int fw_rev_confirmed(const char *live_rev, const char **confirmed, int n) {
+    int i;
+    if (!live_rev[0]) return 1; /* couldn't read it -- don't block on missing data */
+    for (i = 0; i < n; i++)
+        if (strcmp(live_rev, confirmed[i]) == 0) return 1;
+    return 0;
+}
+
 static int libredrive_activate(void) {
     UCHAR buf77[4] = {0};
     UCHAR s77[SENSE_SIZE] = {0};
@@ -4598,6 +4647,16 @@ static int libredrive_activate(void) {
         send_scsi(g_hDrive, inq36_cdb, 6, inq36_buf, 36,
                   SCSI_IOCTL_DATA_IN, inq36_sense, &inq36_st);
         printf("[LD]   INQUIRY (36): %s\n", inq36_st == 0 ? "GOOD" : "FAIL");
+
+        /* Live firmware revision (INQUIRY bytes[32..35], e.g. "1.04") -- used
+           later alongside platform+kernelID for the MODE SELECT blob dispatch,
+           since platform+kernelID alone isn't a unique key (see g_liveFwRev). */
+        if (inq36_st == 0 && !g_liveFwRev[0]) {
+            int fi;
+            memcpy(g_liveFwRev, &inq36_buf[32], 4);
+            g_liveFwRev[4] = '\0';
+            for (fi = 3; fi >= 0 && g_liveFwRev[fi] == ' '; fi--) g_liveFwRev[fi] = '\0';
+        }
 
         UCHAR rc10_cdb[10] = {0x25,0,0,0,0,0,0,0,0,0};
         UCHAR rc10_buf[8] = {0};
@@ -5032,6 +5091,101 @@ static int libredrive_activate(void) {
 
         };
 
+        /* MODE SELECT blob for 0x8D31/ID69 ("XD07U") at firmware 1.04 (pre-cutoff).
+           Captured 2026-12-19 directly from the user's own MakeMKV session against
+           this exact drive after downgrading it from post-cutoff firmware 1.06 to
+           pre-cutoff firmware 1.04. This is the concrete case that prompted adding
+           g_liveFwRev to the dispatch: platform 0x8D31 + kernel ID69 was previously
+           only ever seen at firmware 1.06, where it takes the entirely separate
+           post-cutoff knock+LOG SELECT path (see that code elsewhere in this file).
+           Downgrading this same physical drive to 1.04 produces the SAME platform+
+           kernelID string but now needs the pre-cutoff MODE SELECT+WB path, with its
+           own blob -- byte-diffed against ms_id69_blob and ms_8801_id58_blob and
+           confirmed genuinely distinct (not an accidental duplicate of either): the
+           shared ~208-byte plaintext header matches, ~600 of the remaining ~1040
+           bytes differ, consistent with each platform/firmware combination carrying
+           its own compiled microcode body rather than a shared template. */
+        static const UCHAR ms_8d31_id69_104_blob[0x4E0] = {
+            0x04, 0xDE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  /* 0x000 */
+            0x54, 0x68, 0x69, 0x73, 0x20, 0x69, 0x73, 0x20, 0x76, 0x6F, 0x6C, 0x61, 0x74, 0x69, 0x6C, 0x65,  /* 0x010 */
+            0x20, 0x52, 0x41, 0x4D, 0x2D, 0x6F, 0x6E, 0x6C, 0x79, 0x20, 0x6D, 0x69, 0x63, 0x72, 0x6F, 0x63,  /* 0x020 */
+            0x6F, 0x64, 0x65, 0x20, 0x66, 0x6F, 0x72, 0x20, 0x4C, 0x69, 0x62, 0x72, 0x65, 0x44, 0x72, 0x69,  /* 0x030 */
+            0x76, 0x65, 0x20, 0x62, 0x79, 0x20, 0x4D, 0x61, 0x6B, 0x65, 0x4D, 0x4B, 0x56, 0x20, 0x2D, 0x20,  /* 0x040 */
+            0x68, 0x74, 0x74, 0x70, 0x3A, 0x2F, 0x2F, 0x77, 0x77, 0x77, 0x2E, 0x6D, 0x61, 0x6B, 0x65, 0x6D,  /* 0x050 */
+            0x6B, 0x76, 0x2E, 0x63, 0x6F, 0x6D, 0x2F, 0x6C, 0x69, 0x62, 0x72, 0x65, 0x64, 0x72, 0x69, 0x76,  /* 0x060 */
+            0x65, 0x2F, 0x0D, 0x0A, 0x43, 0x6F, 0x70, 0x79, 0x72, 0x69, 0x67, 0x68, 0x74, 0x20, 0x28, 0x63,  /* 0x070 */
+            0x29, 0x20, 0x4D, 0x61, 0x6B, 0x65, 0x4D, 0x4B, 0x56, 0x20, 0x74, 0x65, 0x61, 0x6D, 0x2C, 0x20,  /* 0x080 */
+            0x61, 0x6C, 0x6C, 0x20, 0x72, 0x69, 0x67, 0x68, 0x74, 0x73, 0x20, 0x72, 0x65, 0x73, 0x65, 0x72,  /* 0x090 */
+            0x76, 0x65, 0x64, 0x2E, 0x0D, 0x0A, 0x46, 0x6F, 0x72, 0x20, 0x75, 0x73, 0x65, 0x20, 0x62, 0x79,  /* 0x0A0 */
+            0x20, 0x4C, 0x47, 0x50, 0x4C, 0x20, 0x4C, 0x69, 0x62, 0x44, 0x72, 0x69, 0x76, 0x65, 0x49, 0x6F,  /* 0x0B0 */
+            0x20, 0x6F, 0x6E, 0x6C, 0x79, 0x2E, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A,  /* 0x0C0 */
+            0x49, 0xE3, 0x49, 0x80, 0x50, 0xB6, 0xA7, 0xFD, 0x0C, 0x9B, 0xDD, 0x3E, 0x02, 0xE1, 0x2C, 0x2F,  /* 0x0D0 */
+            0x46, 0x27, 0xCB, 0xBF, 0xC3, 0xC3, 0x5F, 0x59, 0x25, 0x91, 0xBF, 0x23, 0x7F, 0xB8, 0x58, 0x9A,  /* 0x0E0 */
+            0xEF, 0x9A, 0x5A, 0x16, 0x3C, 0xA9, 0x43, 0x7E, 0x08, 0x83, 0x8D, 0x13, 0x68, 0x3A, 0x73, 0x37,  /* 0x0F0 */
+            0xE3, 0xFF, 0x10, 0xCA, 0xC3, 0xB8, 0x86, 0x89, 0x81, 0x41, 0x80, 0x83, 0xE1, 0xC0, 0x81, 0x5D,  /* 0x100 */
+            0xBB, 0xA4, 0xA7, 0xF3, 0xB7, 0x49, 0x4F, 0x63, 0x64, 0xC8, 0x4C, 0x64, 0x64, 0xC8, 0x17, 0x61,  /* 0x110 */
+            0x60, 0x01, 0xB2, 0xBE, 0x64, 0x0A, 0x8B, 0x17, 0x73, 0x4D, 0xCE, 0x17, 0x65, 0x60, 0x12, 0x2F,  /* 0x120 */
+            0xE5, 0xDA, 0xCA, 0xDF, 0xC4, 0x3D, 0x89, 0x7B, 0x12, 0x50, 0xBC, 0x49, 0x6A, 0x51, 0x17, 0x0F,  /* 0x130 */
+            0xD7, 0x26, 0xA0, 0xBA, 0x26, 0x06, 0x16, 0xA9, 0x45, 0xF2, 0x97, 0x5D, 0x54, 0x80, 0xA2, 0x46,  /* 0x140 */
+            0x5C, 0x87, 0x80, 0xE4, 0x26, 0xEE, 0xC9, 0x5C, 0x4B, 0x1E, 0x31, 0x48, 0xAE, 0x12, 0x28, 0x02,  /* 0x150 */
+            0xF2, 0x0A, 0xB8, 0x9A, 0x80, 0xA4, 0x12, 0xE3, 0x87, 0x54, 0x15, 0x87, 0x1B, 0xF2, 0x4B, 0xDC,  /* 0x160 */
+            0xE5, 0xAA, 0x98, 0x18, 0x04, 0x18, 0x18, 0x18, 0x19, 0x72, 0x3F, 0x81, 0x58, 0x11, 0x77, 0x40,  /* 0x170 */
+            0x2C, 0xA9, 0x45, 0x4D, 0x0A, 0x52, 0x0D, 0x71, 0x8E, 0xFA, 0x6C, 0xDC, 0xD3, 0xF8, 0x9F, 0x03,  /* 0x180 */
+            0x45, 0x0A, 0x42, 0x0A, 0xFA, 0xAA, 0x00, 0xA6, 0xF9, 0x2C, 0xC6, 0xB8, 0x1D, 0xCF, 0xB7, 0x54,  /* 0x190 */
+            0x3C, 0xFA, 0x90, 0x95, 0x52, 0x58, 0x77, 0x08, 0xF9, 0x31, 0xFD, 0x61, 0x27, 0x7C, 0x8E, 0x25,  /* 0x1A0 */
+            0x76, 0x8D, 0x45, 0x09, 0x7D, 0x1A, 0x4A, 0xEB, 0xDA, 0x65, 0x43, 0x2F, 0x1B, 0x4B, 0xC2, 0x71,  /* 0x1B0 */
+            0x07, 0xC2, 0xD9, 0x93, 0x28, 0x4B, 0xA5, 0x4F, 0x36, 0xF9, 0xE3, 0x3D, 0xC6, 0x2D, 0x9A, 0x73,  /* 0x1C0 */
+            0xDF, 0xA6, 0xA8, 0x53, 0xD2, 0x4E, 0xAC, 0xD5, 0x66, 0xE8, 0xC8, 0x27, 0x01, 0x9A, 0xAB, 0xD9,  /* 0x1D0 */
+            0xDE, 0xE8, 0xB0, 0xE6, 0x2C, 0x10, 0xA8, 0x7F, 0xB1, 0x3A, 0xD9, 0xAD, 0x42, 0x46, 0xB1, 0x18,  /* 0x1E0 */
+            0x68, 0xBA, 0xCB, 0xFF, 0x1E, 0x0B, 0x17, 0x1E, 0xF4, 0x88, 0x34, 0xA5, 0x78, 0x66, 0x3E, 0x20,  /* 0x1F0 */
+            0x92, 0x30, 0x47, 0x28, 0x24, 0x28, 0x6E, 0x56, 0x28, 0x12, 0x7A, 0x9A, 0x70, 0xCC, 0x6E, 0x01,  /* 0x200 */
+            0xAE, 0xD5, 0x01, 0xF7, 0xDE, 0xDA, 0x84, 0xC2, 0x0A, 0x13, 0x36, 0x8A, 0xE8, 0x0B, 0x74, 0x0D,  /* 0x210 */
+            0x5C, 0x30, 0xA8, 0x55, 0x4F, 0xBC, 0x77, 0x33, 0x8C, 0xD1, 0xEF, 0x9A, 0xE2, 0x84, 0x92, 0x75,  /* 0x220 */
+            0x92, 0x7C, 0xCB, 0x0C, 0x0A, 0x70, 0xE7, 0x30, 0xBF, 0x83, 0xC5, 0xD9, 0xFE, 0x4A, 0x08, 0x09,  /* 0x230 */
+            0x37, 0x39, 0x78, 0x0F, 0x37, 0x19, 0x7F, 0xCF, 0x73, 0xB1, 0x39, 0x2C, 0xA9, 0x52, 0x21, 0xB6,  /* 0x240 */
+            0xD3, 0xF3, 0x62, 0xED, 0x6D, 0x5B, 0x42, 0x8A, 0xC7, 0x39, 0xA7, 0x26, 0x28, 0xF9, 0xE2, 0x20,  /* 0x250 */
+            0x86, 0x47, 0x0F, 0x74, 0x45, 0x38, 0x31, 0x2C, 0x9F, 0x32, 0x43, 0x88, 0x6B, 0x98, 0x3A, 0x96,  /* 0x260 */
+            0xB4, 0x17, 0x81, 0xB9, 0x7F, 0xFD, 0x3C, 0x21, 0x74, 0x7F, 0x5A, 0x3B, 0xED, 0xDD, 0x2B, 0xA8,  /* 0x270 */
+            0x97, 0x12, 0x4C, 0xBD, 0x07, 0x9C, 0x60, 0x59, 0xBC, 0x94, 0xC2, 0x0B, 0x45, 0x95, 0x99, 0x63,  /* 0x280 */
+            0xE8, 0x58, 0xD9, 0x5C, 0x36, 0x80, 0xBB, 0x4B, 0x54, 0x3E, 0xBB, 0xF4, 0x9C, 0xD0, 0x88, 0xB0,  /* 0x290 */
+            0xF5, 0x6A, 0xEB, 0xFF, 0x15, 0x29, 0x0C, 0x88, 0x54, 0xD3, 0x41, 0xE6, 0x14, 0xC1, 0x6B, 0xAA,  /* 0x2A0 */
+            0xC1, 0x11, 0xB7, 0xD7, 0xF7, 0x75, 0x08, 0x3F, 0x8D, 0x2B, 0x6C, 0x6E, 0xBE, 0xF1, 0xEA, 0x75,  /* 0x2B0 */
+            0xFA, 0x75, 0x9A, 0x8B, 0x0F, 0x39, 0x3F, 0x54, 0x5F, 0xA9, 0xB9, 0x24, 0xC7, 0x49, 0xCE, 0xAE,  /* 0x2C0 */
+            0x1A, 0xD6, 0x1B, 0x82, 0x4C, 0x9D, 0xCE, 0x7F, 0x6E, 0xCA, 0xB4, 0x31, 0xBD, 0x89, 0x9A, 0x6D,  /* 0x2D0 */
+            0x39, 0x1B, 0x51, 0x1F, 0x22, 0x3C, 0x88, 0xED, 0x62, 0x3B, 0x07, 0x27, 0x5F, 0x32, 0x19, 0xC7,  /* 0x2E0 */
+            0x6B, 0xE4, 0x83, 0xB8, 0xDA, 0x58, 0x0C, 0x2A, 0xE5, 0x06, 0xDB, 0xDE, 0xA3, 0xD2, 0x8D, 0x74,  /* 0x2F0 */
+            0xA4, 0xDF, 0x52, 0x1E, 0xA3, 0xD2, 0x98, 0x6B, 0xE4, 0xE5, 0xD6, 0xCD, 0x8A, 0x12, 0x25, 0x10,  /* 0x300 */
+            0x89, 0x01, 0x3B, 0x6D, 0x6C, 0x75, 0x5E, 0x81, 0x08, 0xF8, 0x31, 0x5F, 0xE3, 0xF2, 0x29, 0x5A,  /* 0x310 */
+            0x2D, 0xE2, 0x52, 0x9C, 0x20, 0x75, 0x3D, 0x62, 0x5E, 0x8F, 0xC1, 0x84, 0xE5, 0x1F, 0x32, 0xA5,  /* 0x320 */
+            0x27, 0xF4, 0x7E, 0x32, 0x0D, 0x3F, 0x06, 0x69, 0x9E, 0xB5, 0x0A, 0xFB, 0xFD, 0x24, 0x65, 0x05,  /* 0x330 */
+            0x6D, 0xD3, 0x7E, 0xA5, 0xB0, 0xE9, 0xC5, 0xEF, 0x36, 0xA5, 0x07, 0xDC, 0x84, 0x61, 0xB9, 0x60,  /* 0x340 */
+            0xEF, 0x84, 0xC6, 0x47, 0xFE, 0x8E, 0x3E, 0xA3, 0xA9, 0x00, 0xD3, 0x46, 0xC0, 0x84, 0x09, 0x81,  /* 0x350 */
+            0xB0, 0x2B, 0x3A, 0xCB, 0xA5, 0x72, 0x87, 0x7C, 0x0D, 0xD4, 0x8A, 0x01, 0x7E, 0xC0, 0xB0, 0x30,  /* 0x360 */
+            0xFA, 0xC4, 0xF2, 0xA5, 0xA9, 0x6D, 0x5E, 0x63, 0xDB, 0xA7, 0x52, 0xA1, 0x45, 0x1F, 0x52, 0x22,  /* 0x370 */
+            0x86, 0x60, 0x1F, 0x23, 0xD8, 0x9D, 0xD4, 0x9A, 0xFA, 0x65, 0x01, 0xA8, 0xB7, 0x3D, 0x5F, 0xF4,  /* 0x380 */
+            0x68, 0x45, 0xB5, 0x60, 0x07, 0xC9, 0x9A, 0x76, 0x9F, 0x18, 0x00, 0x38, 0xCF, 0x23, 0xB3, 0x88,  /* 0x390 */
+            0x75, 0xFF, 0x48, 0x5E, 0xBD, 0x6B, 0xDF, 0xC0, 0x15, 0xFB, 0xB2, 0xCC, 0xE2, 0xF0, 0xA6, 0x5C,  /* 0x3A0 */
+            0x5A, 0x10, 0x00, 0x00, 0x00, 0xA1, 0x03, 0xF6, 0x00, 0xA1, 0x04, 0x0C, 0x00, 0xA1, 0x00, 0xFE,  /* 0x3B0 */
+            0xFF, 0xFF, 0x96, 0x9F, 0xFF, 0x5F, 0x0F, 0x79, 0x00, 0xA1, 0x03, 0xEC, 0x00, 0x00, 0x01, 0x00,  /* 0x3C0 */
+            0x69, 0x61, 0xA1, 0x77, 0x47, 0x04, 0x5A, 0x10, 0x5E, 0x08, 0x5E, 0x10, 0x56, 0xAE, 0x00, 0x43,  /* 0x3D0 */
+            0xEB, 0x26, 0x00, 0xA0, 0xF5, 0x94, 0x15, 0x05, 0x00, 0xA1, 0x03, 0xCC, 0x0D, 0x08, 0x47, 0x18,  /* 0x3E0 */
+            0x46, 0xBE, 0x00, 0x44, 0x55, 0xCC, 0x0A, 0x84, 0x01, 0x10, 0x6D, 0xF4, 0x69, 0xA4, 0x01, 0x00,  /* 0x3F0 */
+            0x69, 0x96, 0x0A, 0xB0, 0x5A, 0x57, 0xD2, 0x18, 0x5E, 0xA1, 0x00, 0x00, 0x03, 0xAE, 0xBA, 0x10,  /* 0x400 */
+            0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A,  /* 0x410 */
+            0x54, 0x68, 0x69, 0x73, 0x20, 0x69, 0x73, 0x20, 0x76, 0x6F, 0x6C, 0x61, 0x74, 0x69, 0x6C, 0x65,  /* 0x420 */
+            0x20, 0x52, 0x41, 0x4D, 0x2D, 0x6F, 0x6E, 0x6C, 0x79, 0x20, 0x6D, 0x69, 0x63, 0x72, 0x6F, 0x63,  /* 0x430 */
+            0x6F, 0x64, 0x65, 0x20, 0x66, 0x6F, 0x72, 0x20, 0x4C, 0x69, 0x62, 0x72, 0x65, 0x44, 0x72, 0x69,  /* 0x440 */
+            0x76, 0x65, 0x20, 0x62, 0x79, 0x20, 0x4D, 0x61, 0x6B, 0x65, 0x4D, 0x4B, 0x56, 0x20, 0x2D, 0x20,  /* 0x450 */
+            0x68, 0x74, 0x74, 0x70, 0x3A, 0x2F, 0x2F, 0x77, 0x77, 0x77, 0x2E, 0x6D, 0x61, 0x6B, 0x65, 0x6D,  /* 0x460 */
+            0x6B, 0x76, 0x2E, 0x63, 0x6F, 0x6D, 0x2F, 0x6C, 0x69, 0x62, 0x72, 0x65, 0x64, 0x72, 0x69, 0x76,  /* 0x470 */
+            0x65, 0x2F, 0x0D, 0x0A, 0x43, 0x6F, 0x70, 0x79, 0x72, 0x69, 0x67, 0x68, 0x74, 0x20, 0x28, 0x63,  /* 0x480 */
+            0x29, 0x20, 0x4D, 0x61, 0x6B, 0x65, 0x4D, 0x4B, 0x56, 0x20, 0x74, 0x65, 0x61, 0x6D, 0x2C, 0x20,  /* 0x490 */
+            0x61, 0x6C, 0x6C, 0x20, 0x72, 0x69, 0x67, 0x68, 0x74, 0x73, 0x20, 0x72, 0x65, 0x73, 0x65, 0x72,  /* 0x4A0 */
+            0x76, 0x65, 0x64, 0x2E, 0x0D, 0x0A, 0x46, 0x6F, 0x72, 0x20, 0x75, 0x73, 0x65, 0x20, 0x62, 0x79,  /* 0x4B0 */
+            0x20, 0x4C, 0x47, 0x50, 0x4C, 0x20, 0x4C, 0x69, 0x62, 0x44, 0x72, 0x69, 0x76, 0x65, 0x49, 0x6F,  /* 0x4C0 */
+            0x20, 0x6F, 0x6E, 0x6C, 0x79, 0x2E, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A,  /* 0x4D0 */
+        };
+
         /* Second MODE SELECT blob for ID05/XD07U pre-cutoff (1824 bytes = 0x720). */
         /* Captured from MakeMKV USB traffic against BDR-XD07U fw (kernel ID05).   */
         /* Sent after first activation (RB 0x77 shows MMkv) to complete activation. */
@@ -5302,25 +5456,60 @@ static int libredrive_activate(void) {
                a mismatch; refusing and telling the user to capture a real
                MODE SELECT blob for this platform is safer than guessing. */
             {
+                /* Confirmed-compatible firmware revisions per blob -- see
+                   fw_rev_confirmed() above for why this exists and why it's a
+                   list, not a single exact match. */
+                static const char *fw_8b30_69[]  = {"1.11", "1.06"};
+                static const char *fw_8801_58[]  = {"1.53"};
+                static const char *fw_8d31_69[]  = {"1.04"}; /* pre-cutoff; this platform+kernelID
+                                                                 is ALSO seen at fw 1.06, but that's
+                                                                 post-cutoff and goes through the
+                                                                 separate knock+LOG SELECT path, not
+                                                                 this MODE SELECT dispatch at all. */
                 int is_id05    = (strncmp(g_kernelID, "ID05", 4) == 0);
                 int is_8b30_69 = (g_driveID == 0x8B30 && strncmp(g_kernelID, "ID69", 4) == 0);
                 int is_8801_58 = (g_driveID == 0x8801 && strncmp(g_kernelID, "ID58", 4) == 0);
+                int is_8d31_69 = (g_driveID == 0x8D31 && strncmp(g_kernelID, "ID69", 4) == 0);
+                int fw_ok_8b30_69 = fw_rev_confirmed(g_liveFwRev, fw_8b30_69,
+                                                      sizeof(fw_8b30_69)/sizeof(fw_8b30_69[0]));
+                int fw_ok_8801_58 = fw_rev_confirmed(g_liveFwRev, fw_8801_58,
+                                                      sizeof(fw_8801_58)/sizeof(fw_8801_58[0]));
+                int fw_ok_8d31_69 = fw_rev_confirmed(g_liveFwRev, fw_8d31_69,
+                                                      sizeof(fw_8d31_69)/sizeof(fw_8d31_69[0]));
                 UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
                 const UCHAR *ms_blob;
                 size_t ms_blob_len;
                 const char *ms_variant_label;
                 if (is_id05) {
+                    /* No confirmed-firmware-list check here: unlike the other two
+                       entries, we don't have a solid recorded firmware version
+                       this blob was captured against, and it has been working via
+                       kernel-ID-only matching since before this safety mechanism
+                       existed. Adding an unverified version gate here risks
+                       breaking a currently-working path rather than protecting
+                       it -- left as a known gap rather than guessed at. */
                     ms_cdb[7] = 0x07; ms_cdb[8] = 0x20;
                     ms_blob = ms_id05_blob2; ms_blob_len = sizeof(ms_id05_blob2);
                     ms_variant_label = "ID05 blob (0x720)";
-                } else if (is_8801_58) {
+                } else if (is_8801_58 && fw_ok_8801_58) {
                     ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
                     ms_blob = ms_8801_id58_blob; ms_blob_len = sizeof(ms_8801_id58_blob);
                     ms_variant_label = "0x8801/ID58 blob (0x4E0, drive's own capture)";
-                } else if (is_8b30_69) {
+                } else if (is_8b30_69 && fw_ok_8b30_69) {
                     ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
                     ms_blob = ms_id69_blob; ms_blob_len = sizeof(ms_id69_blob);
                     ms_variant_label = "0x8B30/ID69 blob (0x4E0)";
+                } else if (is_8d31_69 && fw_ok_8d31_69) {
+                    ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
+                    ms_blob = ms_8d31_id69_104_blob; ms_blob_len = sizeof(ms_8d31_id69_104_blob);
+                    ms_variant_label = "0x8D31/ID69 @ fw 1.04 blob (0x4E0, drive's own capture)";
+                } else if (is_8801_58 || is_8b30_69 || is_8d31_69) {
+                    printf("[LD]   Platform 0x%04X/%s matches a known platform+kernelID, but firmware\n",
+                           (unsigned)g_driveID, g_kernelID);
+                    printf("[LD]   '%s' hasn't been confirmed for its blob -- refusing to assume it matches.\n",
+                           g_liveFwRev[0] ? g_liveFwRev : "(unreadable)");
+                    printf("[LD]   Capture this drive's own MakeMKV MODE SELECT blob and add it before retrying.\n\n");
+                    goto pre_cutoff_failed;
                 } else {
                     printf("[LD]   Platform 0x%04X/%s has no known MODE SELECT blob -- refusing to guess.\n",
                            (unsigned)g_driveID, g_kernelID);
@@ -10076,7 +10265,12 @@ static void print_help(void)
     printf("                  --file2 out.iso   output file (required)\n");
     printf("                  --keydb keydb.cfg keydb for decryption (optional)\n");
     printf("                  --raw             rip raw encrypted sectors (no decryption)\n");
-    printf("                  --force           skip LibreDrive check\n");;
+    printf("                  --force           skip LibreDrive check\n");
+    printf("                  %s--stream%s          %srecommended%s: rip just the largest .m2ts (the\n", HC_FLAG, HC_RESET, HC_OK, HC_RESET);
+    printf("                                    main feature) instead of the whole disc as an ISO --\n");
+    printf("                                    same decryption, far less data, much faster\n");
+    printf("                  --out movie.m2ts  output filename for --stream (default: derived from\n");
+    printf("                                    the disc's own .m2ts filename)\n");;
     printf("  %smodelcheck%s    Pioneer model lookup and internal model string\n", HC_CMD, HC_RESET);
     printf("  %skeycheck%s      Show unlock key for connected drive\n", HC_CMD, HC_RESET);
     printf("  %scheckcompat%s   Check drive against compatibility.json\n", HC_CMD, HC_RESET);

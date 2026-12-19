@@ -1200,6 +1200,7 @@ A line-oriented browser is also available for redirected input and non-Windows p
   - Goal: reliable auto-detection without manual override required
 - **XD06U post-cutoff downgrade** — same encrypted binary barrier
 - **BDR-L13SH** (`REC 8C00 ID92`) — unknown drive family, awaiting `0xB0` dump
+- **Read Speed Control / Pure Read drive-family scope** — `speedcheck`/`setspeed`/`pureread`/`setpureread` are confirmed working on the one drive they were captured and tested on. These are vendor-private commands (not part of the MMC spec), so support may be limited to a specific platform/kernel family rather than the whole Pioneer lineup, the same way several other buffer IDs in this project turned out to be drive-specific. Needs testing across more models — watch for a `0xBB`/`0xFA`/`0xF4` sense error (illegal request/invalid field) as the signal that a drive doesn't support it, and note whether the official Pioneer utility even exposes these controls for that model
 
 ---
 

@@ -652,6 +652,7 @@ Disse lar seg ikke tolke aritmetisk (ikke en enkel teller- eller bitmaske-progre
   - Målet er pålitelig automatisk gjenkjenning uten manuell overstyring.
 - **Nedgradering av XD06U etter sperredatoen:** samme hindring med kryptert binærkode.
 - **BDR-L13SH** (`REC 8C00 ID92`): ukjent stasjonsfamilie; venter på `0xB0`-dump.
+- **Omfang for styring av lesehastighet / Pure Read på tvers av stasjonsfamilier** — `speedcheck`/`setspeed`/`pureread`/`setpureread` er bekreftet fungerende på den ene stasjonen de ble fanget opp og testet på. Dette er produsentspesifikke kommandoer (ikke del av MMC-spesifikasjonen), så støtten kan være begrenset til en bestemt plattform-/kjernefamilie fremfor hele Pioneer-serien, på samme måte som flere andre buffer-ID-er i dette prosjektet har vist seg å være stasjonsspesifikke. Må testes på flere modeller — se etter en sense-feil (illegal request/invalid field) fra `0xBB`/`0xFA`/`0xF4` som tegn på at en stasjon ikke støtter det, og noter om det offisielle Pioneer-verktøyet i det hele tatt viser disse kontrollene for den modellen.
 
 ---
 

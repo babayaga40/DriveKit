@@ -523,16 +523,33 @@ static void dkpc_fields(FILE *o, const unsigned char *c, size_t n)
             "  RT=%u (%s) Starting Feature=%04X Allocation=%u Control=%02X\n",
             rt, dkpc_rt[rt], dkpc_u16(c + 2, 1), dkpc_u16(c + 7, 1), c[9]);
     } else if (n >= 12 && c[0] == 0xac) {
-        /* GET PERFORMANCE -- byte[1] carries flag bits (data type/tolerance/
-         * write) whose exact bit layout isn't confidently decoded here yet;
-         * shown raw. Starting LBA, Max Descriptors, Type and Control are the
-         * well-established fields. Response = 8-byte header + N x 16-byte
+        /* GET PERFORMANCE -- confirmed against the official T10 MMC-5 draft
+         * (T10/1675-D Rev 4). Response = 8-byte header + N x 16-byte
          * performance descriptors (MaxDescriptors*16+8 should match the
          * expected transfer length). */
+        static const char *dkpc_perf_except[4] = {
+            "Nominal performance descriptors",
+            "Entire performance list (nominal + exceptions)",
+            "Performance exceptions only",
+            "Reserved"
+        };
+        static const char *dkpc_perf_type[6] = {
+            "Performance data", "Unusable Area data", "Defect Status data",
+            "Write Speed Descriptor", "DBI (Defect Block Information)", "DBI cache zone"
+        };
+        unsigned except = c[1] & 0x03;
+        unsigned write  = (c[1] >> 2) & 0x01;
+        unsigned dtype  = (c[1] >> 3) & 0x03;
+        unsigned type   = c[10];
         fprintf(o,
-            "  Flags(byte1)=%02X StartingLBA=" C_CYAN "%" PRIu32 C_RESET
-            " MaxDescriptors=%u Type=%02X Control=%02X\n",
-            c[1], dkpc_u32(c + 2, 1), dkpc_u16(c + 8, 1), c[10], c[11]);
+            "  DataType=%u%s Write=%u (%s) Except=%u (%s)\n"
+            "  StartingLBA=" C_CYAN "%" PRIu32 C_RESET
+            " MaxDescriptors=%u Type=%02X (%s) Control=%02X\n",
+            dtype, dtype == 2 ? " (read/write speed tolerance params)" : "",
+            write, write ? "write performance" : "read performance",
+            except, dkpc_perf_except[except],
+            dkpc_u32(c + 2, 1), dkpc_u16(c + 8, 1),
+            type, type < 6 ? dkpc_perf_type[type] : "unknown", c[11]);
     } else if (n >= 12 && c[0] == 0xad) {
         /* READ DISC STRUCTURE */
         fprintf(o,

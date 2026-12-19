@@ -119,6 +119,12 @@ int dk_functions_export(const char *firmware, const char *listing,
 /* Linux terminals are UTF-8 already. */
 BOOL SetConsoleOutputCP(unsigned cp) { (void)cp; return TRUE; }
 
+/* Linux terminals interpret ANSI escape codes natively -- no console mode
+   dance needed like on Windows, so these are harmless no-ops. */
+HANDLE GetStdHandle(DWORD nStdHandle) { (void)nStdHandle; return (HANDLE)(intptr_t)1; }
+BOOL   GetConsoleMode(HANDLE h, DWORD *mode) { (void)h; if(mode) *mode=0; return TRUE; }
+BOOL   SetConsoleMode(HANDLE h, DWORD mode)  { (void)h; (void)mode; return TRUE; }
+
 /* ---- Ctrl+C (used by ripuhd) ---- */
 static PHANDLER_ROUTINE g_ctrl_handler;
 static void dk_sigint(int sig)

@@ -393,6 +393,143 @@ static int dg_more(const char *base)
     return ok;
 }
 
+
+/* ---- diag --file BEFORE --file2 AFTER : compare two saved snapshots (offline, no drive) ----
+ * BEFORE and AFTER are the --out base names of two earlier runs ("diag --out before",
+ * "diag --out after", optionally with --more, and "f4scan --out before"). Every file
+ * that exists for both is compared: 16-bit big-endian words for the fixed surfaces
+ * (a counter shows up as a word that went up by a small amount), records by id for the
+ * 0xFC log. */
+static UCHAR *dg_load(const char *base, const char *suffix, DWORD *n)
+{
+    char   name[400];
+    FILE  *f;
+    long   sz;
+    UCHAR *b;
+    snprintf(name, sizeof(name), "%s_%s.bin", base, suffix);
+    f = fopen(name, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return NULL; }
+    b = (UCHAR *)malloc((size_t)sz);
+    if (!b || fread(b, 1, (size_t)sz, f) != (size_t)sz) { free(b); fclose(f); return NULL; }
+    fclose(f);
+    *n = (DWORD)sz;
+    return b;
+}
+
+static void dg_diff_words(const char *label, const UCHAR *a, DWORD na, const UCHAR *b, DWORD nb)
+{
+    DWORD n = na < nb ? na : nb, i, changed = 0, shown = 0;
+    printf("\n--- %s (%lu vs %lu bytes) ---\n", label, (unsigned long)na, (unsigned long)nb);
+    for (i = 0; i + 1 < n; i += 2) {
+        unsigned wa = (unsigned)(a[i] << 8 | a[i + 1]), wb = (unsigned)(b[i] << 8 | b[i + 1]);
+        if (wa == wb) continue;
+        changed++;
+        if (shown < 120) {
+            int d = (int)wb - (int)wa;
+            printf("  0x%05lX: %04X -> %04X  (%+d)%s\n", (unsigned long)i, wa, wb, d,
+                   (d > 0 && d <= 16) ? "   <- small increase, counter?" : "");
+            shown++;
+        }
+    }
+    if (changed == 0) printf("  identical\n");
+    else printf("  %lu of %lu words changed%s\n", (unsigned long)changed, (unsigned long)(n / 2),
+                changed > shown ? " (first 120 shown)" : "");
+}
+
+typedef struct { DWORD id; DWORD ts; unsigned len; UCHAR p[32]; DWORD count; int used; } DG_REC;
+#define DG_MAXREC 4096
+static void dg_collect(const UCHAR *b, DWORD n, DG_REC *t, DWORD *total, DWORD *last_ts)
+{
+    DWORD i = 0;
+    *total = 0; *last_ts = 0;
+    while (i + 9 <= n) {
+        if (b[i] == 0x55 && b[i + 1] == 0xAA) {
+            DWORD ts = ((DWORD)b[i + 2] << 16) | ((DWORD)b[i + 3] << 8) | b[i + 4];
+            DWORD id = ((DWORD)b[i + 5] << 16) | ((DWORD)b[i + 6] << 8) | b[i + 7];
+            unsigned len = b[i + 8], k;
+            DWORD h = (id * 2654435761UL) % DG_MAXREC, tries = 0;
+            if (i + 9 + len > n) break;
+            while (t[h].used && t[h].id != id && tries++ < DG_MAXREC) h = (h + 1) % DG_MAXREC;
+            if (!t[h].used) { memset(&t[h], 0, sizeof(t[h])); t[h].used = 1; t[h].id = id; }
+            t[h].count++;
+            if (ts >= t[h].ts) {
+                t[h].ts = ts; t[h].len = len;
+                for (k = 0; k < len && k < sizeof(t[h].p); k++) t[h].p[k] = b[i + 9 + k];
+            }
+            (*total)++;
+            if (ts > *last_ts) *last_ts = ts;
+            i += 9 + len;
+        } else if (b[i] == 0x55 && b[i + 1] == 0xBB) i += 14;
+        else i++;
+    }
+}
+
+static void dg_diff_fc(const UCHAR *a, DWORD na, const UCHAR *b, DWORD nb)
+{
+    DG_REC *ta = (DG_REC *)calloc(DG_MAXREC, sizeof(DG_REC)), *tb = (DG_REC *)calloc(DG_MAXREC, sizeof(DG_REC));
+    DWORD tota, totb, lta, ltb, h, shown = 0, only_b = 0, differ = 0;
+    printf("\n--- 0xFC diagnostic log (record by id: newest payload before vs after) ---\n");
+    if (!ta || !tb) { free(ta); free(tb); return; }
+    dg_collect(a, na, ta, &tota, &lta);
+    dg_collect(b, nb, tb, &totb, &ltb);
+    printf("  records: %lu -> %lu, newest timestamp 0x%lX -> 0x%lX\n", (unsigned long)tota, (unsigned long)totb,
+           (unsigned long)lta, (unsigned long)ltb);
+    for (h = 0; h < DG_MAXREC; h++) {
+        DWORD g, tries = 0;
+        unsigned k;
+        const DG_REC *ra = NULL;
+        if (!tb[h].used) continue;
+        g = (tb[h].id * 2654435761UL) % DG_MAXREC;
+        while (ta[g].used && ta[g].id != tb[h].id && tries++ < DG_MAXREC) g = (g + 1) % DG_MAXREC;
+        if (ta[g].used && ta[g].id == tb[h].id) ra = &ta[g];
+        if (!ra) { only_b++; continue; }
+        if (ra->len == tb[h].len && memcmp(ra->p, tb[h].p, ra->len < sizeof(ra->p) ? ra->len : sizeof(ra->p)) == 0)
+            continue;
+        differ++;
+        if (shown < 80 && !(tb[h].id == 0x903DFA || (tb[h].id >= 0x903E10 && tb[h].id < 0x903E20))) {
+            printf("  id %06lX (%lu rec -> %lu): ", (unsigned long)tb[h].id, (unsigned long)ra->count, (unsigned long)tb[h].count);
+            for (k = 0; k < ra->len && k < 16; k++) printf("%02X", ra->p[k]);
+            printf(" -> ");
+            for (k = 0; k < tb[h].len && k < 16; k++) printf("%02X", tb[h].p[k]);
+            printf("\n");
+            shown++;
+        }
+    }
+    printf("  %lu id(s) with a different newest payload, %lu id(s) only in the second log\n",
+           (unsigned long)differ, (unsigned long)only_b);
+    printf("  (the log is a ring: ids that only changed because old records were overwritten show up here too)\n");
+    free(ta); free(tb);
+}
+
+static int cmd_diag_diff(void)
+{
+    static const char *words[] = { "a0", "peripheral_d0", "status_e0", "status_e1", "status_e5", "status_e7",
+                                   "status_e6_03", "record_a4", "record_a8", "status_50", "f4" };
+    const char *A = g_outFile, *B = g_outFile2;
+    DWORD na, nb;
+    UCHAR *a, *b;
+    size_t k;
+    int compared = 0;
+
+    printf("=== DIAG --file/--file2 : compare snapshots '%s' and '%s' ===\n", A, B);
+    a = dg_load(A, "fc", &na); b = dg_load(B, "fc", &nb);
+    if (a && b) { dg_diff_fc(a, na, b, nb); compared++; }
+    free(a); free(b);
+    for (k = 0; k < sizeof(words) / sizeof(words[0]); k++) {
+        a = dg_load(A, words[k], &na); b = dg_load(B, words[k], &nb);
+        if (a && b) { dg_diff_words(words[k], a, na, b, nb); compared++; }
+        free(a); free(b);
+    }
+    if (!compared) {
+        printf("no matching <name>_*.bin pairs found for '%s' and '%s'.\n"
+               "Take two snapshots first: drivekit diag D --more --out before ... diag D --more --out after\n", A, B);
+        return 1;
+    }
+    return 0;
+}
+
 static int cmd_diag(void)
 {
     UCHAR *log, *a0;

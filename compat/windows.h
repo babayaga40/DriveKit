@@ -34,6 +34,10 @@ typedef uintptr_t       ULONG_PTR;
 
 #define ERROR_TIMEOUT 1460
 
+/* ---- Console mode (for ANSI colour output) ---- */
+#define STD_OUTPUT_HANDLE ((DWORD)-11)
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+
 /* ---- SCSI pass-through types (ntddscsi.h subset) ---- */
 #define SCSI_IOCTL_DATA_OUT         0
 #define SCSI_IOCTL_DATA_IN          1
@@ -104,6 +108,9 @@ DWORD  WaitForSingleObject(HANDLE h, DWORD ms);
 DWORD  GetDriveTypeA(LPCSTR root);
 BOOL   SetConsoleCtrlHandler(PHANDLER_ROUTINE fn, BOOL add);
 BOOL   SetConsoleOutputCP(unsigned cp);
+HANDLE GetStdHandle(DWORD nStdHandle);
+BOOL   GetConsoleMode(HANDLE h, DWORD *mode);
+BOOL   SetConsoleMode(HANDLE h, DWORD mode);
 HANDLE FindFirstFileA(LPCSTR pattern, WIN32_FIND_DATAA *fd);
 BOOL   FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd);
 BOOL   FindClose(HANDLE h);

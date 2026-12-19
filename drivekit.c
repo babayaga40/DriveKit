@@ -105,6 +105,7 @@ static int     g_has_f1token = 0;       /* 1 if 0xF1 token was captured */
 static char    g_keydb_path[260] = {0}; /* --keydb: path to user's keydb.cfg */
 static int     g_raw_rip = 0;           /* --raw: skip decryption in ripuhd */
 static int     g_stream_rip = 0;        /* --stream: rip largest .m2ts instead of full ISO */
+static char    g_speedArg[16] = {0};    /* --speed: target for setspeed (standard|2x|4x|6x) */
 static volatile int g_rip_abort = 0;   /* set by Ctrl+C handler during ripuhd; checked between reads */
 
 /* Forward typedef so PIONEER_DRIVE can be used in early functions */
@@ -583,6 +584,133 @@ static int rb_data(UCHAR bufID, DWORD offset,
     if (send_scsi(g_hDrive, cdb, 10, buf, len,
                   SCSI_IOCTL_DATA_IN, senseOut, &status) || status)
         return 1;
+    return 0;
+}
+
+/* =========================================================
+   COMMAND: speedcheck (read-only)
+   Reads the 0xF4 buffer (same READ BUFFER mode=0x02, offset=0,
+   length=0x100 the Pioneer utility itself uses) and decodes
+   byte[2] (pending/selected-but-not-yet-saved) and byte[3]
+   (active/committed) against the read-speed table, confirmed by
+   captures across every option the utility offers:
+     0x00 = Standard mode
+     0x01 = 6x
+     0x02 = 4x
+     0x03 = 2x
+   Every other byte in the 256-byte reply was identical across all
+   four settings in testing, so only these two bytes are decoded.
+   ========================================================= */
+static const char *speed_name(UCHAR v)
+{
+    switch (v) {
+    case 0x00: return "Standard mode";
+    case 0x01: return "6x";
+    case 0x02: return "4x";
+    case 0x03: return "2x";
+    default:   return "unknown";
+    }
+}
+
+static int cmd_speedcheck(void)
+{
+    UCHAR buf[0x100];
+    UCHAR sense[SENSE_SIZE];
+
+    memset(buf, 0, sizeof(buf));
+    if (rb_data(0xF4, 0, buf, sizeof(buf), sense)) {
+        fprintf(stderr, "READ BUFFER (0xF4) failed: sense %02X/%02X/%02X\n",
+                sense[2]&0x0F, sense[12], sense[13]);
+        return 1;
+    }
+
+    printf("Read speed:\n");
+    printf("  Selected (pending) : 0x%02X  (%s)\n", buf[2], speed_name(buf[2]));
+    printf("  Active (committed)  : 0x%02X  (%s)\n", buf[3], speed_name(buf[3]));
+    if (buf[2] != buf[3])
+        printf("  Note: selection not yet saved to the drive.\n");
+    return 0;
+}
+
+/* =========================================================
+   COMMAND: setspeed <standard|2x|4x|6x>
+   Changes the drive's read speed. Reverse-engineered from
+   captures of the Pioneer utility across every option it offers:
+
+     1) SET CD SPEED (0xBB), 12-byte CDB:
+          BB 08 00 00 00 00 00 00 00 00 <0xC0|code> 00
+        The standard Read/Write Speed fields (bytes 2-5) stay 0x0000
+        in every capture -- Pioneer instead encodes the speed in the
+        low nibble of byte 10, which the spec lists as reserved.
+          code: 0x00=Standard mode  0x01=6x  0x02=4x  0x03=2x
+     2) WRITE BUFFER mode=0x02 bufID=0xFA, 256-byte payload
+        "01 80" + 254 zero bytes -- a fixed commit/apply trigger,
+        identical regardless of the speed just selected via (1).
+     3) READ BUFFER mode=0x02 bufID=0xF4 to confirm: byte[3] of the
+        256-byte reply should now match the requested code.
+
+   Confirmed end-to-end against a single capture cycling through all
+   four settings low-to-high, where the 0xBB byte and the resulting
+   0xF4 committed byte matched exactly for every step.
+   ========================================================= */
+static int speed_code_from_name(const char *name)
+{
+    if (!_stricmp(name, "standard")) return 0x00;
+    if (!_stricmp(name, "6x"))       return 0x01;
+    if (!_stricmp(name, "4x"))       return 0x02;
+    if (!_stricmp(name, "2x"))       return 0x03;
+    return -1;
+}
+
+static int cmd_setspeed(const char *speedArg)
+{
+    UCHAR cdb[12];
+    UCHAR sense[SENSE_SIZE];
+    UCHAR commitPayload[0x100];
+    UCHAR buf[0x100];
+    int   status;
+    int   code;
+
+    code = speed_code_from_name(speedArg);
+    if (code < 0) {
+        fprintf(stderr, "setspeed: unknown speed '%s' (use: standard, 2x, 4x, 6x)\n", speedArg);
+        return 1;
+    }
+
+    /* Step 1: SET CD SPEED with the Pioneer-specific code byte */
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0xBB;
+    cdb[1] = 0x08;
+    cdb[10] = (UCHAR)(0xC0 | code);
+    if (send_scsi(g_hDrive, cdb, 12, NULL, 0, SCSI_IOCTL_DATA_OUT, sense, &status) || status) {
+        fprintf(stderr, "SET CD SPEED (0xBB) failed: sense %02X/%02X/%02X\n",
+                sense[2]&0x0F, sense[12], sense[13]);
+        return 1;
+    }
+
+    /* Step 2: WRITE BUFFER 0xFA commit/apply trigger (fixed payload) */
+    memset(commitPayload, 0, sizeof(commitPayload));
+    commitPayload[0] = 0x01;
+    commitPayload[1] = 0x80;
+    if (xf_write_buffer(0x02, 0xFA, 0, commitPayload, sizeof(commitPayload), "speed_commit"))
+        return 1;
+
+    /* Step 3: read back and confirm */
+    memset(buf, 0, sizeof(buf));
+    if (rb_data(0xF4, 0, buf, sizeof(buf), sense)) {
+        fprintf(stderr, "READ BUFFER (0xF4) confirm failed: sense %02X/%02X/%02X\n",
+                sense[2]&0x0F, sense[12], sense[13]);
+        return 1;
+    }
+
+    printf("Requested speed: %s\n", speed_name((UCHAR)code));
+    printf("  Selected (pending) : 0x%02X  (%s)\n", buf[2], speed_name(buf[2]));
+    printf("  Active (committed)  : 0x%02X  (%s)\n", buf[3], speed_name(buf[3]));
+    if (buf[3] != (UCHAR)code) {
+        fprintf(stderr, "  Warning: drive did not confirm the requested speed.\n");
+        return 1;
+    }
+    printf("  OK: speed change confirmed by the drive.\n");
     return 0;
 }
 
@@ -9619,121 +9747,148 @@ static int cmd_probemodes(void)
     return 0;
 }
 
+/* ANSI colour codes for --help output. On Windows these only render once
+   ENABLE_VIRTUAL_TERMINAL_PROCESSING is turned on for stdout (see
+   enable_ansi_colors(), called from main()); Linux terminals interpret
+   them natively with no setup needed. g_colorOn gates all of them so
+   output falls back to plain text if that couldn't be enabled (very old
+   Windows consoles). */
+static int g_colorOn = 0;
+/* drivekit_pcap.h (included near the top of this file) already defines a
+   full ANSI palette (C_RESET, C_BOLD, C_DIM, C_HDR, C_YELLOW, C_BRED, ...)
+   for its own always-on use. Reuse those literal codes here instead of
+   picking new ones, but wrap them so they can be switched off at runtime
+   (HC_ prefix = "help colour", to avoid clashing with the C_* names). */
+#define HCLR(code) (g_colorOn ? code : "")
+#define HC_RESET   HCLR(C_RESET)
+#define HC_BOLD    HCLR(C_BOLD)
+#define HC_TITLE   HCLR(C_BMAGENTA)   /* bold magenta - banner title */
+#define HC_DIM     HCLR(C_DIM)        /* dim - credits, examples, fine print */
+#define HC_HDR     HCLR(C_HDR)        /* bold cyan - section headers */
+#define HC_CMD     HCLR(C_YELLOW)     /* yellow - command names */
+#define HC_FLAG    HCLR(C_CYAN)       /* cyan - --option names */
+#define HC_OK      HCLR(C_GREEN)      /* green - read-only / no-write reassurance */
+#define HC_WARN    HCLR(C_BRED)       /* bold red - deprecated/do-not-use */
+#define HC_DANGER  HCLR(C_BRED)       /* bold red - commands that actually write firmware */
+
 static void print_help(void)
 {
-    printf("DriveKit v2.0 - Optical Drive Research Toolkit\n");
-    printf("by cPix / Razor 1911 (c) 2026\n");
-    printf("================================================\n\n");
-    printf("Usage:\n");
+    printf("%sDriveKit v2.0 - Optical Drive Research Toolkit%s\n", HC_TITLE, HC_RESET);
+    printf("%sby cPix / Razor 1911 (c) 2026%s\n", HC_DIM, HC_RESET);
+    printf("%s================================================%s\n\n", HC_DIM, HC_RESET);
+    printf("%sUsage:%s\n", HC_HDR, HC_RESET);
     printf("  drivekit <command> <drive_letter> [options]\n\n");
-    printf("Identification:\n");
-    printf("  info          Full drive information with serial decode\n");
-    printf("  inquiry       Read drive vendor/model/firmware (alias: info)\n");
-    printf("  discinfo      Read and parse BD/DVD disc information\n");
-    printf("  uhdcheck      Check if drive is LibreDrive-enabled for UHD reading\n");
+    printf("%sIdentification:%s\n", HC_HDR, HC_RESET);
+    printf("  %sinfo%s          Full drive information with serial decode\n", HC_CMD, HC_RESET);
+    printf("  %sinquiry%s       Read drive vendor/model/firmware (alias: info)\n", HC_CMD, HC_RESET);
+    printf("  %sdiscinfo%s      Read and parse BD/DVD disc information\n", HC_CMD, HC_RESET);
+    printf("  %suhdcheck%s      Check if drive is LibreDrive-enabled for UHD reading\n", HC_CMD, HC_RESET);
     printf("                  Tests READ BUFFER 0x77 handshake + AACS version\n");
-    printf("  uhdinfo       Show UHD disc metadata: disc hash, AACS version, MKB\n");
+    printf("  %suhdinfo%s       Show UHD disc metadata: disc hash, AACS version, MKB\n", HC_CMD, HC_RESET);
     printf("                  --keydb keydb.cfg look up VUK in keydb\n");
-    printf("  ripuhd        Rip UHD Blu-ray to ISO file (requires LibreDrive active)\n");
+    printf("  %sripuhd%s        Rip UHD Blu-ray to ISO file (requires LibreDrive active)\n", HC_CMD, HC_RESET);
     printf("                  --file2 out.iso   output file (required)\n");
     printf("                  --keydb keydb.cfg keydb for decryption (optional)\n");
     printf("                  --raw             rip raw encrypted sectors (no decryption)\n");
     printf("                  --force           skip LibreDrive check\n");;
-    printf("  modelcheck    Pioneer model lookup and internal model string\n");
-    printf("  keycheck      Show unlock key for connected drive\n");
-    printf("  checkcompat   Check drive against compatibility.json\n");
-    printf("  report        Read-only drive summary to paste into posts (--out file, --serial, --uhd, --no-uhd)\n");
-    printf("  diag          Read-only diagnostics: 0xFC diagnostic log + 0xA0 parameter words (--out base, --more)\n");
-    printf("  f4scan        Read-only survey of the 0xF4 NAND buffer, or analyse a saved dump (--file dump.bin [--file2 other.bin])\n");
-    printf("  probevendor   Probe vendor opcodes 0xC0-0xFF\n");
-    printf("  probef0       Probe READ BUFFER IDs 0xF0-0xFF (dumps all buffers incl 0xF1)\n");
-    printf("  probeb0       Read/decode RS8801 buffer 0xB0\n");
-    printf("  rawdump       Raw READ BUFFER dump (--bufid 0xxx)\n");
-    printf("  dumpfw        Read/scan Pioneer 5A/2A firmware window (does not unlock)\n\n");
-    printf("Flashing:\n");
-    printf("  unlock        Pioneer service mode unlock (auto session token)\n");
-    printf("  hwdump        Enable 0xB0 dump on both pre/post-cutoff drives\n");
+    printf("  %smodelcheck%s    Pioneer model lookup and internal model string\n", HC_CMD, HC_RESET);
+    printf("  %skeycheck%s      Show unlock key for connected drive\n", HC_CMD, HC_RESET);
+    printf("  %scheckcompat%s   Check drive against compatibility.json\n", HC_CMD, HC_RESET);
+    printf("  %sreport%s        %sRead-only%s drive summary to paste into posts (--out file, --serial, --uhd, --no-uhd)\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
+    printf("  %sspeedcheck%s    %sRead-only%s: show selected/active read speed (Standard, 2x, 4x, 6x)\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
+    printf("  %ssetspeed%s      Change read speed: --speed standard|2x|4x|6x (no flash writes)\n", HC_CMD, HC_RESET);
+    printf("  %sdiag%s          %sRead-only%s diagnostics: 0xFC diagnostic log + 0xA0 parameter words (--out base, --more)\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
+    printf("                  diag --file before --file2 after   compare two saved snapshots (offline)\n");
+    printf("  %sf4scan%s        %sRead-only%s survey of the 0xF4 NAND buffer, or analyse a saved dump (--file dump.bin [--file2 other.bin])\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
+    printf("  %sprobevendor%s   Probe vendor opcodes 0xC0-0xFF\n", HC_CMD, HC_RESET);
+    printf("  %sprobef0%s       Probe READ BUFFER IDs 0xF0-0xFF (dumps all buffers incl 0xF1)\n", HC_CMD, HC_RESET);
+    printf("  %sprobeb0%s       Read/decode RS8801 buffer 0xB0\n", HC_CMD, HC_RESET);
+    printf("  %srawdump%s       Raw READ BUFFER dump (--bufid 0xxx)\n", HC_CMD, HC_RESET);
+    printf("  %sdumpfw%s        Read/scan Pioneer 5A/2A firmware window (does not unlock)\n\n", HC_CMD, HC_RESET);
+    printf("%sFlashing:%s\n", HC_HDR, HC_RESET);
+    printf("  %sunlock%s        Pioneer service mode unlock (auto session token)\n", HC_CMD, HC_RESET);
+    printf("  %shwdump%s        Enable 0xB0 dump on both pre/post-cutoff drives\n", HC_CMD, HC_RESET);
     printf("                  Dumps H8S/2600 kernel code to hwdump_b0.bin\n");
-    printf("  flash         Flash firmware (all eras/families, auto-detects protocol)\n");
+    printf("  %sflash%s         Flash firmware (all eras/families, auto-detects protocol)\n", HC_DANGER, HC_RESET);
     printf("                  --file kernel.bin --file2 normal.bin [--key 0xKEY]\n");
     printf("                  [--nounlock]  skip unlock (drive already in kernel mode)\n");
-    printf("  flashfw       Recovery flash for kernel-mode drives (use 'flash' instead)\n");
-    printf("  flashinfo     Show flash-relevant drive info (model string, key, platform)\n");
-    printf("  xordiff       XOR two encrypted firmware files to find version bytes\n");
+    printf("  %sflashfw%s       Recovery flash for kernel-mode drives (use 'flash' instead)\n", HC_DANGER, HC_RESET);
+    printf("  %sflashinfo%s     Show flash-relevant drive info (model string, key, platform)\n", HC_CMD, HC_RESET);
+    printf("  %sxordiff%s       XOR two encrypted firmware files to find version bytes\n", HC_CMD, HC_RESET);
     printf("                  --file fw_new.bin --file2 fw_old.bin\n");
-    printf("  patchfw       Patch firmware header to spoof version for downgrade\n");
-    printf("  decryptkernel Decode KernelFront cipher; --patch applies gen-marker fix\n");
+    printf("  %spatchfw%s       Patch firmware header to spoof version for downgrade\n", HC_CMD, HC_RESET);
+    printf("  %sdecryptkernel%s Decode KernelFront cipher; --patch applies gen-marker fix\n", HC_CMD, HC_RESET);
     printf("                  --file kernel.100 [--patch] [--file2 out.bin]\n");
-    printf("  decodenormal  Decrypt normal firmware envelope; reports UHD capability\n");
-    printf("  decodemicrocode  Decode LibreDrive LOG SELECT microcode blobs (H8S/2600)\n");
+    printf("  %sdecodenormal%s  Decrypt normal firmware envelope; reports UHD capability\n", HC_CMD, HC_RESET);
+    printf("  %sdecodemicrocode%s  Decode LibreDrive LOG SELECT microcode blobs (H8S/2600)\n", HC_CMD, HC_RESET);
     printf("                  Dumps LS1/LS2 binary + annotated H8S disassembly\n");
     printf("                  --file2 <dir>  output directory (default: current dir)\n");
-    printf("  scankey       Extract unlock key from a decoded Normal firmware body\n");
-    printf("  b0probe       Quick 0xB0 access probe — tests pre/post-cutoff and address layout\n");
-    printf("  b0key         Live key extractor — scans key-handler region from 0xB0 stream\n");
+    printf("  %sscankey%s       Extract unlock key from a decoded Normal firmware body\n", HC_CMD, HC_RESET);
+    printf("  %sb0probe%s       Quick 0xB0 access probe — tests pre/post-cutoff and address layout\n", HC_CMD, HC_RESET);
+    printf("  %sb0key%s         Live key extractor — scans key-handler region from 0xB0 stream\n", HC_CMD, HC_RESET);
     printf("                  Auto-detects pre/post-cutoff; cross-checks key table\n");
-    printf("  b0scankey     Live key extraction — streams Normal from 0xB0, full drive ID card\n");
-    printf("  b0dumpfw      Extract Kernel + Normal firmware from live 0xB0 stream\n");
+    printf("  %sb0scankey%s     Live key extraction — streams Normal from 0xB0, full drive ID card\n", HC_CMD, HC_RESET);
+    printf("  %sb0dumpfw%s      Extract Kernel + Normal firmware from live 0xB0 stream\n", HC_CMD, HC_RESET);
     printf("                  Outputs: pioneer_<model>_<kernID>_<platID>_<fwrev>_{kernel,normal,raw}.bin\n");
-    printf("  diagdump      Dump Renesas H8S/2600 diagnostic RAM region (0x0D00..0x0DFF)\n");
+    printf("  %sdiagdump%s      Dump Renesas H8S/2600 diagnostic RAM region (0x0D00..0x0DFF)\n", HC_CMD, HC_RESET);
     printf("                  --key N  start address (hex); useful for LibreDrive state inspection\n");
-    printf("  livedump      Stream live H8S/2600 on-chip RAM via READ BUFFER\n");
+    printf("  %slivedump%s      Stream live H8S/2600 on-chip RAM via READ BUFFER\n", HC_CMD, HC_RESET);
     printf("                  --file <out.bin>  output filename (default: livedump_<kernID>.bin)\n");
-    printf("  rbprobe       Probe READ BUFFER IDs and report accessible windows\n");
-    printf("  setprobe      Probe SET commands for accessible drive state registers\n");
-    printf("  e5test        Test Engineering Mode flag (READ BUFFER 0xE5)\n");
-    printf("  kernellimbo   Enter kernel limbo mode via Engineering Mode sequence\n");
-    printf("  kernelmode    Enter/exit kernel mode (alias sequence)\n");
-    printf("  family        Hardware family fingerprint from normal firmware envelope\n");
+    printf("  %srbprobe%s       Probe READ BUFFER IDs and report accessible windows\n", HC_CMD, HC_RESET);
+    printf("  %ssetprobe%s      Probe SET commands for accessible drive state registers\n", HC_CMD, HC_RESET);
+    printf("  %se5test%s        Test Engineering Mode flag (READ BUFFER 0xE5)\n", HC_CMD, HC_RESET);
+    printf("  %skernellimbo%s   Enter kernel limbo mode via Engineering Mode sequence\n", HC_CMD, HC_RESET);
+    printf("  %skernelmode%s    Enter/exit kernel mode (alias sequence)\n", HC_CMD, HC_RESET);
+    printf("  %sfamily%s        Hardware family fingerprint from normal firmware envelope\n", HC_CMD, HC_RESET);
     printf("                  --file normal.bin [--file2 other_normal.bin]\n");
     printf("                  Decrypts envelope(s), prints family hash + UHD capability\n");
     printf("                  With two files: prints MATCH/MISMATCH compatibility verdict\n");
-    printf("  encryptkernel Re-encrypt a patched decoded kernel body back to .100\n");
+    printf("  %sencryptkernel%s Re-encrypt a patched decoded kernel body back to .100\n", HC_CMD, HC_RESET);
     printf("                  --file decoded.bin --file2 original.100 [--file3 out.100]\n");
-    printf("  autoflash     Auto-detect and flash from firmware\\ folder\n");
-    printf("  resetnormal   Attempt to exit kernel/service mode\n");
-    printf("  triggerkernel Trigger kernel mode via READ BUFFER 0xB0\n");
-    printf("  brutekey      Try all known Pioneer unlock keys\n");
-    printf("  sendcdb       Send raw SCSI CDB to drive\n\n");
-    printf("Offline capture analysis (no drive letter required):\n");
-    printf("  --pcapbrowse <capture.pcapng> [--opcode <hex>]\n");
-    printf("  --pcapanalyze <capture.pcapng> [--opcode <hex>] [--detail]\n");
+    printf("  autoflash     %sDO NOT USE - no longer works, kept for reference. Use 'flash' instead%s\n", HC_WARN, HC_RESET);
+    printf("  %sresetnormal%s   Attempt to exit kernel/service mode\n", HC_CMD, HC_RESET);
+    printf("  %striggerkernel%s Trigger kernel mode via READ BUFFER 0xB0\n", HC_CMD, HC_RESET);
+    printf("  %sbrutekey%s      Try all known Pioneer unlock keys\n", HC_CMD, HC_RESET);
+    printf("  %ssendcdb%s       Send raw SCSI CDB to drive\n\n", HC_CMD, HC_RESET);
+    printf("%sOffline capture analysis (no drive letter required):%s\n", HC_HDR, HC_RESET);
+    printf("  %s--pcapbrowse%s <capture.pcapng> [--opcode <hex>]\n", HC_CMD, HC_RESET);
+    printf("  %s--pcapanalyze%s <capture.pcapng> [--opcode <hex>] [--detail]\n", HC_CMD, HC_RESET);
     printf("       --help   Show capture analysis options\n\n");
-    printf("Offline firmware analysis (no drive letter required):\n");
-    printf("  --makeasm <firmware.bin> [options]  Export strict ASM and review reports\n");
+    printf("%sOffline firmware analysis (no drive letter required):%s\n", HC_HDR, HC_RESET);
+    printf("  %s--makeasm%s <firmware.bin> [options]  Export strict ASM and review reports\n", HC_CMD, HC_RESET);
     printf("       --out <file.asm>   Strict ASM output (default FUNCTIONS_LABELED.asm)\n");
     printf("       --no-editor        Generate reports without opening the editor\n");
     printf("       --review-editor    Open dynamic sub_/loc_ review listing in editor\n");
     printf("       --help             Show detailed --makeasm options\n");
-    printf("  --editor <file.asm> [--firmware <firmware.bin>]\n");
+    printf("  %s--editor%s <file.asm> [--firmware <firmware.bin>]\n", HC_CMD, HC_RESET);
     printf("                       Open an existing ASM listing in embedded editor\n");
     printf("       --help             Show detailed --editor options\n");
-    printf("  disasm --file <firmware.bin> [--base <address>] [--out <file>]\n");
+    printf("  %sdisasm%s --file <firmware.bin> [--base <address>] [--out <file>]\n", HC_CMD, HC_RESET);
     printf("                       Low-level H8S disassembly and optional audits\n");
     printf("\n");
-    printf("Other:\n");
-    printf("  about         About DriveKit and credits\n\n");
-    printf("Options:\n");
-    printf("  --file  name        Kernel firmware file\n");
-    printf("  --file2 name        Normal firmware file\n");
-    printf("  --file3 name        Second normal firmware pass (post-cutoff drives)\n");
-    printf("  --bufid 0xF4        Buffer ID for rawdump (default 0xF4)\n");
-    printf("  --force             Skip compatibility checks\n");
-    printf("  --enableversion     Bypass era mismatch guard (research only — expect 04/4C/02)\n");
-    printf("  --nounlock          Skip unlock step\n");
-    printf("  --key 0x5CF2E094    Override unlock key\n");
-    printf("  --patch             Apply generation marker patch (decryptkernel)\n\n");
-    printf("Examples:\n");
-    printf("  drivekit info G\n");
-    printf("  drivekit unlock G\n");
-    printf("  drivekit flash G --file S9330360.102 --file2 S9330361.101 --patch --nounlock\n");
-    printf("  drivekit rawdump G --bufid 0xB0\n");
-    printf("  drivekit dumpfw G --file firmware_dump.bin\n");
-    printf("  drivekit sendcdb G 3B 05 FF 00 00 00 00 01 00 00\n");
-    printf("  drivekit --makeasm normal.bin --review-editor\n");
-    printf("  drivekit --makeasm normal.bin --no-editor --out strict.asm\n");
-    printf("  drivekit --editor PASS90_LOCATIONS_REVIEW.asm --firmware normal.bin\n\n");
-    printf("Note: Always eject disc before unlock/flash. Run as Administrator.\n");
+    printf("%sOther:%s\n", HC_HDR, HC_RESET);
+    printf("  %sabout%s         About DriveKit and credits\n\n", HC_CMD, HC_RESET);
+    printf("%sOptions:%s\n", HC_HDR, HC_RESET);
+    printf("  %s--file  name%s        Kernel firmware file\n", HC_FLAG, HC_RESET);
+    printf("  %s--file2 name%s        Normal firmware file\n", HC_FLAG, HC_RESET);
+    printf("  %s--file3 name%s        Second normal firmware pass (post-cutoff drives)\n", HC_FLAG, HC_RESET);
+    printf("  %s--bufid 0xF4%s        Buffer ID for rawdump (default 0xF4)\n", HC_FLAG, HC_RESET);
+    printf("  %s--force%s             Skip compatibility checks\n", HC_FLAG, HC_RESET);
+    printf("  %s--enableversion%s     Bypass era mismatch guard (research only — expect 04/4C/02)\n", HC_FLAG, HC_RESET);
+    printf("  %s--nounlock%s          Skip unlock step\n", HC_FLAG, HC_RESET);
+    printf("  %s--key 0x5CF2E094%s    Override unlock key\n", HC_FLAG, HC_RESET);
+    printf("  %s--patch%s             Apply generation marker patch (decryptkernel)\n\n", HC_FLAG, HC_RESET);
+    printf("%sExamples:%s\n", HC_HDR, HC_RESET);
+    printf("%s  drivekit info G%s\n", HC_DIM, HC_RESET);
+    printf("%s  drivekit unlock G%s\n", HC_DIM, HC_RESET);
+    printf("%s  drivekit flash G --file S9330360.102 --file2 S9330361.101 --patch --nounlock%s\n", HC_DIM, HC_RESET);
+    printf("%s  drivekit rawdump G --bufid 0xB0%s\n", HC_DIM, HC_RESET);
+    printf("%s  drivekit dumpfw G --file firmware_dump.bin%s\n", HC_DIM, HC_RESET);
+    printf("%s  drivekit sendcdb G 3B 05 FF 00 00 00 00 01 00 00%s\n", HC_DIM, HC_RESET);
+    printf("%s  drivekit --makeasm normal.bin --review-editor%s\n", HC_DIM, HC_RESET);
+    printf("%s  drivekit --makeasm normal.bin --no-editor --out strict.asm%s\n", HC_DIM, HC_RESET);
+    printf("%s  drivekit --editor PASS90_LOCATIONS_REVIEW.asm --firmware normal.bin%s\n\n", HC_DIM, HC_RESET);
+    printf("%sNote: Always eject disc before unlock/flash. Run as Administrator.%s\n", HC_WARN, HC_RESET);
 }
 
 /* FW153 candidate structure for autoflash */
@@ -11599,6 +11754,20 @@ static int dk_pcap_command(int argc, char **argv)
 #include "drivekit_diag.h"     /* diag command (read-only 0xFC log + 0xA0 parameters) */
 #include "drivekit_f4.h"       /* f4scan command (read-only 0xF4 survey / offline analysis) */
 
+/* Turn on ANSI escape-code interpretation for --help's colours.
+   Linux terminals already do this; on Windows it has to be requested
+   per-console via SetConsoleMode (Windows 10+). Sets g_colorOn so
+   print_help() knows whether it's safe to emit escape codes. */
+static void enable_ansi_colors(void)
+{
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD  mode = 0;
+    if (hOut != INVALID_HANDLE_VALUE && GetConsoleMode(hOut, &mode)) {
+        SetConsoleMode(hOut, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
+    g_colorOn = 1;
+}
+
 int main(int argc, char *argv[])
 {
     int    ret = 0;
@@ -11606,6 +11775,7 @@ int main(int argc, char *argv[])
     char  *drv = NULL;
 
     SetConsoleOutputCP(65001); /* UTF-8 output */
+    enable_ansi_colors();
     setvbuf(stdout, NULL, _IONBF, 0); /* never buffer - so if a SCSI
         call hangs, whatever was already printed is actually visible
         on screen instead of sitting in a buffer */
@@ -11617,6 +11787,9 @@ int main(int argc, char *argv[])
     if (argc < 2) { print_help(); return 0; }
 
     cmd = argv[1];
+    if (!strcmp(cmd,"--help") || !strcmp(cmd,"-h") || !strcmp(cmd,"help")) {
+        print_help(); return 0;
+    }
     if (!strcmp(cmd,"drivekit") || !strcmp(cmd,"drivekit.exe")) {
         fprintf(stderr,"Duplicate executable name. Use drivekit --pcapanalyze ...\n");
         return 2;
@@ -11670,6 +11843,8 @@ int main(int argc, char *argv[])
             g_raw_rip = 1;
         } else if (strcmp(argv[i], "--stream") == 0) {
             g_stream_rip = 1;
+        } else if (strcmp(argv[i], "--speed") == 0 && i+1 < argc) {
+            strncpy(g_speedArg, argv[++i], sizeof(g_speedArg)-1);
         } else if (strcmp(argv[i], "--nounlock") == 0) {
             g_nounlock = 1;
         } else if (strcmp(argv[i], "--postcutoff") == 0) {
@@ -11692,6 +11867,7 @@ int main(int argc, char *argv[])
     } /* end arg parse block */
 
     /* File-only commands need no drive, no banner, no prompts — dispatch immediately */
+    if (strcmp(cmd, "diag") == 0 && g_outFile[0] && g_outFile2[0]) return cmd_diag_diff();   /* offline snapshot compare */
     if (strcmp(cmd, "f4scan") == 0 && g_outFile[0]) return cmd_f4scan();   /* offline analysis of a saved dump */
     if (strcmp(cmd, "xordiff")       == 0) return cmd_xordiff();
     if (strcmp(cmd, "patchfw")       == 0) return cmd_patchfw();
@@ -11902,6 +12078,8 @@ int main(int argc, char *argv[])
         strcmp(cmd, "report")      != 0 &&
         strcmp(cmd, "diag")        != 0 &&
         strcmp(cmd, "f4scan")      != 0 &&
+        strcmp(cmd, "speedcheck")  != 0 &&
+        strcmp(cmd, "setspeed")    != 0 &&
         strcmp(cmd, "unlock")      != 0 &&
         strcmp(cmd, "brutekey")    != 0)
         print_drive_info(g_hDrive, g_drivePath);
@@ -11909,6 +12087,15 @@ int main(int argc, char *argv[])
     if      (strcmp(cmd, "inquiry")     == 0) ret = cmd_inquiry();
     else if (strcmp(cmd, "info")        == 0) ret = cmd_inquiry();
     else if (strcmp(cmd, "report")      == 0) ret = cmd_report();
+    else if (strcmp(cmd, "speedcheck")  == 0) ret = cmd_speedcheck();
+    else if (strcmp(cmd, "setspeed")    == 0) {
+        if (!g_speedArg[0]) {
+            fprintf(stderr, "setspeed: missing --speed <standard|2x|4x|6x>\n");
+            ret = 1;
+        } else {
+            ret = cmd_setspeed(g_speedArg);
+        }
+    }
     else if (strcmp(cmd, "diag")        == 0) ret = cmd_diag();
     else if (strcmp(cmd, "f4scan")      == 0) ret = cmd_f4scan();
     else if (strcmp(cmd, "driveinfo")  == 0) ret = cmd_driveinfo2();

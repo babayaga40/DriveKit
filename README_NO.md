@@ -325,6 +325,9 @@ drivekit <command> <drive_letter> [options]
 | `probevendor` | Undersøk produsentspesifikke kommandoer `0xC0–0xFF` |
 | `rawdump` | Les ut rådata med `READ BUFFER` |
 | `checkcompat` | Kontroller kompatibilitet for crossflash |
+| `report` | Skrivebeskyttet, lim-inn-klar stasjonsoppsummering: modell, fastvare, plattform, kjerne-ID, sperreperiode, opplåsingsnøkkel (og om nøkkeltabellen har en rad for den). Serienummeret maskeres med mindre `--serial` brukes; `--out file` lagrer den også. Rapporterer også om stasjonens live Normal-fastvare inneholder UHD-signaturen (skrivebeskyttet 0xB0-tilgang, samme metode som `b0scankey`; `--no-uhd` hopper over dette, `--uhd` tvinger det). Ingen flash-skriving |
+| `speedcheck` | Skrivebeskyttet: leser `0xF4`-bufferet (`READ BUFFER` modus `0x02`, offset 0, lengde `0x100`) og tolker valgt (ventende) og aktiv (lagret) lesehastighet — Standard, 2x, 4x eller 6x, etter Pioneer-verktøyets egen lagringsflyt. Melder fra hvis et valg er gjort men ikke lagret til stasjonen ennå |
+| `setspeed` | Endrer stasjonens lesehastighet: `--speed standard\|2x\|4x\|6x`. Sender `SET CD SPEED` (`0xBB`) med hastighetskoden i en Pioneer-spesifikk byte, lagrer den på samme måte som verktøyet gjør (`WRITE BUFFER` til `0xFA`), og leser deretter tilbake `0xF4` for å bekrefte at endringen ble tatt i bruk. Ingen flash-skriving |
 | `sendcdb` | Send en rå SCSI-CDB-kommando |
 | `resetnormal` | Forsøk å forlate kjerne-/servicemodus |
 | `hwdump` | Hent H8S/2600-kjernen fra RAM via `0xB0`; fungerer både før og etter sperredatoen |

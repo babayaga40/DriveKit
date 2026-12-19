@@ -132,6 +132,7 @@ static const char *dkpc_op_color(unsigned op)
     case 0xbb:                       return C_BYELLOW;
     case 0xac:                       return C_CYAN;
     case 0x00: case 0x4a:            return C_DIM;
+    case 0x1b:                       return C_YELLOW;
     default:                         return C_WHITE;
     }
 }
@@ -140,6 +141,7 @@ static const char *dkpc_name(unsigned op)
 {
     switch (op) {
     case 0x00: return "TEST UNIT READY";
+    case 0x1b: return "START STOP UNIT";
     case 0x03: return "REQUEST SENSE";
     case 0x12: return "INQUIRY";
     case 0x25: return "READ CAPACITY";
@@ -197,47 +199,246 @@ static const char *dkpc_sk_color(unsigned sk)
     }
 }
 
+/* ASC/ASCQ table -- the complete, official MMC-5 Annex F.10 "Drive Sense
+ * Key, ASC and ASCQ Assignments" table, confirmed against the T10 MMC-5
+ * draft. Supersedes the earlier partial version built from Annex F.1-F.3
+ * (a few entries there used slightly different wording than the
+ * authoritative F.10 table, e.g. 0x2200 is "ILLEGAL FUNCTION" not
+ * "INVALID FUNCTION", and 0x6f05 is "LOGICAL UNIT REGION MUST BE
+ * PERMANENT..." not "DRIVE REGION..."; this table uses the F.10 wording
+ * throughout). ASC values with a variable ASCQ (0x40 "DIAGNOSTIC FAILURE
+ * ON COMPONENT nn", 0x4D "TAGGED OVERLAPPED COMMANDS (nn = queue tag)")
+ * are handled as ASC-only fallbacks below. */
 static const char *dkpc_asc(unsigned asc, unsigned ascq)
 {
     switch ((asc << 8) | ascq) {
-    case 0x0000: return "NO ADDITIONAL SENSE";
-    case 0x0400: return "NOT READY - CAUSE NOT REPORTABLE";
-    case 0x0401: return "NOT READY - IN PROGRESS OF BECOMING READY";
-    case 0x0402: return "NOT READY - INITIALIZING COMMAND REQUIRED";
-    case 0x0403: return "NOT READY - MANUAL INTERVENTION REQUIRED";
+    case 0x0000: return "NO ADDITIONAL SENSE INFORMATION";
+    case 0x0006: return "I/O PROCESS TERMINATED";
+    case 0x0016: return "OPERATION IN PROGRESS";
+    case 0x0017: return "CLEANING REQUESTED";
+    case 0x0200: return "NO SEEK COMPLETE";
+    case 0x0400: return "LOGICAL UNIT NOT READY, CAUSE NOT REPORTABLE";
+    case 0x0401: return "LOGICAL UNIT IS IN PROCESS OF BECOMING READY";
+    case 0x0402: return "LOGICAL UNIT NOT READY, INITIALIZING CMD. REQUIRED";
+    case 0x0403: return "LOGICAL UNIT NOT READY, MANUAL INTERVENTION REQUIRED";
+    case 0x0404: return "LOGICAL UNIT NOT READY, FORMAT IN PROGRESS";
+    case 0x0407: return "LOGICAL UNIT NOT READY, OPERATION IN PROGRESS";
+    case 0x0408: return "LOGICAL UNIT NOT READY, LONG WRITE IN PROGRESS";
+    case 0x0409: return "LOGICAL UNIT NOT READY, SELF-TEST IN PROGRESS";
+    case 0x0500: return "LOGICAL UNIT DOES NOT RESPOND TO SELECTION";
+    case 0x0600: return "NO REFERENCE POSITION FOUND";
+    case 0x0800: return "LOGICAL UNIT COMMUNICATION FAILURE";
+    case 0x0801: return "LOGICAL UNIT COMMUNICATION TIMEOUT";
+    case 0x0802: return "LOGICAL UNIT COMMUNICATION PARITY ERROR";
+    case 0x0803: return "LOGICAL UNIT COMMUNICATION CRC ERROR (ULTRA-DMA/32)";
     case 0x0900: return "TRACK FOLLOWING ERROR";
+    case 0x0901: return "TRACKING SERVO FAILURE";
+    case 0x0902: return "FOCUS SERVO FAILURE";
+    case 0x0903: return "SPINDLE SERVO FAILURE";
+    case 0x0904: return "HEAD SELECT FAULT";
+    case 0x0a00: return "ERROR LOG OVERFLOW";
+    case 0x0b00: return "WARNING";
+    case 0x0b01: return "WARNING - SPECIFIED TEMPERATURE EXCEEDED";
+    case 0x0b02: return "WARNING - ENCLOSURE DEGRADED";
+    case 0x0b03: return "WARNING - BACKGROUND SELF-TEST FAILED";
+    case 0x0b04: return "WARNING - BACKGROUND PRE-SCAN DETECTED MEDIUM ERROR";
+    case 0x0b05: return "WARNING - BACKGROUND MEDIUM SCAN DETECTED MEDIUM ERROR";
+    case 0x0c00: return "WRITE ERROR";
+    case 0x0c01: return "WRITE ERROR - RECOVERED WITH AUTO-REALLOCATION";
+    case 0x0c02: return "WRITE ERROR - AUTO-REALLOCATION FAILED";
+    case 0x0c03: return "WRITE ERROR - RECOMMEND REASSIGNMENT";
+    case 0x0c07: return "WRITE ERROR - RECOVERY NEEDED";
+    case 0x0c08: return "WRITE ERROR - RECOVERY FAILED";
+    case 0x0c09: return "WRITE ERROR - LOSS OF STREAMING";
+    case 0x0c0a: return "WRITE ERROR - PADDING BLOCKS ADDED";
+    case 0x0c0f: return "DEFECTS IN ERROR WINDOW";
     case 0x1100: return "UNRECOVERED READ ERROR";
+    case 0x1101: return "READ RETRIES EXHAUSTED";
+    case 0x1102: return "ERROR TOO LONG TO CORRECT";
+    case 0x1105: return "L-EC UNCORRECTABLE ERROR";
     case 0x1106: return "CIRC UNRECOVERED ERROR";
+    case 0x110f: return "ERROR READING UPC/EAN NUMBER";
+    case 0x1110: return "ERROR READING ISRC NUMBER";
+    case 0x1111: return "READ ERROR - LOSS OF STREAMING";
+    case 0x1500: return "RANDOM POSITIONING ERROR";
+    case 0x1501: return "MECHANICAL POSITIONING ERROR";
+    case 0x1502: return "POSITIONING ERROR DETECTED BY READ OF MEDIUM";
+    case 0x1700: return "RECOVERED DATA WITH NO ERROR CORRECTION APPLIED";
+    case 0x1701: return "RECOVERED DATA WITH RETRIES";
+    case 0x1702: return "RECOVERED DATA WITH POSITIVE HEAD OFFSET";
+    case 0x1703: return "RECOVERED DATA WITH NEGATIVE HEAD OFFSET";
+    case 0x1704: return "RECOVERED DATA WITH RETRIES AND/OR CIRC APPLIED";
+    case 0x1705: return "RECOVERED DATA USING PREVIOUS SECTOR ID";
+    case 0x1707: return "RECOVERED DATA WITHOUT ECC - RECOMMEND REASSIGNMENT";
+    case 0x1708: return "RECOVERED DATA WITHOUT ECC - RECOMMEND REWRITE";
+    case 0x1709: return "RECOVERED DATA WITHOUT ECC - DATA REWRITTEN";
+    case 0x1800: return "RECOVERED DATA WITH ERROR CORRECTION APPLIED";
+    case 0x1801: return "RECOVERED DATA WITH ERROR CORR. & RETRIES APPLIED";
+    case 0x1802: return "RECOVERED DATA - DATA AUTO-REALLOCATED";
+    case 0x1803: return "RECOVERED DATA WITH CIRC";
+    case 0x1804: return "RECOVERED DATA WITH L-EC";
+    case 0x1805: return "RECOVERED DATA - RECOMMEND REASSIGNMENT";
+    case 0x1806: return "RECOVERED DATA - RECOMMEND REWRITE";
+    case 0x1808: return "RECOVERED DATA WITH LINKING";
     case 0x1a00: return "PARAMETER LIST LENGTH ERROR";
+    case 0x1b00: return "SYNCHRONOUS DATA TRANSFER ERROR";
+    case 0x1d00: return "MISCOMPARE DURING VERIFY OPERATION";
     case 0x2000: return "INVALID COMMAND OPERATION CODE";
     case 0x2100: return "LOGICAL BLOCK ADDRESS OUT OF RANGE";
+    case 0x2101: return "INVALID ELEMENT ADDRESS";
+    case 0x2102: return "INVALID ADDRESS FOR WRITE";
+    case 0x2103: return "INVALID WRITE CROSSING LAYER JUMP";
+    case 0x2200: return "ILLEGAL FUNCTION";
     case 0x2400: return "INVALID FIELD IN CDB";
     case 0x2500: return "LOGICAL UNIT NOT SUPPORTED";
     case 0x2600: return "INVALID FIELD IN PARAMETER LIST";
+    case 0x2601: return "PARAMETER NOT SUPPORTED";
+    case 0x2602: return "PARAMETER VALUE INVALID";
+    case 0x2603: return "THRESHOLD PARAMETERS NOT SUPPORTED";
+    case 0x2604: return "INVALID RELEASE OF PERSISTENT RESERVATION";
     case 0x2700: return "WRITE PROTECTED";
-    case 0x2800: return "NOT READY TO READY CHANGE / MEDIUM MAY HAVE CHANGED";
-    case 0x2900: return "POWER ON / RESET / BUS DEVICE RESET";
+    case 0x2701: return "HARDWARE WRITE PROTECTED";
+    case 0x2702: return "LOGICAL UNIT SOFTWARE WRITE PROTECTED";
+    case 0x2703: return "ASSOCIATED WRITE PROTECT";
+    case 0x2704: return "PERSISTENT WRITE PROTECT";
+    case 0x2705: return "PERMANENT WRITE PROTECT";
+    case 0x2706: return "CONDITIONAL WRITE PROTECT";
+    case 0x2800: return "NOT READY TO READY CHANGE, MEDIUM MAY HAVE CHANGED";
+    case 0x2801: return "IMPORT OR EXPORT ELEMENT ACCESSED";
+    case 0x2802: return "FORMAT-LAYER MAY HAVE CHANGED";
+    case 0x2900: return "POWER ON, RESET, OR BUS DEVICE RESET OCCURRED";
+    case 0x2901: return "POWER ON OCCURRED";
+    case 0x2902: return "BUS RESET OCCURRED";
+    case 0x2903: return "BUS DEVICE RESET FUNCTION OCCURRED";
+    case 0x2904: return "DEVICE INTERNAL RESET";
     case 0x2a00: return "PARAMETERS CHANGED";
+    case 0x2a01: return "MODE PARAMETERS CHANGED";
+    case 0x2a02: return "LOG PARAMETERS CHANGED";
+    case 0x2a03: return "RESERVATIONS PREEMPTED";
     case 0x2c00: return "COMMAND SEQUENCE ERROR";
+    case 0x2c03: return "CURRENT PROGRAM AREA IS NOT EMPTY";
+    case 0x2c04: return "CURRENT PROGRAM AREA IS EMPTY";
+    case 0x2e00: return "INSUFFICIENT TIME FOR OPERATION";
+    case 0x2f00: return "COMMANDS CLEARED BY ANOTHER INITIATOR";
     case 0x3000: return "INCOMPATIBLE MEDIUM INSTALLED";
+    case 0x3001: return "CANNOT READ MEDIUM - UNKNOWN FORMAT";
+    case 0x3002: return "CANNOT READ MEDIUM - INCOMPATIBLE FORMAT";
+    case 0x3003: return "CLEANING CARTRIDGE INSTALLED";
+    case 0x3004: return "CANNOT WRITE MEDIUM - UNKNOWN FORMAT";
+    case 0x3005: return "CANNOT WRITE MEDIUM - INCOMPATIBLE FORMAT";
+    case 0x3006: return "CANNOT FORMAT MEDIUM - INCOMPATIBLE MEDIUM";
+    case 0x3007: return "CLEANING FAILURE";
+    case 0x3008: return "CANNOT WRITE - APPLICATION CODE MISMATCH";
+    case 0x3009: return "CURRENT SESSION NOT FIXATED FOR APPEND";
+    case 0x3010: return "MEDIUM NOT FORMATTED";
+    case 0x3011: return "CANNOT WRITE MEDIUM - UNSUPPORTED MEDIUM VERSION";
+    case 0x3100: return "MEDIUM FORMAT CORRUPTED";
+    case 0x3101: return "FORMAT COMMAND FAILED";
+    case 0x3102: return "ZONED FORMATTING FAILED DUE TO SPARE LINKING";
+    case 0x3200: return "NO DEFECT SPARE LOCATION AVAILABLE";
+    case 0x3400: return "ENCLOSURE FAILURE";
+    case 0x3500: return "ENCLOSURE SERVICES FAILURE";
+    case 0x3501: return "UNSUPPORTED ENCLOSURE FUNCTION";
+    case 0x3502: return "ENCLOSURE SERVICES UNAVAILABLE";
+    case 0x3503: return "ENCLOSURE SERVICES TRANSFER FAILURE";
+    case 0x3504: return "ENCLOSURE SERVICES TRANSFER REFUSED";
+    case 0x3505: return "ENCLOSURE SERVICES CHECKSUM ERROR";
+    case 0x3700: return "ROUNDED PARAMETER";
+    case 0x3900: return "SAVING PARAMETERS NOT SUPPORTED";
     case 0x3a00: return "MEDIUM NOT PRESENT";
+    case 0x3a01: return "MEDIUM NOT PRESENT - TRAY CLOSED";
+    case 0x3a02: return "MEDIUM NOT PRESENT - TRAY OPEN";
+    case 0x3a03: return "MEDIUM NOT PRESENT - LOADABLE";
+    case 0x3b0d: return "MEDIUM DESTINATION ELEMENT FULL";
+    case 0x3b0e: return "MEDIUM SOURCE ELEMENT EMPTY";
+    case 0x3b0f: return "END OF MEDIUM REACHED";
+    case 0x3b11: return "MEDIUM MAGAZINE NOT ACCESSIBLE";
+    case 0x3b12: return "MEDIUM MAGAZINE REMOVED";
+    case 0x3b13: return "MEDIUM MAGAZINE INSERTED";
+    case 0x3b14: return "MEDIUM MAGAZINE LOCKED";
+    case 0x3b15: return "MEDIUM MAGAZINE UNLOCKED";
+    case 0x3b16: return "MECHANICAL POSITIONING OR CHANGER ERROR";
+    case 0x3d00: return "INVALID BITS IN IDENTIFY MESSAGE";
+    case 0x3e00: return "LOGICAL UNIT HAS NOT SELF-CONFIGURED YET";
+    case 0x3e01: return "LOGICAL UNIT FAILURE";
+    case 0x3e02: return "TIMEOUT ON LOGICAL UNIT";
+    case 0x3f00: return "TARGET OPERATING CONDITIONS HAVE CHANGED";
     case 0x3f01: return "MICROCODE HAS BEEN CHANGED";
+    case 0x3f02: return "CHANGED OPERATING DEFINITION";
+    case 0x3f03: return "INQUIRY DATA HAS CHANGED";
+    case 0x4300: return "MESSAGE ERROR";
     case 0x4400: return "INTERNAL TARGET FAILURE";
+    case 0x4500: return "SELECT OR RESELECT FAILURE";
+    case 0x4600: return "UNSUCCESSFUL SOFT RESET";
     case 0x4700: return "SCSI PARITY ERROR";
+    case 0x4800: return "INITIATOR DETECTED ERROR MESSAGE RECEIVED";
+    case 0x4900: return "INVALID MESSAGE ERROR";
+    case 0x4a00: return "COMMAND PHASE ERROR";
+    case 0x4b00: return "DATA PHASE ERROR";
     case 0x4c00: return "LOGICAL UNIT FAILED SELF-CONFIGURATION";
+    case 0x4e00: return "OVERLAPPED COMMANDS ATTEMPTED";
+    case 0x5100: return "ERASE FAILURE";
+    case 0x5101: return "ERASE FAILURE - INCOMPLETE ERASE OPERATION DETECTED";
+    case 0x5300: return "MEDIA LOAD OR EJECT FAILED";
+    case 0x5302: return "MEDIUM REMOVAL PREVENTED";
+    case 0x5500: return "SYSTEM RESOURCE FAILURE";
+    case 0x5700: return "UNABLE TO RECOVER TABLE-OF-CONTENTS";
+    case 0x5a00: return "OPERATOR REQUEST OR STATE CHANGE INPUT";
+    case 0x5a01: return "OPERATOR MEDIUM REMOVAL REQUEST";
+    case 0x5a02: return "OPERATOR SELECTED WRITE PROTECT";
+    case 0x5a03: return "OPERATOR SELECTED WRITE PERMIT";
+    case 0x5b00: return "LOG EXCEPTION";
+    case 0x5b01: return "THRESHOLD CONDITION MET";
+    case 0x5b02: return "LOG COUNTER AT MAXIMUM";
+    case 0x5b03: return "LOG LIST CODES EXHAUSTED";
+    case 0x5d00: return "FAILURE PREDICTION THRESHOLD EXCEEDED";
+    case 0x5d01: return "MEDIA FAILURE PREDICTION THRESHOLD EXCEEDED";
+    case 0x5d02: return "LOGICAL UNIT FAILURE PREDICTION THRESHOLD EXCEEDED";
+    case 0x5d03: return "SPARE AREA EXHAUSTION FAILURE PREDICTION THRESHOLD EXCEEDED";
+    case 0x5dff: return "FAILURE PREDICTION THRESHOLD EXCEEDED (FALSE)";
+    case 0x5e00: return "LOW POWER CONDITION ON";
+    case 0x5e01: return "IDLE CONDITION ACTIVATED BY TIMER";
+    case 0x5e02: return "STANDBY CONDITION ACTIVATED BY TIMER";
+    case 0x5e03: return "IDLE CONDITION ACTIVATED BY COMMAND";
+    case 0x5e04: return "STANDBY CONDITION ACTIVATED BY COMMAND";
+    case 0x6300: return "END OF USER AREA ENCOUNTERED ON THIS TRACK";
+    case 0x6301: return "PACKET DOES NOT FIT IN AVAILABLE SPACE";
+    case 0x6400: return "ILLEGAL MODE FOR THIS TRACK";
+    case 0x6401: return "INVALID PACKET SIZE";
+    case 0x6500: return "VOLTAGE FAULT";
     case 0x6900: return "WRITE BUFFER NOT AVAILABLE";
     case 0x6f00: return "COPY PROTECTION KEY EXCHANGE FAILURE - AUTHENTICATION FAILURE";
     case 0x6f01: return "COPY PROTECTION KEY EXCHANGE FAILURE - KEY NOT PRESENT";
     case 0x6f02: return "COPY PROTECTION KEY EXCHANGE FAILURE - KEY NOT ESTABLISHED";
     case 0x6f03: return "READ OF SCRAMBLED SECTOR WITHOUT AUTHENTICATION";
     case 0x6f04: return "MEDIA REGION CODE IS MISMATCHED TO LOGICAL UNIT REGION";
-    case 0x6f05: return "DRIVE REGION MUST BE PERMANENT / REGION RESET COUNT ERROR";
+    case 0x6f05: return "LOGICAL UNIT REGION MUST BE PERMANENT / REGION RESET COUNT ERROR";
+    case 0x6f06: return "INSUFFICIENT BLOCK COUNT FOR BINDING NONCE RECORDING";
+    case 0x6f07: return "CONFLICT IN BINDING NONCE RECORDING";
     case 0x7200: return "SESSION FIXATION ERROR";
+    case 0x7201: return "SESSION FIXATION ERROR WRITING LEAD-IN";
+    case 0x7202: return "SESSION FIXATION ERROR WRITING LEAD-OUT";
+    case 0x7203: return "SESSION FIXATION ERROR - INCOMPLETE TRACK IN SESSION";
+    case 0x7204: return "EMPTY OR PARTIALLY WRITTEN RESERVED TRACK";
+    case 0x7205: return "NO MORE TRACK RESERVATIONS ALLOWED";
+    case 0x7206: return "RMZ EXTENSION IS NOT ALLOWED";
+    case 0x7207: return "NO MORE TEST ZONE EXTENSIONS ARE ALLOWED";
     case 0x7300: return "CD CONTROL ERROR";
+    case 0x7301: return "POWER CALIBRATION AREA ALMOST FULL";
+    case 0x7302: return "POWER CALIBRATION AREA IS FULL";
+    case 0x7303: return "POWER CALIBRATION AREA ERROR";
+    case 0x7304: return "PROGRAM MEMORY AREA UPDATE FAILURE";
+    case 0x7305: return "PROGRAM MEMORY AREA IS FULL";
+    case 0x7306: return "RMA/PMA IS ALMOST FULL";
+    case 0x7310: return "CURRENT POWER CALIBRATION AREA IS ALMOST FULL";
+    case 0x7311: return "CURRENT POWER CALIBRATION AREA IS FULL";
+    case 0x7317: return "RDZ IS FULL";
     default: break;
     }
+    /* ASC values with a variable/don't-care ASCQ (NN in the spec text) */
     switch (asc) {
     case 0x40: return "DIAGNOSTIC FAILURE ON COMPONENT";
+    case 0x4d: return "TAGGED OVERLAPPED COMMANDS (queue tag in ASCQ)";
     default:   return NULL;
     }
 }
@@ -577,6 +778,49 @@ static void dkpc_getconfig_decode(FILE *o, const unsigned char *pay, size_t n)
     }
 }
 
+/* GET EVENT STATUS NOTIFICATION response (MMC-5 6.7.2.2): a 4-byte Event
+ * Header followed by one Event Descriptor. Confirmed against the
+ * official T10 MMC-5 draft. Only the Power Management class (Tables
+ * 282-284) is decoded field-by-field here, since that's the one
+ * confirmed in the spec text seen so far -- the other classes (Media,
+ * Device Busy, etc.) just show the generic Event Code until their own
+ * tables are confirmed too. */
+static void dkpc_ges_decode(FILE *o, const unsigned char *pay, size_t n)
+{
+    static const char *dkpc_notif_class[8] = {
+        "No Event Classes supported", "Operational Change", "Power Management",
+        "External Request", "Media", "Multiple Hosts", "Device Busy", "Reserved"
+    };
+    unsigned desclen, nea, nclass, supported;
+    if (n < 4)
+        return;
+    desclen   = dkpc_u16(pay, 1);
+    nea       = (pay[2] >> 7) & 1;
+    nclass    = pay[2] & 0x07;
+    supported = pay[3];
+    fprintf(o,
+        "  " C_DIM "GES:" C_RESET " DescriptorLength=%u NEA=%u Class=%u (%s) SupportedClasses=%02X\n",
+        desclen, nea, nclass, dkpc_notif_class[nclass], supported);
+    if (n < 5)
+        return;
+    if (nclass == 2 && n >= 6) {
+        /* Power Management Event Descriptor (Tables 282-284) */
+        static const char *dkpc_pwr_event[3]  = { "NoChg", "PwrChg-Successful", "PwrChg-Fail" };
+        static const char *dkpc_pwr_status[5] = { "Reserved", "Active", "Idle", "Standby", "Sleep" };
+        unsigned ecode = pay[4] & 0x0F;
+        unsigned pstat = pay[5] & 0x0F;
+        fprintf(o,
+            "  PowerEvent=%u (%s) PowerStatus=%u (%s)\n",
+            ecode, ecode < 3 ? dkpc_pwr_event[ecode] : "Reserved",
+            pstat, pstat < 5 ? dkpc_pwr_status[pstat] : "Reserved");
+    } else {
+        unsigned ecode = pay[4] & 0x0F;
+        fprintf(o,
+            "  EventCode=%u (specific-event data not decoded for this class yet)\n",
+            ecode);
+    }
+}
+
 /* ── Index types ─────────────────────────────────────────────────────────── */
 typedef struct { dkpc_tx tx; int status; uint32_t residue; uint64_t end; } dkpc_record;
 typedef struct { dkpc_record *v; size_t n, cap; int failed; }              dkpc_index;
@@ -677,9 +921,19 @@ static void dkpc_fields(FILE *o, const unsigned char *c, size_t n)
             "  LBA=" C_CYAN "%" PRIu32 C_RESET " Blocks=%" PRIu32 "\n",
             dkpc_u32(c + 2, 1), dkpc_u32(c + 6, 1));
     } else if (n >= 10 && c[0] == 0x4a) {
+        /* GET EVENT STATUS NOTIFICATION CDB (MMC-5 6.7.1). Notification
+         * Class Request bit positions per Table 274. */
+        unsigned ncr = c[4];
         fprintf(o,
-            "  Immediate=%u Class mask=%02X Allocation=%u\n",
-            c[1] & 1, c[4], dkpc_u16(c + 7, 1));
+            "  Polled=%u NotificationClassRequest=%02X [%s%s%s%s%s%s] Allocation=%u\n",
+            c[1] & 1, ncr,
+            (ncr & 0x02) ? "OpChange " : "",
+            (ncr & 0x04) ? "PowerMgmt " : "",
+            (ncr & 0x08) ? "ExtReq " : "",
+            (ncr & 0x10) ? "Media " : "",
+            (ncr & 0x20) ? "MultiHost " : "",
+            (ncr & 0x40) ? "DeviceBusy " : "",
+            dkpc_u16(c + 7, 1));
     } else if (n >= 6 && c[0] == 0x12) {
         fprintf(o,
             "  EVPD=%u Page=%02X Allocation=%u\n",
@@ -688,6 +942,20 @@ static void dkpc_fields(FILE *o, const unsigned char *c, size_t n)
         fprintf(o,
             "  Descriptor=%u Allocation=%u\n",
             c[1] & 1, c[4]);
+    } else if (n >= 6 && c[0] == 0x1b) {
+        /* START STOP UNIT (SBC/MMC, well-established standard fields) */
+        static const char *dkpc_pwrcond[16] = {
+            "No change (per LOEJ/Start)", "Active", "Idle", "Standby",
+            "unknown", "LU Control", "unknown", "Force Idle 0",
+            "Force Standby 0", "unknown", "unknown", "unknown",
+            "unknown", "unknown", "unknown", "unknown"
+        };
+        unsigned pwrcond = (c[4] >> 4) & 0x0F;
+        fprintf(o,
+            "  Immed=%u PowerConditionModifier=%u PowerCondition=%u (%s)"
+            " LOEJ=%u Start=%u Control=%02X\n",
+            c[1] & 1, c[3] & 0x0F, pwrcond, dkpc_pwrcond[pwrcond],
+            (c[4] >> 1) & 1, c[4] & 1, c[5]);
     } else if (n >= 10 && (c[0] == 0x55 || c[0] == 0x5a)) {
         fprintf(o,
             "  Flags=%02X Parameter/allocation length=%u\n",
@@ -962,6 +1230,9 @@ static void dkpc_emit(FILE *o, dkpc_tx *t, int filter, int status,
 
     if (t->cdb[0] == 0x46 && t->used >= 8)
         dkpc_getconfig_decode(o, t->preview, t->used);
+
+    if (t->cdb[0] == 0x4a && t->used >= 4)
+        dkpc_ges_decode(o, t->preview, t->used);
 
     if (t->used) {
         wb_trig = (t->cdb[0] == 0x3b && t->clen >= 10 && t->cdb[2] == 0xFF

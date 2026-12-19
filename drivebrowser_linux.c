@@ -29,6 +29,7 @@
 #define SB_KEY     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImVlaHV6c21xa3FwaHNycGd4Z2toIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODg4Njk0NDksImV4cCI6MjEwNDQ0NTQ0OX0.FvD1LHy_3GIYPcKxFu8A8Y8zYXf_QlObvp2F-v3EVPI"
 #define SB_FW_URL  SB_URL "/rest/v1/firmwares?select=*&limit=1000&order=model.asc"
 #define SB_CO_URL  SB_URL "/rest/v1/compat_files?select=*&limit=500"
+#define SB_FG_URL  SB_URL "/rest/v1/flash_guide?select=*&limit=200"
 
 /* =========================================================
    DATA MODEL
@@ -65,12 +66,25 @@ typedef struct {
     char platform_name[32];
     char kernel[16];
     char checksum[16];
+    int  uhd_capable;   /* -1=unknown 0=no 1=yes */
 } CompatEntry;
+
+/* One row per entry in the community flash-guide table (fw_catalog.py's
+   FLASH_GUIDE / its --sqlite flash_guide table, pushed into Supabase).
+   Replaces the old hand-maintained g_groups[][6] array below. */
+typedef struct {
+    char source_family[32];
+    char source_platform_id[16];
+    char target_family[32];
+    char target_platform_id[16];
+} FlashGuideEntry;
 
 static FwEntry     g_fw[MAX_FW];
 static int         g_fw_count    = 0;
 static CompatEntry g_compat[MAX_COMPAT];
 static int         g_compat_count = 0;
+static FlashGuideEntry g_flashguide[MAX_COMPAT];
+static int             g_flashguide_count = 0;
 static char        g_fw_file[512]     = "drives.json";
 static char        g_compat_file[512] = "compatibility.json";
 static int         g_dirty = 0;
@@ -78,6 +92,12 @@ static int         g_filter = 0;
 static int         g_sort_col = 0;
 static int         g_sort_asc = 1;
 
+/* g_groups[][6] used to be a hand-maintained table of crossflash-
+   compatible platform-id groups, edited in lockstep with the same
+   array in drivebrowser_win32.c. It was missing the 213/X12/X13
+   families entirely. Removed in favor of g_flashguide above, fetched
+   from Supabase the same way firmwares/compat_files already are. */
+#if 0
 static const unsigned int g_groups[][6] = {
     {0x8231,0x8232,0x8B30,0,0,0},
     {0x8301,0x8600,0x8800,0,0,0},
@@ -91,6 +111,7 @@ static const unsigned int g_groups[][6] = {
     {0x9330,0x9331,0,0,0,0},
     {0,0,0,0,0,0}
 };
+#endif
 
 /* =========================================================
    GLOBALS - GTK widgets
@@ -226,11 +247,11 @@ static int load_compat(const char *fn)
     FILE *fp=fopen(fn,"r"); char ln[MAX_LINE];
     CompatEntry cur; int in=0;
     if(!fp) return 0;
-    memset(&cur,0,sizeof(cur)); g_compat_count=0;
+    memset(&cur,0,sizeof(cur)); cur.uhd_capable=-1; g_compat_count=0;
     while(fgets(ln,sizeof(ln),fp)&&g_compat_count<MAX_COMPAT){
         if(strstr(ln,"\"filename\"")){
             if(in&&cur.filename[0]) g_compat[g_compat_count++]=cur;
-            memset(&cur,0,sizeof(cur)); in=1;
+            memset(&cur,0,sizeof(cur)); cur.uhd_capable=-1; in=1;
             jstr(ln,"\"filename\"",cur.filename,sizeof(cur.filename));
         } else if(in){
             if     (strstr(ln,"\"version\""))      jstr(ln,"\"version\"",cur.version,sizeof(cur.version));
@@ -240,6 +261,7 @@ static int load_compat(const char *fn)
             else if(strstr(ln,"\"platform_name\""))jstr(ln,"\"platform_name\"",cur.platform_name,sizeof(cur.platform_name));
             else if(strstr(ln,"\"kernel\""))       jstr(ln,"\"kernel\"",cur.kernel,sizeof(cur.kernel));
             else if(strstr(ln,"\"checksum\""))     jstr(ln,"\"checksum\"",cur.checksum,sizeof(cur.checksum));
+            else if(strstr(ln,"\"uhd_capable\""))  cur.uhd_capable=jbool(ln,"\"uhd_capable\"");
         }
     }
     if(in&&cur.filename[0]&&g_compat_count<MAX_COMPAT) g_compat[g_compat_count++]=cur;
@@ -478,8 +500,8 @@ static int sync_from_supabase(void)
             { int d=0; const char *q=p;
               while(*q){if(*q=='{')d++;else if(*q=='}'){d--;if(!d){obj_end=q+1;break;}}q++;}
             }
-            memset(&c,0,sizeof(c));
-            { char obj[1024]={0}; int n=(int)(obj_end-p);
+            memset(&c,0,sizeof(c)); c.uhd_capable=-1;
+            { char obj[1024]={0}; int n=(int)(obj_end-p); char tmp[16];
               if(n>=1024)n=1023; memcpy(obj,p,n);
               json_val(obj,"filename",c.filename,sizeof(c.filename));
               json_val(obj,"model",c.model,sizeof(c.model));
@@ -490,6 +512,9 @@ static int sync_from_supabase(void)
               json_val(obj,"platform_name",c.platform_name,sizeof(c.platform_name));
               json_val(obj,"kernel",c.kernel,sizeof(c.kernel));
               json_val(obj,"checksum",c.checksum,sizeof(c.checksum));
+              json_val(obj,"uhd_capable",tmp,sizeof(tmp));
+              if(!strcmp(tmp,"true"))  c.uhd_capable=1;
+              else if(!strcmp(tmp,"false")) c.uhd_capable=0;
               if(c.filename[0]) g_compat[g_compat_count++]=c;
             }
             p=obj_end;
@@ -497,9 +522,37 @@ static int sync_from_supabase(void)
         free(co_json);
     }
 
-    { char msg[128];
-      snprintf(msg,sizeof(msg),"Loaded %d entries from Supabase + %d compat files",
-               g_fw_count,g_compat_count);
+    /* Parse flash_guide JSON (replaces the old hardcoded g_groups[][6]) */
+    { char *fg_json=NULL; long fg_status=0;
+      fg_json=http_get_curl(SB_FG_URL,&fg_status);
+      if(fg_json&&fg_status>=200&&fg_status<300&&fg_json[0]=='[') {
+        g_flashguide_count=0;
+        p=fg_json+1;
+        while(*p&&g_flashguide_count<MAX_COMPAT) {
+            FlashGuideEntry g;
+            while(*p==' '||*p=='\t'||*p=='\n'||*p=='\r'||*p==',')p++;
+            if(*p!='{') break;
+            { int d=0; const char *q=p;
+              while(*q){if(*q=='{')d++;else if(*q=='}'){d--;if(!d){obj_end=q+1;break;}}q++;}
+            }
+            memset(&g,0,sizeof(g));
+            { char obj[512]={0}; int n=(int)(obj_end-p);
+              if(n>=512)n=511; memcpy(obj,p,n);
+              json_val(obj,"source_family",g.source_family,sizeof(g.source_family));
+              json_val(obj,"source_platform_id",g.source_platform_id,sizeof(g.source_platform_id));
+              json_val(obj,"target_family",g.target_family,sizeof(g.target_family));
+              json_val(obj,"target_platform_id",g.target_platform_id,sizeof(g.target_platform_id));
+              if(g.source_platform_id[0]) g_flashguide[g_flashguide_count++]=g;
+            }
+            p=obj_end;
+        }
+      }
+      if(fg_json) free(fg_json);
+    }
+
+    { char msg[160];
+      snprintf(msg,sizeof(msg),"Loaded %d entries from Supabase + %d compat files + %d flash-guide rows",
+               g_fw_count,g_compat_count,g_flashguide_count);
       gtk_statusbar_push(GTK_STATUSBAR(g_statusbar),g_status_ctx,msg); }
     return 1;
 }
@@ -567,14 +620,37 @@ static void populate_list(void)
 /* =========================================================
    DETAIL + COMPAT PANEL
    ========================================================= */
+/* Fills ids[] with did itself plus every platform id the flash guide
+   connects to it (either direction), capped at max entries. Returns the
+   count. This is the data-driven replacement for walking g_groups[][6]. */
+static int flashguide_connected_ids(unsigned int did, unsigned int *ids, int max)
+{
+    int n=0, fg;
+    if(max<=0) return 0;
+    ids[n++]=did;
+    for(fg=0; fg<g_flashguide_count && n<max; fg++) {
+        unsigned int sid=hexid(g_flashguide[fg].source_platform_id);
+        unsigned int tid=hexid(g_flashguide[fg].target_platform_id);
+        unsigned int other=0; int i,dup;
+        if(sid==did && tid) other=tid;
+        else if(tid==did && sid) other=sid;
+        else continue;
+        dup=0;
+        for(i=0;i<n;i++) if(ids[i]==other){dup=1;break;}
+        if(!dup) ids[n++]=other;
+    }
+    return n;
+}
+
 static void show_detail(int fw_idx)
 {
-    FwEntry *e; unsigned int did;
+    FwEntry *e; unsigned int did; unsigned int ids[16];
     char text[2048]={0},buf[300];
-    int gi,gj,row=0;
+    int gi,row=0,nids;
 
     if(fw_idx<0||fw_idx>=g_fw_count) return;
     e=&g_fw[fw_idx]; did=hexid(e->drive_id);
+    nids=flashguide_connected_ids(did,ids,16);
 
     snprintf(buf,sizeof(buf),"Model         : %s\n",e->model);         strcat(text,buf);
     snprintf(buf,sizeof(buf),"Drive ID      : %s  (%s)\n",e->drive_id,e->platform_name); strcat(text,buf);
@@ -585,9 +661,24 @@ static void show_detail(int fw_idx)
     strcat(text,"---\n");
     snprintf(buf,sizeof(buf),"LibreDrive    : %s\n",e->libredrive?"Yes":"No");   strcat(text,buf);
     snprintf(buf,sizeof(buf),"Recommended   : %s\n",e->recommended?"Yes":"No");  strcat(text,buf);
-    snprintf(buf,sizeof(buf),"Post-cutoff   : %s\n",e->post_cutoff?"YES - cannot downgrade!":"No"); strcat(text,buf);
+    snprintf(buf,sizeof(buf),"Post-cutoff   : %s\n",e->post_cutoff?"YES - downgrade possible with kernel patch":"No"); strcat(text,buf);
     snprintf(buf,sizeof(buf),"UHD capable   : %s\n",e->uhd_capable<0?"Unknown":e->uhd_capable?"Yes":"No"); strcat(text,buf);
-    if(e->crossflash_to[0]){snprintf(buf,sizeof(buf),"Crossflash to : %s\n",e->crossflash_to);strcat(text,buf);}
+    /* computed from the flash guide (platform-id based), not hand-typed */
+    for(gi=0; gi<g_flashguide_count; gi++) {
+        unsigned int sid=hexid(g_flashguide[gi].source_platform_id);
+        unsigned int tid=hexid(g_flashguide[gi].target_platform_id);
+        if(sid==did && tid) {
+            snprintf(buf,sizeof(buf),"Crossflash to : %s platform 0x%04X\n",
+                     g_flashguide[gi].target_family,tid);
+            strcat(text,buf);
+        } else if(tid==did && sid) {
+            snprintf(buf,sizeof(buf),"Crossflash from: %s platform 0x%04X (recommended target: this one)\n",
+                     g_flashguide[gi].source_family,sid);
+            strcat(text,buf);
+        }
+    }
+    if(e->crossflash_to[0]){snprintf(buf,sizeof(buf),"Crossflash to (manual note): %s\n",e->crossflash_to);strcat(text,buf);}
+    if(e->crossflash_notes[0]){strncat(text,e->crossflash_notes,200);strcat(text,"\n");}
     if(e->notes[0]){strcat(text,"---\n");strncat(text,e->notes,400);strcat(text,"\n");}
 
     GtkTextBuffer *tb=gtk_text_view_get_buffer(GTK_TEXT_VIEW(g_detail));
@@ -595,12 +686,10 @@ static void show_detail(int fw_idx)
 
     gtk_list_store_clear(g_compat_store);
     if(!did) return;
-    for(gi=0;g_groups[gi][0];gi++) {
-        int found=0;
-        for(gj=0;gj<6&&g_groups[gi][gj];gj++) if(g_groups[gi][gj]==did){found=1;break;}
-        if(!found) continue;
-        for(gj=0;gj<6&&g_groups[gi][gj];gj++) {
-            unsigned int cid=g_groups[gi][gj]; int k;
+    {
+        int ii,k;
+        for(ii=0; ii<nids; ii++) {
+            unsigned int cid=ids[ii];
             if(cid==did) continue;
             for(k=0;k<g_compat_count;k++) {
                 char did_str[16];
@@ -612,7 +701,8 @@ static void show_detail(int fw_idx)
                     0,g_compat[k].filename,
                     1,g_compat[k].version,
                     2,g_compat[k].file_type,
-                    3,did_str,-1);
+                    3,did_str,
+                    4,g_compat[k].uhd_capable<0?"?":g_compat[k].uhd_capable?"Yes":"No",-1);
                 row++;
             }
         }
@@ -1156,7 +1246,7 @@ static void build_ui(void)
 
     /* Compat list */
     GtkWidget *compat_frame=gtk_frame_new("Compatible firmware (same crossflash group)");
-    g_compat_store=gtk_list_store_new(4,G_TYPE_STRING,G_TYPE_STRING,G_TYPE_STRING,G_TYPE_STRING);
+    g_compat_store=gtk_list_store_new(5,G_TYPE_STRING,G_TYPE_STRING,G_TYPE_STRING,G_TYPE_STRING,G_TYPE_STRING);
     GtkWidget *compat_tv=gtk_tree_view_new_with_model(GTK_TREE_MODEL(g_compat_store));
     gtk_tree_view_set_rules_hint(GTK_TREE_VIEW(compat_tv),TRUE);
     { GtkCellRenderer *r=gtk_cell_renderer_text_new();
@@ -1169,6 +1259,8 @@ static void build_ui(void)
       gtk_tree_view_column_set_min_width(c,55); gtk_tree_view_append_column(GTK_TREE_VIEW(compat_tv),c);
       c=gtk_tree_view_column_new_with_attributes("Drive ID",r,"text",3,NULL);
       gtk_tree_view_column_set_min_width(c,65); gtk_tree_view_append_column(GTK_TREE_VIEW(compat_tv),c);
+      c=gtk_tree_view_column_new_with_attributes("UHD",r,"text",4,NULL);
+      gtk_tree_view_column_set_min_width(c,36); gtk_tree_view_append_column(GTK_TREE_VIEW(compat_tv),c);
     }
     GtkWidget *sw_comp=gtk_scrolled_window_new(NULL,NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw_comp),GTK_POLICY_AUTOMATIC,GTK_POLICY_AUTOMATIC);

@@ -253,6 +253,70 @@ static const char *dkpc_wb_byte_color(size_t off)
     return C_WHITE;
 }
 
+/* Pioneer firmware file header -- plaintext embedded at offset 0 of the
+ * microcode image itself, confirmed from real flash captures (the first
+ * WRITE BUFFER mode=07 chunk at offset=0x000000). Fields are ASCII
+ * "<Label> : <value>" lines, null- and space-padded, separated by CR LF
+ * (0x0D 0x0A), e.g.:
+ *   ID : PIONEER BD-RW  BDR-XD08U
+ *   Revision Level : 1.04
+ *   Hardware Version : SAT 9331
+ *   Kernel Version : ID05
+ *   Destination : ID05
+ * This is Pioneer's own firmware container format, not part of any
+ * SCSI/MMC/SPC spec -- reverse-engineered from captures, not the T10
+ * documents. */
+static size_t dkpc_find(const unsigned char *hay, size_t hn, const char *needle)
+{
+    size_t nn = strlen(needle);
+    size_t i;
+    if (nn == 0 || hn < nn)
+        return (size_t)-1;
+    for (i = 0; i + nn <= hn; i++) {
+        if (memcmp(hay + i, needle, nn) == 0)
+            return i;
+    }
+    return (size_t)-1;
+}
+
+static void dkpc_fw_field(FILE *o, const unsigned char *pay, size_t n,
+                           const char *label, const char *disp)
+{
+    size_t pos = dkpc_find(pay, n, label);
+    size_t start, end, len, i;
+    char buf[64];
+    if (pos == (size_t)-1)
+        return;
+    start = pos + strlen(label);
+    while (start < n && pay[start] == ' ')
+        start++;
+    end = start;
+    while (end < n && pay[end] != 0x00 && pay[end] != 0x0D && pay[end] != 0x0A)
+        end++;
+    while (end > start && pay[end - 1] == ' ')
+        end--;
+    len = end - start;
+    if (len >= sizeof(buf))
+        len = sizeof(buf) - 1;
+    for (i = 0; i < len; i++)
+        buf[i] = (char)pay[start + i];
+    buf[len] = '\0';
+    fprintf(o, "    %s: " C_BGREEN "%s" C_RESET "\n", disp, buf);
+}
+
+static void dkpc_fw_header_decode(FILE *o, const unsigned char *pay, size_t n)
+{
+    if (dkpc_find(pay, n, "Copyright(c)") == (size_t)-1 &&
+        dkpc_find(pay, n, "This is microcode file") == (size_t)-1)
+        return; /* doesn't look like a Pioneer firmware header */
+    fprintf(o, "  " C_BYELLOW "Firmware Header:" C_RESET "\n");
+    dkpc_fw_field(o, pay, n, "ID : ",               "Model/ID");
+    dkpc_fw_field(o, pay, n, "Revision Level : ",   "Revision");
+    dkpc_fw_field(o, pay, n, "Hardware Version : ", "Hardware");
+    dkpc_fw_field(o, pay, n, "Kernel Version : ",   "Kernel");
+    dkpc_fw_field(o, pay, n, "Destination : ",      "Destination");
+}
+
 static void dkpc_wb_annotate(FILE *o, const unsigned char *cdb, size_t clen,
                               const unsigned char *pay, size_t pay_n)
 {
@@ -332,7 +396,8 @@ static void dkpc_wb_annotate(FILE *o, const unsigned char *cdb, size_t clen,
                 C_MAGENTA "  WB Data chunk" C_RESET
                 ": bufID=%02X offset=0x%06X len=%u\n",
                 bufid, offset, len);
-        (void)pay; (void)pay_n;
+        if (offset == 0 && pay_n > 0)
+            dkpc_fw_header_decode(o, pay, pay_n);
     }
 }
 

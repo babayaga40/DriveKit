@@ -279,6 +279,49 @@ static int send_scsi_raw(
     return 0;
 }
 
+/* Variant with SenseInfoLength=0: no sense buffer is offered to the port
+   driver at all, so there is nothing for it to auto-fetch on CHECK
+   CONDITION -- no hidden REQUEST SENSE on the wire. Added 2026-12-19 to
+   test a theory on the 8801/ID58 ("211M") drive: our MODE SELECT call
+   (like every send_scsi call) always requests auto-sense, which may
+   silently consume the drive's pending CHECK CONDITION before our own
+   explicit REQUEST SENSE command ever runs (observed: ours always reads
+   SK=00/00 where the real MakeMKV capture's single REQUEST SENSE reads
+   SK=05/26 -- a real capture never shows more than one REQUEST SENSE
+   between MODE SELECT and WB). If this drive's firmware gates the WB
+   handler-patch on a genuine host-issued REQUEST SENSE clearing the
+   condition, an invisible auto-sense beating us to it would explain why
+   WB returns GOOD but the microcode never actually activates. */
+static int send_scsi_raw_noauto(
+    HANDLE hDrive,
+    UCHAR *cdb,  UCHAR cdbLen,
+    UCHAR *buf,  DWORD bufLen,
+    UCHAR  direction,
+    int   *scsiStatus)
+{
+    SPTD_EX sx;
+    DWORD   bytesReturned;
+
+    memset(&sx, 0, sizeof(sx));
+    sx.sptd.Length             = sizeof(SCSI_PASS_THROUGH_DIRECT);
+    sx.sptd.CdbLength          = cdbLen;
+    sx.sptd.SenseInfoLength    = 0;
+    sx.sptd.DataIn             = direction;
+    sx.sptd.DataTransferLength = bufLen;
+    sx.sptd.TimeOutValue       = 30;
+    sx.sptd.DataBuffer         = buf;
+    sx.sptd.SenseInfoOffset    = 0;
+    memcpy(sx.sptd.Cdb, cdb, cdbLen);
+
+    if (!DeviceIoControl(hDrive, IOCTL_SCSI_PASS_THROUGH_DIRECT,
+                         &sx, sizeof(sx), &sx, sizeof(sx),
+                         &bytesReturned, NULL))
+        return (int)GetLastError();
+
+    if (scsiStatus) *scsiStatus = sx.sptd.ScsiStatus;
+    return 0;
+}
+
 typedef struct {
     HANDLE hDrive;
     UCHAR *cdb;
@@ -289,14 +332,20 @@ typedef struct {
     UCHAR *senseOut;
     int    result;
     int    scsiStatus;
+    int    noAuto;
 } SCSI_CALL_CTX;
 
 static DWORD WINAPI scsi_call_thread(LPVOID param)
 {
     SCSI_CALL_CTX *ctx = (SCSI_CALL_CTX *)param;
-    ctx->result = send_scsi_raw(ctx->hDrive, ctx->cdb, ctx->cdbLen,
-                                 ctx->buf, ctx->bufLen, ctx->direction,
-                                 ctx->senseOut, &ctx->scsiStatus);
+    if (ctx->noAuto)
+        ctx->result = send_scsi_raw_noauto(ctx->hDrive, ctx->cdb, ctx->cdbLen,
+                                            ctx->buf, ctx->bufLen, ctx->direction,
+                                            &ctx->scsiStatus);
+    else
+        ctx->result = send_scsi_raw(ctx->hDrive, ctx->cdb, ctx->cdbLen,
+                                     ctx->buf, ctx->bufLen, ctx->direction,
+                                     ctx->senseOut, &ctx->scsiStatus);
     return 0;
 }
 
@@ -337,6 +386,56 @@ static int send_scsi(
         return send_scsi_raw(hDrive, cdb, cdbLen, buf, bufLen,
                               direction, senseOut, scsiStatus);
     }
+
+    waitResult = WaitForSingleObject(hThread, SCSI_CALL_TIMEOUT_MS);
+    if (waitResult == WAIT_TIMEOUT) {
+        CloseHandle(hThread);
+        fprintf(stderr,
+                "\n  [WARN] SCSI command timed out after %d sec - "
+                "drive is not responding.\n"
+                "  Power-cycle / reset the drive before retrying.\n",
+                SCSI_CALL_TIMEOUT_MS / 1000);
+        fflush(stderr);
+        if (scsiStatus) *scsiStatus = -1;
+        return ERROR_TIMEOUT;
+    }
+
+    CloseHandle(hThread);
+    if (scsiStatus) *scsiStatus = ctx.scsiStatus;
+    return ctx.result;
+}
+
+/* Threaded wrapper around send_scsi_raw_noauto -- same hang-protection as
+   send_scsi above, but with no sense buffer offered to the port driver,
+   so a CHECK CONDITION status is NOT auto-fetched/cleared on our behalf.
+   Use only where a real capture shows a single explicit REQUEST SENSE
+   command following the one we're sending, and we need that REQUEST
+   SENSE to see a still-pending condition. */
+static int send_scsi_noauto(
+    HANDLE hDrive,
+    UCHAR *cdb,  UCHAR cdbLen,
+    UCHAR *buf,  DWORD bufLen,
+    UCHAR  direction,
+    int   *scsiStatus)
+{
+    SCSI_CALL_CTX ctx;
+    HANDLE hThread;
+    DWORD  waitResult;
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.hDrive    = hDrive;
+    ctx.cdb       = cdb;
+    ctx.cdbLen    = cdbLen;
+    ctx.buf       = buf;
+    ctx.bufLen    = bufLen;
+    ctx.direction = direction;
+    ctx.senseOut  = NULL;
+    ctx.noAuto    = 1;
+
+    hThread = CreateThread(NULL, 0, scsi_call_thread, &ctx, 0, NULL);
+    if (!hThread)
+        return send_scsi_raw_noauto(hDrive, cdb, cdbLen, buf, bufLen,
+                                     direction, scsiStatus);
 
     waitResult = WaitForSingleObject(hThread, SCSI_CALL_TIMEOUT_MS);
     if (waitResult == WAIT_TIMEOUT) {
@@ -4373,7 +4472,7 @@ static int libredrive_activate(void) {
     UCHAR buf77[4] = {0};
     UCHAR s77[SENSE_SIZE] = {0};
 
-    /* ---- Check if already active ----
+    /* ---- Check if already active (post-cutoff signature) ----
        Offset 0x120100 confirmed against a real MakeMKV UHD-rip capture
        (the signature only ever appeared there, never at offset 0 --
        offset 0 was an unverified guess that always failed 05/24
@@ -4384,6 +4483,32 @@ static int libredrive_activate(void) {
         buf77[2]==0xE0 && buf77[3]==0xFF) {
         printf("[LD] LibreDrive already active (AA 0B E0 FF)\n\n");
         return 0;
+    }
+
+    /* ---- Check if already active (pre-cutoff signature) ----
+       2026-12-19: confirmed this shortcut was MISSING. Real captures show
+       that once a pre-cutoff drive is activated (MODE SELECT -> WB patch ->
+       RB 0x77 @ 0x0000 verify = MMkv/LbDr), the drive STAYS active until a
+       genuine power cycle -- MakeMKV itself never re-sends the WB patch on
+       a later run, it only ever re-checks the activation state (MODE SELECT
+       + a plain verify read, no WB). Without this check, running drivekit
+       against an already-active pre-cutoff drive (e.g. one just used with
+       MakeMKV) fell through into the full MODE SELECT+WB sequence again,
+       and re-sending the WB patch to an already-active drive is not
+       something any real capture ever shows -- it corrupted the verify
+       marker back to all zeros instead of leaving MMkv/LbDr intact
+       (confirmed on the 8801/ID58 "211M" drive: activation "failed" with
+       RB 0x77 verify = 00000000 right after a prior MakeMKV session had
+       left it active). */
+    {
+        UCHAR buf77_32[32] = {0};
+        UCHAR s77_32[SENSE_SIZE] = {0};
+        if (rb_data(0x77, 0, buf77_32, 32, s77_32) == 0 &&
+            buf77_32[12]==0x4D && buf77_32[13]==0x4D &&
+            buf77_32[14]==0x6B && buf77_32[15]==0x76) {
+            printf("[LD] LibreDrive already active (RB 0x77 @ 0x0000 = MMkv/LbDr)\n\n");
+            return 0;
+        }
     }
 
     /* ---- Disc recognition / spin-up (2026-12-19) ----
@@ -4756,6 +4881,104 @@ static int libredrive_activate(void) {
             0x20, 0x6F, 0x6E, 0x6C, 0x79, 0x2E, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A,  /* 0x4D0 */
         };
 
+        /* MODE SELECT blob for platform 0x8801/ID58 (PIONEER BD-RW BDR-211M,
+           fw 1.53 20/08/03) -- the "211M" drive. Captured directly from the
+           user's own real MakeMKV session, 2026-12-19 (real-capture txn 40,
+           uploaded as payload1_211m.bin). CONFIRMED NOT interchangeable with
+           ms_id69_blob below: byte-for-byte diff shows the first 208 bytes
+           (the plaintext "This is volatile RAM-only microcode..." header)
+           are identical, but 600 of the remaining 1040 bytes differ -- this
+           blob is platform-specific, not a generic pre-cutoff blob as
+           previously assumed. That wrong assumption is almost certainly why
+           activation kept failing on this drive even after the WB payload,
+           handler ptrs, and pre-MS command sequence were all confirmed to
+           match the real capture exactly: we were sending the WRONG platform's
+           microcode, which MODE SELECT accepts/rejects identically either way
+           (the SK=05/26 failure is expected regardless of blob content), but
+           which never actually loads into the drive's RAM, leaving RB 0x77
+           at all zeros instead of MMkv/LbDr. */
+        static const UCHAR ms_8801_id58_blob[0x4E0] = {
+            0x04, 0xDE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  /* 0x000 */
+            0x54, 0x68, 0x69, 0x73, 0x20, 0x69, 0x73, 0x20, 0x76, 0x6F, 0x6C, 0x61, 0x74, 0x69, 0x6C, 0x65,  /* 0x010 */
+            0x20, 0x52, 0x41, 0x4D, 0x2D, 0x6F, 0x6E, 0x6C, 0x79, 0x20, 0x6D, 0x69, 0x63, 0x72, 0x6F, 0x63,  /* 0x020 */
+            0x6F, 0x64, 0x65, 0x20, 0x66, 0x6F, 0x72, 0x20, 0x4C, 0x69, 0x62, 0x72, 0x65, 0x44, 0x72, 0x69,  /* 0x030 */
+            0x76, 0x65, 0x20, 0x62, 0x79, 0x20, 0x4D, 0x61, 0x6B, 0x65, 0x4D, 0x4B, 0x56, 0x20, 0x2D, 0x20,  /* 0x040 */
+            0x68, 0x74, 0x74, 0x70, 0x3A, 0x2F, 0x2F, 0x77, 0x77, 0x77, 0x2E, 0x6D, 0x61, 0x6B, 0x65, 0x6D,  /* 0x050 */
+            0x6B, 0x76, 0x2E, 0x63, 0x6F, 0x6D, 0x2F, 0x6C, 0x69, 0x62, 0x72, 0x65, 0x64, 0x72, 0x69, 0x76,  /* 0x060 */
+            0x65, 0x2F, 0x0D, 0x0A, 0x43, 0x6F, 0x70, 0x79, 0x72, 0x69, 0x67, 0x68, 0x74, 0x20, 0x28, 0x63,  /* 0x070 */
+            0x29, 0x20, 0x4D, 0x61, 0x6B, 0x65, 0x4D, 0x4B, 0x56, 0x20, 0x74, 0x65, 0x61, 0x6D, 0x2C, 0x20,  /* 0x080 */
+            0x61, 0x6C, 0x6C, 0x20, 0x72, 0x69, 0x67, 0x68, 0x74, 0x73, 0x20, 0x72, 0x65, 0x73, 0x65, 0x72,  /* 0x090 */
+            0x76, 0x65, 0x64, 0x2E, 0x0D, 0x0A, 0x46, 0x6F, 0x72, 0x20, 0x75, 0x73, 0x65, 0x20, 0x62, 0x79,  /* 0x0A0 */
+            0x20, 0x4C, 0x47, 0x50, 0x4C, 0x20, 0x4C, 0x69, 0x62, 0x44, 0x72, 0x69, 0x76, 0x65, 0x49, 0x6F,  /* 0x0B0 */
+            0x20, 0x6F, 0x6E, 0x6C, 0x79, 0x2E, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A,  /* 0x0C0 */
+            0x88, 0x3A, 0x3D, 0xF7, 0xC6, 0x61, 0xF2, 0x04, 0x8C, 0x24, 0x25, 0x95, 0x8F, 0x8A, 0x5F, 0x8D,  /* 0x0D0 */
+            0x55, 0xED, 0xEE, 0x46, 0x70, 0x1D, 0x6F, 0x67, 0x45, 0x57, 0x61, 0xFA, 0x08, 0x03, 0xEB, 0xD8,  /* 0x0E0 */
+            0xB4, 0x73, 0x56, 0x6D, 0xD8, 0x3E, 0x60, 0x6E, 0xB7, 0x87, 0xD8, 0x7A, 0x8A, 0x24, 0x69, 0x64,  /* 0x0F0 */
+            0xE3, 0xFF, 0x10, 0xCA, 0xC3, 0xB8, 0x86, 0x89, 0x81, 0x41, 0x80, 0x83, 0xE1, 0xC0, 0x81, 0x5D,  /* 0x100 */
+            0xBB, 0xA4, 0xA7, 0xF3, 0xB7, 0x49, 0x4F, 0x63, 0x64, 0xC8, 0x4C, 0x64, 0x64, 0xC8, 0x17, 0x61,  /* 0x110 */
+            0x60, 0x01, 0xB2, 0xBE, 0x64, 0x0A, 0x8B, 0x17, 0x73, 0x4D, 0xCE, 0x17, 0x65, 0x60, 0x12, 0x2F,  /* 0x120 */
+            0xE5, 0xDA, 0xCA, 0xDF, 0xC4, 0x3D, 0x89, 0x7B, 0x12, 0x50, 0xBC, 0x49, 0x6A, 0x51, 0x17, 0x0F,  /* 0x130 */
+            0xD7, 0x26, 0xA0, 0xBA, 0x26, 0x06, 0x16, 0xA9, 0x45, 0xF2, 0x97, 0x5D, 0x54, 0x80, 0xA2, 0x46,  /* 0x140 */
+            0x5C, 0x87, 0x80, 0xE4, 0x26, 0xEE, 0xC9, 0x5C, 0x4B, 0x1E, 0x31, 0x48, 0xAE, 0x12, 0x28, 0x02,  /* 0x150 */
+            0xF2, 0x0A, 0xB8, 0x9A, 0x80, 0xA4, 0x12, 0xE3, 0x87, 0x54, 0x15, 0x87, 0x1B, 0xF2, 0x4B, 0xDC,  /* 0x160 */
+            0xE5, 0xAA, 0x98, 0x18, 0x04, 0x18, 0x18, 0x18, 0x19, 0x72, 0x3F, 0x81, 0x58, 0x11, 0x77, 0x40,  /* 0x170 */
+            0x2C, 0xA9, 0x45, 0x4D, 0x0A, 0x52, 0x0D, 0x71, 0x8E, 0x7A, 0xEF, 0xB8, 0xA7, 0xF1, 0x3F, 0x07,  /* 0x180 */
+            0x8A, 0x14, 0x84, 0x14, 0xAC, 0x98, 0x01, 0x00, 0xB3, 0x05, 0x2D, 0xE5, 0xE8, 0x29, 0xC1, 0xC2,  /* 0x190 */
+            0x3E, 0x99, 0x32, 0x13, 0x54, 0x37, 0x62, 0x70, 0x6E, 0x7C, 0x22, 0xE2, 0x47, 0x1B, 0xA4, 0x2E,  /* 0x1A0 */
+            0x14, 0xB6, 0xDB, 0x7E, 0xEC, 0x23, 0x4E, 0xAA, 0x0C, 0x8F, 0xE3, 0x48, 0x54, 0x93, 0x22, 0x5A,  /* 0x1B0 */
+            0x10, 0xEA, 0x39, 0x7C, 0x31, 0x13, 0x05, 0x38, 0x3D, 0xC1, 0x83, 0x46, 0xCC, 0x55, 0x3A, 0x06,  /* 0x1C0 */
+            0x0B, 0xFB, 0x64, 0xC9, 0x06, 0x0D, 0x69, 0x5B, 0x9B, 0x93, 0x0B, 0xA9, 0x36, 0x45, 0x64, 0x5F,  /* 0x1D0 */
+            0x8B, 0x93, 0x7F, 0x68, 0x40, 0xDD, 0x6A, 0xE1, 0xB3, 0xC3, 0x13, 0x33, 0x3C, 0xCE, 0xFC, 0x8A,  /* 0x1E0 */
+            0x6F, 0x42, 0xF7, 0x91, 0x10, 0x93, 0x42, 0xD0, 0xFD, 0x10, 0x60, 0xFB, 0x70, 0xEE, 0x52, 0x42,  /* 0x1F0 */
+            0x7A, 0xB8, 0x6B, 0x4A, 0x5C, 0xB0, 0x93, 0x38, 0x60, 0xAA, 0x9F, 0xFC, 0x29, 0x64, 0x90, 0xDF,  /* 0x200 */
+            0x76, 0x4D, 0x2C, 0x15, 0xF6, 0x42, 0x5E, 0xE4, 0x31, 0x8B, 0x60, 0xAC, 0x0F, 0x83, 0x4D, 0xEB,  /* 0x210 */
+            0x83, 0xB8, 0xC2, 0x33, 0x68, 0x04, 0x51, 0x11, 0x75, 0x29, 0x08, 0x7C, 0xFA, 0xEC, 0x6B, 0x53,  /* 0x220 */
+            0xAA, 0xD4, 0xB2, 0x7A, 0x22, 0xDF, 0xFE, 0xA2, 0xE8, 0xF4, 0x8D, 0x4F, 0xD4, 0xD9, 0x40, 0x93,  /* 0x230 */
+            0x01, 0xC8, 0x20, 0x85, 0x01, 0xA8, 0xB7, 0x49, 0xAD, 0x18, 0x6E, 0xA6, 0x70, 0xF5, 0x57, 0x40,  /* 0x240 */
+            0x9B, 0x9A, 0x38, 0x77, 0x85, 0xA2, 0x2D, 0x14, 0xDF, 0x00, 0xC0, 0xB0, 0x44, 0x00, 0xA4, 0xA6,  /* 0x250 */
+            0xAB, 0x50, 0x4B, 0xEA, 0x68, 0x41, 0xF8, 0xA2, 0xC3, 0x9B, 0x9C, 0x1E, 0x93, 0x42, 0x06, 0x10,  /* 0x260 */
+            0xCB, 0xC1, 0x53, 0x3F, 0x97, 0xA6, 0x8D, 0xA7, 0x9C, 0x08, 0xBE, 0xA9, 0xFF, 0x62, 0x8E, 0x46,  /* 0x270 */
+            0xA8, 0x92, 0xEF, 0x5B, 0x12, 0x1C, 0xFD, 0x3B, 0xCF, 0x15, 0x6D, 0x69, 0x56, 0x15, 0xB0, 0x86,  /* 0x280 */
+            0xA0, 0xF2, 0xA5, 0xAF, 0x15, 0x74, 0xCE, 0xFE, 0x35, 0x32, 0xF1, 0x85, 0xFD, 0xC4, 0xBE, 0x41,  /* 0x290 */
+            0x54, 0x5E, 0xD2, 0x54, 0x76, 0x1C, 0xE4, 0xEB, 0x31, 0xE7, 0x1A, 0x49, 0x69, 0xB5, 0x42, 0x0D,  /* 0x2A0 */
+            0xB6, 0x05, 0x8E, 0x3A, 0xF0, 0x68, 0xEA, 0x9E, 0x84, 0x1E, 0x86, 0x11, 0xA7, 0xE5, 0x19, 0x9A,  /* 0x2B0 */
+            0xE1, 0x61, 0x49, 0xB0, 0x06, 0x14, 0x6D, 0x77, 0x56, 0x8E, 0xEB, 0x61, 0xAC, 0x6A, 0x99, 0x6B,  /* 0x2C0 */
+            0xFD, 0xF7, 0x74, 0xBB, 0x26, 0xC0, 0x69, 0xB6, 0x90, 0xEF, 0x57, 0xE8, 0x5D, 0x6E, 0x3E, 0x24,  /* 0x2D0 */
+            0xD9, 0x3F, 0xF4, 0x60, 0x27, 0x79, 0x87, 0x3F, 0x65, 0x78, 0x0D, 0xD5, 0x62, 0x6B, 0x1F, 0x75,  /* 0x2E0 */
+            0x6D, 0x1D, 0x82, 0x0A, 0xE1, 0x8F, 0x0B, 0x9C, 0xEC, 0x3D, 0xE0, 0x6C, 0xAB, 0x19, 0x82, 0x0E,  /* 0x2F0 */
+            0xAC, 0x19, 0x85, 0xE8, 0xAB, 0x0D, 0x45, 0x95, 0xEC, 0x28, 0x4B, 0xFB, 0x82, 0xDC, 0x90, 0x3E,  /* 0x300 */
+            0x81, 0xCB, 0xEC, 0x3B, 0x74, 0xBF, 0x8B, 0x5F, 0x11, 0x42, 0xE4, 0x99, 0xEC, 0x40, 0xFC, 0x94,  /* 0x310 */
+            0x2F, 0x06, 0x83, 0xA6, 0x2F, 0xED, 0xEC, 0x50, 0x6F, 0x07, 0xF2, 0x5E, 0x95, 0x97, 0x65, 0xB1,  /* 0x320 */
+            0x61, 0x20, 0xDA, 0xFC, 0x1B, 0xBC, 0xA3, 0x33, 0xB3, 0xDE, 0xAF, 0xB5, 0x12, 0xF5, 0xC0, 0x43,  /* 0x330 */
+            0x83, 0xA4, 0xD9, 0xE3, 0xD6, 0x97, 0x2F, 0x29, 0x4B, 0x32, 0x9C, 0x9E, 0x96, 0xEF, 0x40, 0x06,  /* 0x340 */
+            0x9A, 0x84, 0x2A, 0x65, 0xC7, 0xFC, 0x89, 0xCF, 0x92, 0x8F, 0x1E, 0x72, 0xFA, 0x51, 0xBC, 0xAD,  /* 0x350 */
+            0x92, 0x58, 0xEB, 0x37, 0x91, 0xA0, 0x24, 0x6D, 0xFA, 0x01, 0xF1, 0x16, 0x72, 0x98, 0x19, 0x3B,  /* 0x360 */
+            0xE6, 0x8C, 0x6B, 0x92, 0x9D, 0x1E, 0xC8, 0x2E, 0xCE, 0x02, 0xCC, 0x9C, 0x39, 0xE6, 0xBC, 0x1D,  /* 0x370 */
+            0x00, 0x66, 0xB8, 0x80, 0xA5, 0x07, 0x53, 0xEF, 0xCE, 0x9A, 0x82, 0xF9, 0xA2, 0x04, 0xE0, 0x85,  /* 0x380 */
+            0x9C, 0xA9, 0x34, 0xF1, 0xCC, 0x2D, 0x1A, 0x0B, 0x63, 0x7B, 0x80, 0xA9, 0x89, 0xC7, 0x29, 0x0F,  /* 0x390 */
+            0x36, 0xAF, 0x81, 0xC4, 0x7C, 0x1C, 0xA6, 0x42, 0x31, 0x1A, 0x88, 0xA4, 0x16, 0x74, 0xD5, 0xB8,  /* 0x3A0 */
+            0x5A, 0x10, 0x00, 0x00, 0x00, 0xA1, 0x03, 0xF6, 0x00, 0xA1, 0x04, 0x0C, 0x00, 0xA1, 0x00, 0xFE,  /* 0x3B0 */
+            0xFF, 0xFF, 0x96, 0x9F, 0xFF, 0x5F, 0x0F, 0x79, 0x00, 0xA1, 0x03, 0xEC, 0x00, 0x00, 0x01, 0x00,  /* 0x3C0 */
+            0x69, 0x61, 0xA1, 0x77, 0x47, 0x04, 0x5A, 0x10, 0x5E, 0x08, 0x5E, 0x10, 0x56, 0xAE, 0x00, 0x43,  /* 0x3D0 */
+            0xEA, 0xB0, 0x00, 0xA0, 0xF5, 0x94, 0x15, 0x05, 0x00, 0xA1, 0x03, 0xCC, 0x0D, 0x08, 0x47, 0x18,  /* 0x3E0 */
+            0x46, 0xBE, 0x00, 0x44, 0x55, 0x7E, 0x0A, 0x84, 0x01, 0x10, 0x6D, 0xF4, 0x69, 0xA4, 0x01, 0x00,  /* 0x3F0 */
+            0x69, 0x96, 0x0A, 0xB0, 0x5A, 0x57, 0xC8, 0x1E, 0x5E, 0xA1, 0x00, 0x00, 0x03, 0xAE, 0xBA, 0x10,  /* 0x400 */
+            0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A,  /* 0x410 */
+            0x54, 0x68, 0x69, 0x73, 0x20, 0x69, 0x73, 0x20, 0x76, 0x6F, 0x6C, 0x61, 0x74, 0x69, 0x6C, 0x65,  /* 0x420 */
+            0x20, 0x52, 0x41, 0x4D, 0x2D, 0x6F, 0x6E, 0x6C, 0x79, 0x20, 0x6D, 0x69, 0x63, 0x72, 0x6F, 0x63,  /* 0x430 */
+            0x6F, 0x64, 0x65, 0x20, 0x66, 0x6F, 0x72, 0x20, 0x4C, 0x69, 0x62, 0x72, 0x65, 0x44, 0x72, 0x69,  /* 0x440 */
+            0x76, 0x65, 0x20, 0x62, 0x79, 0x20, 0x4D, 0x61, 0x6B, 0x65, 0x4D, 0x4B, 0x56, 0x20, 0x2D, 0x20,  /* 0x450 */
+            0x68, 0x74, 0x74, 0x70, 0x3A, 0x2F, 0x2F, 0x77, 0x77, 0x77, 0x2E, 0x6D, 0x61, 0x6B, 0x65, 0x6D,  /* 0x460 */
+            0x6B, 0x76, 0x2E, 0x63, 0x6F, 0x6D, 0x2F, 0x6C, 0x69, 0x62, 0x72, 0x65, 0x64, 0x72, 0x69, 0x76,  /* 0x470 */
+            0x65, 0x2F, 0x0D, 0x0A, 0x43, 0x6F, 0x70, 0x79, 0x72, 0x69, 0x67, 0x68, 0x74, 0x20, 0x28, 0x63,  /* 0x480 */
+            0x29, 0x20, 0x4D, 0x61, 0x6B, 0x65, 0x4D, 0x4B, 0x56, 0x20, 0x74, 0x65, 0x61, 0x6D, 0x2C, 0x20,  /* 0x490 */
+            0x61, 0x6C, 0x6C, 0x20, 0x72, 0x69, 0x67, 0x68, 0x74, 0x73, 0x20, 0x72, 0x65, 0x73, 0x65, 0x72,  /* 0x4A0 */
+            0x76, 0x65, 0x64, 0x2E, 0x0D, 0x0A, 0x46, 0x6F, 0x72, 0x20, 0x75, 0x73, 0x65, 0x20, 0x62, 0x79,  /* 0x4B0 */
+            0x20, 0x4C, 0x47, 0x50, 0x4C, 0x20, 0x4C, 0x69, 0x62, 0x44, 0x72, 0x69, 0x76, 0x65, 0x49, 0x6F,  /* 0x4C0 */
+            0x20, 0x6F, 0x6E, 0x6C, 0x79, 0x2E, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A,  /* 0x4D0 */
+
+        };
+
         /* Second MODE SELECT blob for ID05/XD07U pre-cutoff (1824 bytes = 0x720). */
         /* Captured from MakeMKV USB traffic against BDR-XD07U fw (kernel ID05).   */
         /* Sent after first activation (RB 0x77 shows MMkv) to complete activation. */
@@ -4890,6 +5113,25 @@ static int libredrive_activate(void) {
            all-zero), and the captures show the real sequence goes straight from
            probing into the (expected-to-fail) MODE SELECT with no WB at all. */
 
+        /* pcapng cmd [29] / real-capture txn 35 on 8801/ID58: a RB 0xF1 (Renesas ID,
+           0x30 bytes) immediately precedes the fw-dump read below. Confirmed missing
+           here 2026-12-19 after a fresh cold-power-cycle activation attempt failed on
+           the 8801/ID58 ("211M") drive -- the WB payload was byte-identical to the
+           real capture and MODE SELECT/REQUEST SENSE behaved the same, but the verify
+           came back all-zero instead of MMkv/LbDr. Diffing our pre-MS command sequence
+           against the real capture (txns 35-40) showed we jumped straight to the fw
+           dump (now txn 36) without this leading re-probe (txn 35) first. The old
+           comment below ("sent between first RB 0xF1 and the handler-ptr read")
+           already described this read as coming after SOME first RB 0xF1 -- that first
+           one was simply never implemented. */
+        {
+            UCHAR f1_lead_buf[0x30] = {0};
+            UCHAR f1_lead_sense[SENSE_SIZE] = {0};
+            int   f1_lead_st = rb_data(0xF1, 0, f1_lead_buf, 0x30, f1_lead_sense);
+            printf("[LD]   RB 0xF1 (pre-MS lead probe, real-capture txn 35): %s\n",
+                   f1_lead_st == 0 ? "GOOD" : "FAIL");
+        }
+
         /* pcapng cmd [30]: RB 0xB0+0x0004 (fw dump, 0xA4 bytes) — sent between first RB 0xF1
            and the handler-ptr read. We were skipping this; add it to match MakeMKV exactly. */
         {
@@ -4964,31 +5206,52 @@ static int libredrive_activate(void) {
             int ms_st = -1;
             UCHAR ms_sense[SENSE_SIZE] = {0};
             /* Attempt 1: PF=1 (exact MakeMKV CDB).
-               Dispatch key is PLATFORM + KERNEL ID together, not kernel ID alone --
-               kernel ID "ID69" is shared across multiple platforms/drives that need
-               different blobs (confirmed 2026-12-19: a BDR-XD05 crossflashed to
-               XD06U firmware reports platform 0x8B30 / kernel ID69, same kernel ID
-               as other families, but needs its own blob).
+               Dispatch is by PLATFORM + KERNEL ID together, not kernel ID alone
+               or a single shared blob.
 
-               0x8B30 + ID69 (confirmed real BDR-XD06U/crossflashed-XD05, by capture,
-                 2026-12-19): 0x770-byte blob (modesel_xd07u_1_06_warm), CDB
-                 param_len=0x0770. This replaces the former ms_id69_blob (0x4E0
-                 bytes) -- CORRECTED 2026-12-19, second pass: the 0x4E0-byte blob IS
-                 the real trigger after all. Full-sequence re-check of makemkv_XD06U.pcapng
-                 shows BOTH blob sizes appear in that single capture, at different times:
-                 the 0x4E0-byte MODE SELECT fires first and is followed 3ms later by the
-                 real WB buf=0xB0 offset=0x0E20 handler-patch and a successful RB 0x77
-                 verify (MMkv/LbDr). The 0x770-byte MODE SELECT (modesel_xd07u_1_06_warm)
-                 fires separately ~500ms later as a periodic re-attempt, with NO WB patch
-                 following it at all -- it's redundant, sent after the drive is already
-                 active from the first round. So 0x4E0 is the one that actually matters;
-                 0x770 was a red herring from only checking which blob a capture contains,
-                 not which one precedes the real WB trigger.
-               ID05 (XD07U): 0x720-byte blob, CDB param_len=0x0720 -- unchanged,
-                 not implicated by today's finding. */
+               CORRECTED 2026-12-19: a prior pass here generalized ms_id69_blob
+               (reverse-engineered from the 0x8B30/ID69 drive) into a single
+               "generic pre-cutoff blob" also used for 0x8801/ID58 and any other
+               platform, reasoning that since the overall SEQUENCE (MODE SELECT
+               1248 bytes FAIL SK=05/26 -> REQUEST SENSE -> WB -> RB 0x77 verify)
+               was identical across three real captures, the BLOB itself must be
+               too. That was wrong: a real MakeMKV capture taken directly on the
+               8801/ID58 ("211M") drive and byte-diffed against ms_id69_blob shows
+               the first 208 bytes (the plaintext "This is volatile RAM-only
+               microcode..." header) match, but 600 of the remaining 1040 bytes
+               differ. The blob content IS platform-specific even though the
+               surrounding activation sequence is not -- MODE SELECT fails the
+               same expected way (SK=05/26) regardless of which platform's blob
+               is sent, so sending the wrong one looks identical right up until
+               the RB 0x77 verify, which then comes back all-zero because the
+               wrong microcode never actually loaded. This is almost certainly
+               why activation kept failing on this drive even after the WB
+               payload, handler ptrs, and full pre-MS command sequence were all
+               confirmed to match the real capture exactly.
+               ID05 (XD07U): 0x720-byte blob (ms_id05_blob2), CDB param_len=0x0720.
+               0x8B30/ID69: 0x4E0-byte blob (ms_id69_blob), CDB param_len=0x04E0.
+               0x8801/ID58 ("211M"): its own 0x4E0-byte blob (ms_8801_id58_blob),
+                 captured directly from this drive's own MakeMKV session.
+               Anything else: REFUSED outright (2026-12-19) -- there is no safe
+               fallback blob. A prior version of this code fell back to
+               ms_id69_blob with an "UNVERIFIED" label for any unrecognized
+               platform/kernelID, reasoning that MODE SELECT always fails the
+               same expected way regardless of blob content so a wrong guess
+               was at worst a silent verify-failure. That reasoning is only
+               half right: MODE SELECT itself is harmless either way, but WB
+               (which this code sends unconditionally, win or lose on MODE
+               SELECT) is NOT provably harmless on every drive -- this exact
+               activation path already produced one real hardware incident
+               this session (a different drive's LED cut out and it went
+               completely unresponsive after a WB write, recovered only by a
+               power cycle). We don't have enough drives tested to be
+               confident an unverified blob's WB write is always a no-op on
+               a mismatch; refusing and telling the user to capture a real
+               MODE SELECT blob for this platform is safer than guessing. */
             {
                 int is_id05    = (strncmp(g_kernelID, "ID05", 4) == 0);
                 int is_8b30_69 = (g_driveID == 0x8B30 && strncmp(g_kernelID, "ID69", 4) == 0);
+                int is_8801_58 = (g_driveID == 0x8801 && strncmp(g_kernelID, "ID58", 4) == 0);
                 UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
                 const UCHAR *ms_blob;
                 size_t ms_blob_len;
@@ -4997,29 +5260,38 @@ static int libredrive_activate(void) {
                     ms_cdb[7] = 0x07; ms_cdb[8] = 0x20;
                     ms_blob = ms_id05_blob2; ms_blob_len = sizeof(ms_id05_blob2);
                     ms_variant_label = "ID05 blob (0x720)";
+                } else if (is_8801_58) {
+                    ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
+                    ms_blob = ms_8801_id58_blob; ms_blob_len = sizeof(ms_8801_id58_blob);
+                    ms_variant_label = "0x8801/ID58 blob (0x4E0, drive's own capture)";
                 } else if (is_8b30_69) {
                     ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
                     ms_blob = ms_id69_blob; ms_blob_len = sizeof(ms_id69_blob);
-                    ms_variant_label = "0x8B30/ID69 blob (0x4E0, WB-triggering variant)";
+                    ms_variant_label = "0x8B30/ID69 blob (0x4E0)";
                 } else {
-                    /* Unconfirmed platform+kernelID combo -- no real capture backs this
-                       blob for anything other than 8B30/ID69 or ID05. Send it anyway
-                       (MODE SELECT failure is tolerated/expected either way) but flag
-                       loudly that this combination hasn't been verified against a
-                       real capture, so a wrong blob here isn't mistaken for a working one. */
-                    ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
-                    ms_blob = ms_id69_blob; ms_blob_len = sizeof(ms_id69_blob);
-                    ms_variant_label = "ID69 blob (0x4E0) -- UNVERIFIED for this platform/kernelID, no real capture confirms it";
+                    printf("[LD]   Platform 0x%04X/%s has no known MODE SELECT blob -- refusing to guess.\n",
+                           (unsigned)g_driveID, g_kernelID);
+                    printf("[LD]   Sending the wrong blob's WB patch is not confirmed safe on every drive\n");
+                    printf("[LD]   (one already went unresponsive this way on a different platform).\n");
+                    printf("[LD]   Capture this drive's own MakeMKV MODE SELECT blob and add it before retrying.\n\n");
+                    goto pre_cutoff_failed;
                 }
+                /* No-autosense variant (2026-12-19 experiment): don't let the port
+                   driver auto-fetch/clear sense on our behalf here. A real capture
+                   never shows more than one REQUEST SENSE between MODE SELECT and
+                   WB; our own explicit REQUEST SENSE below should be that one and
+                   only one, and should see the still-pending SK=05/26 -- not a
+                   condition an invisible auto-sense already consumed. ms_sense is
+                   left zeroed since this path doesn't populate it (the MODE SELECT
+                   failure here is expected regardless of its sense content). */
                 memset(ms_sense, 0, SENSE_SIZE); ms_st = 0;
-                send_scsi(g_hDrive, ms_cdb, 10,
-                          (UCHAR *)ms_blob, (DWORD)ms_blob_len,
-                          SCSI_IOCTL_DATA_OUT, ms_sense, &ms_st);
+                send_scsi_noauto(g_hDrive, ms_cdb, 10,
+                                 (UCHAR *)ms_blob, (DWORD)ms_blob_len,
+                                 SCSI_IOCTL_DATA_OUT, &ms_st);
                 printf("[LD]   MODE SELECT(10) PF=1 (%zu bytes, %s): %s",
                        ms_blob_len, ms_variant_label,
                        ms_st == 0 ? "GOOD" : "FAIL");
-                if (ms_st) printf(" (SK=%02X ASC=%02X ASCQ=%02X)",
-                                  ms_sense[2]&0x0F, ms_sense[12], ms_sense[13]);
+                if (ms_st) printf(" (no-autosense: sense not fetched here, see REQ SENSE below)");
                 printf("\n");
             }
             /* No PF=0 retry: MakeMKV capture shows only a single PF=1 attempt.

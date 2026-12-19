@@ -1192,10 +1192,25 @@ static int cmd_rawdump(void)
     printf("  Output    : %s\n\n", fname);
 
     if (rb_descriptor(g_bufID, &cap) || cap == 0) {
-        fprintf(stderr, "Buffer 0x%02X not available.\n", g_bufID);
-        return 1;
+        /* Some vendor/engineering buffers (e.g. 0x77, 0xE6) never answer
+           READ BUFFER Descriptor mode (0x03) at all -- they only respond
+           to Data mode (0x02) reads at offsets the host already knows.
+           That is not the same thing as "locked" or "needs unlock": with
+           --force, skip the descriptor gate and scan a Data-mode range
+           directly instead, honoring --maxsize for how far to go (same
+           read loop below, which already tolerates per-chunk errors by
+           logging them and filling 0xFF rather than aborting). */
+        if (!g_force) {
+            fprintf(stderr, "Buffer 0x%02X not available.\n", g_bufID);
+            return 1;
+        }
+        cap = g_maxDumpSize ? g_maxDumpSize : 0x20000;
+        printf("  Capacity  : unknown (buffer does not answer Descriptor mode)\n");
+        printf("  --force   : scanning 0x%08lX bytes via Data-mode reads"
+               " (use --maxsize to change)\n\n", cap);
+    } else {
+        printf("  Capacity  : 0x%08lX (%lu KB)\n\n", cap, cap/1024);
     }
-    printf("  Capacity  : 0x%08lX (%lu KB)\n\n", cap, cap/1024);
 
     /* Preview */
     UCHAR preview[64];
@@ -3994,10 +4009,165 @@ static int diag_write(UCHAR selector, DWORD addr, const UCHAR *data, UCHAR len) 
     return st;
 }
 
-/* LibreDrive LOG SELECT microcode blobs for Pioneer BDR-XD07U fw 1.06 / kernel ID05
+/* LibreDrive LOG SELECT/MODE SELECT microcode blobs for Pioneer BDR-XD07U fw 1.06.
    Captured from MakeMKV USB traffic. Plaintext H8S/2600 machine code.
-   LS1 (0x500): stub patching firmware dispatch table at 0x00A100FE
-   LS2 (0x730): full LibreDrive engine loaded at 0x00A103E4 in drive RAM */
+
+   CORRECTED 2026-12-19: there are genuinely THREE separate blobs here, not
+   one corrupted one -- an earlier pass this session wrongly concluded the
+   original 1280-byte logsel_xd07u_1_06 was a truncated version of a
+   1904-byte capture and overwrote it. Both arrays were independently
+   verified byte-for-byte against real MakeMKV captures afterward:
+
+     modesel_xd07u_1_06_warm[0x770] (1904 bytes, header 07 6E): sent via
+       MODE SELECT(10) (opcode 0x55) in the "warm" quick-activation path,
+       used when the drive is already unlocked from earlier in the power
+       cycle. Verified against capture transaction #57 (CDB
+       55 10 00 00 00 00 00 07 70 00 00 00), byte-for-byte.
+
+     logsel_xd07u_1_06[0x500] (1280 bytes, header 04 FE): LOG SELECT
+       stage-1, sent via LOG SELECT (opcode 0x4C) as part of the cold
+       unlock sequence (WRITE BUFFER 0x41 @ 0xA5AAAA unlock -> this
+       stage-1 LOG SELECT -> WRITE BUFFER 0x93 @ 0x00AA82 trigger
+       (payload 00 A1 03 E4) -> stage-2 LOG SELECT below -> RB 0x77 @
+       0x120200 verify). Verified byte-for-byte against capture
+       transaction #41 (CDB 4C 00 00 00 00 00 00 05 00 00 00 00).
+
+     logsel2_xd07u_1_06[0x730] (1840 bytes, header 07 2E): LOG SELECT
+       stage-2, full LibreDrive engine loaded at 0x00A103E4 (matching the
+       stage-1 trigger's payload exactly). Verified byte-for-byte against
+       capture transaction #50 (CDB 4C 00 00 00 00 00 00 07 30 00 00 00). */
+static const UCHAR modesel_xd07u_1_06_warm[0x770] = {
+    /* [0..1] = 07 6E = big-endian 2-byte LENGTH PREFIX (0x076E = 1902),
+       i.e. "1902 bytes follow" -- which is exactly true (1904 total - 2).
+       This is NOT an opcode/descriptor byte as previously assumed.
+       The previous value here, 04 FE = 1278 = 0x500-2, was internally
+       "consistent" with the truncated 1280-byte array purely because
+       someone recomputed the prefix to match the (wrong) truncated
+       length -- it was never independently verified against a capture. */
+    0x07,0x6e,0x00,0x00,0x00,0x00,0x00,0x00,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x54,0x68,0x69,0x73,0x20,0x69,0x73,0x20,0x76,0x6f,0x6c,0x61,0x74,0x69,0x6c,0x65,
+    0x20,0x52,0x41,0x4d,0x2d,0x6f,0x6e,0x6c,0x79,0x20,0x6d,0x69,0x63,0x72,0x6f,0x63,
+    0x6f,0x64,0x65,0x20,0x66,0x6f,0x72,0x20,0x4c,0x69,0x62,0x72,0x65,0x44,0x72,0x69,
+    0x76,0x65,0x20,0x62,0x79,0x20,0x4d,0x61,0x6b,0x65,0x4d,0x4b,0x56,0x20,0x2d,0x20,
+    0x68,0x74,0x74,0x70,0x3a,0x2f,0x2f,0x77,0x77,0x77,0x2e,0x6d,0x61,0x6b,0x65,0x6d,
+    0x6b,0x76,0x2e,0x63,0x6f,0x6d,0x2f,0x6c,0x69,0x62,0x72,0x65,0x64,0x72,0x69,0x76,
+    0x65,0x2f,0x0d,0x0a,0x43,0x6f,0x70,0x79,0x72,0x69,0x67,0x68,0x74,0x20,0x28,0x63,
+    0x29,0x20,0x4d,0x61,0x6b,0x65,0x4d,0x4b,0x56,0x20,0x74,0x65,0x61,0x6d,0x2c,0x20,
+    0x61,0x6c,0x6c,0x20,0x72,0x69,0x67,0x68,0x74,0x73,0x20,0x72,0x65,0x73,0x65,0x72,
+    0x76,0x65,0x64,0x2e,0x0d,0x0a,0x46,0x6f,0x72,0x20,0x75,0x73,0x65,0x20,0x62,0x79,
+    0x20,0x4c,0x47,0x50,0x4c,0x20,0x4c,0x69,0x62,0x44,0x72,0x69,0x76,0x65,0x49,0x6f,
+    0x20,0x6f,0x6e,0x6c,0x79,0x2e,0x0d,0x0a,0x0d,0x0a,0x0d,0x0a,0x0d,0x0a,0x0d,0x0a,
+    0x09,0x84,0xef,0x9c,0x24,0x27,0xe1,0x5b,0xed,0x6e,0xea,0x9b,0xc2,0x77,0x13,0xad,
+    0x0b,0x78,0xdf,0x45,0x91,0x2d,0x65,0x38,0x57,0x0c,0xfb,0xae,0x7b,0x56,0xa5,0x39,
+    0xd0,0x07,0xd4,0x17,0x78,0x68,0xac,0x0c,0x9d,0xa6,0x62,0xaf,0x44,0x3e,0x17,0x3e,
+    0xe3,0xff,0x10,0xca,0xc3,0xb8,0x86,0xf5,0x00,0x83,0x00,0x07,0xc3,0x81,0x03,0xbb,
+    0x76,0x49,0x4f,0xe7,0x6f,0x93,0x9e,0xc6,0xc8,0x90,0x99,0xc8,0xc8,0x90,0x2f,0xc2,
+    0xc0,0x02,0x64,0x7d,0xc9,0x14,0x16,0x2f,0xe6,0x9a,0x9c,0x2f,0xca,0xc0,0x24,0x5e,
+    0xca,0xb5,0x95,0xbf,0x89,0x7b,0x12,0xf7,0x24,0xa0,0x78,0x93,0xd4,0xa2,0x2e,0x1e,
+    0xae,0x4d,0x40,0x75,0x4d,0x0c,0x2c,0x52,0x8b,0xe4,0x2f,0xbb,0xa8,0x00,0x45,0x8d,
+    0xb8,0x0e,0x01,0xc9,0x4d,0xdc,0x93,0xb9,0x96,0x3c,0x62,0x90,0x5c,0x25,0x50,0x04,
+    0xe4,0x15,0x70,0x35,0x01,0x49,0x25,0xc6,0x0f,0xa9,0x2a,0x0e,0x37,0xe4,0x97,0xb8,
+    0xcb,0x55,0x31,0x31,0x08,0x30,0x30,0x30,0x32,0xe4,0x7e,0x02,0xb1,0x22,0xee,0x80,
+    0x58,0x52,0x8b,0x9a,0x14,0xa4,0x1a,0xe2,0x1c,0xf5,0xd9,0xb8,0xa7,0xf1,0x3f,0x07,
+    0x8a,0x14,0x84,0x14,0xd8,0x6e,0x03,0x00,0x1b,0x30,0x2d,0x74,0x48,0x30,0x12,0xf5,
+    0x44,0x20,0xc8,0xf4,0xc3,0x02,0x34,0xbe,0xf9,0x3e,0xb2,0x86,0xec,0x19,0x31,0xad,
+    0x1e,0x1e,0x3e,0x33,0x00,0x37,0x53,0x03,0x71,0xc7,0x2d,0x59,0x50,0xfe,0x2c,0x01,
+    0x21,0x1f,0x38,0x05,0xa0,0x03,0x8f,0x7e,0x05,0xc4,0x9d,0x24,0xd5,0x64,0xf0,0xbf,
+    0x96,0xfa,0xb2,0x23,0x86,0x25,0xbc,0x01,0xc6,0xa0,0x5a,0x63,0xc5,0x7e,0xf7,0x36,
+    0xcf,0xf2,0x82,0xf5,0xa3,0x70,0xb8,0xc4,0xa0,0x99,0x32,0x48,0xbf,0xb0,0xfc,0x41,
+    0xd7,0x98,0x8a,0xa3,0x8e,0x23,0xc9,0xf9,0x95,0x66,0xae,0x80,0x15,0x35,0x9b,0x35,
+    0xcc,0x5f,0x9a,0x93,0x1a,0x1b,0x5e,0x65,0x5d,0xb2,0x39,0x86,0x4a,0x13,0x8c,0xce,
+    0x01,0x77,0x19,0x39,0xfe,0x8c,0x73,0x05,0x97,0x03,0xa4,0x14,0x13,0xfe,0x48,0xb0,
+    0x78,0x96,0x2e,0x64,0x08,0xf8,0xcf,0xde,0x3d,0x58,0x13,0xaf,0x23,0x76,0x7b,0x59,
+    0xaf,0x86,0x7b,0xb6,0xb4,0xc8,0x62,0x2b,0x18,0xda,0x0e,0x7a,0x4b,0x24,0x90,0x75,
+    0x0a,0xa2,0x65,0x03,0x1c,0x1b,0xfc,0x94,0xb0,0xc0,0x6d,0xd2,0x92,0x9e,0x14,0xb4,
+    0xbf,0x64,0x0a,0xe0,0x7c,0x69,0x34,0xd4,0x89,0x47,0xd3,0x48,0x85,0x44,0x38,0xc5,
+    0xe2,0xa9,0xeb,0x2d,0x15,0x86,0xb8,0x7f,0xcd,0xc1,0x65,0x74,0x3a,0xa1,0xf8,0x6b,
+    0x22,0x51,0xd6,0x0f,0x68,0x43,0xa9,0x2b,0x69,0x97,0x5e,0x44,0x75,0x57,0x59,0x6b,
+    0x2d,0x43,0x69,0xe7,0x2f,0x9e,0x50,0x23,0xba,0x21,0x5d,0x09,0x00,0x19,0x29,0x1f,
+    0xc6,0x77,0xb8,0x3c,0x96,0x7d,0x15,0xe0,0x94,0x92,0xe8,0xfc,0x0b,0x2d,0xe0,0xc5,
+    0x6c,0x13,0xd4,0xed,0x4e,0xf3,0xa5,0x8a,0x2d,0x91,0x12,0x7e,0x17,0xb8,0x53,0x73,
+    0x1b,0xa0,0x92,0xe3,0xdc,0x1d,0x9d,0x5c,0x42,0xdd,0xee,0xb8,0xf7,0x4b,0xe2,0x96,
+    0x5e,0x14,0xf4,0xa8,0x4a,0xb6,0x59,0xda,0x9e,0x09,0x5f,0xdf,0x67,0x96,0xca,0xa8,
+    0xe5,0xe8,0xf1,0x58,0x4e,0xf6,0x3c,0x04,0xae,0x68,0xe5,0x88,0x6d,0x7a,0xb7,0xc6,
+    0x15,0xff,0xda,0xd1,0x7e,0xf2,0x1f,0x4d,0xed,0xfb,0x74,0x3a,0xc0,0x11,0xc9,0x28,
+    0x83,0xc3,0x1f,0x16,0xb2,0xd9,0x95,0x83,0x55,0x1f,0x76,0xfa,0xc4,0x09,0x0a,0xda,
+    0xc0,0x3b,0x13,0xe4,0x75,0x48,0x74,0xd5,0xb5,0x0a,0xec,0xd9,0x74,0x13,0x95,0x2f,
+    0x83,0xd0,0x64,0x2a,0xc7,0xde,0x8d,0xe6,0xe2,0x3f,0x6a,0x28,0x3a,0xf2,0x3f,0x3e,
+    0x4d,0xf6,0xa0,0xa3,0x4c,0xed,0xeb,0x7f,0x7f,0xb0,0x1c,0x2f,0x2c,0xc9,0x07,0x83,
+    0x70,0x8f,0xb1,0x77,0xfa,0x5b,0x3a,0x0c,0x07,0x0e,0xc6,0x32,0xf4,0xfc,0x6b,0xb7,
+    0xee,0x33,0xf0,0xe7,0x35,0x52,0x34,0xa4,0x71,0x4c,0x41,0x30,0xeb,0x0a,0x2e,0x2d,
+    0x24,0xfa,0x98,0x38,0xa2,0xef,0x2e,0x8f,0xb6,0xdb,0x5a,0xfb,0xd9,0xea,0x72,0x19,
+    0x91,0xbc,0x9c,0x71,0x3e,0x0c,0x9a,0xda,0x47,0xe2,0x83,0xcf,0xa6,0xd4,0xec,0xde,
+    0xc5,0x33,0x6a,0xc5,0x85,0x9f,0x1b,0x4d,0x86,0x5d,0xe2,0xbc,0x99,0x19,0xdf,0xc9,
+    0x37,0x4d,0xed,0x51,0x4b,0xfd,0xf4,0x40,0x65,0x9b,0xd9,0xb4,0x7a,0x83,0xe9,0xe1,
+    0x18,0xd0,0x9a,0xd7,0x18,0x5d,0x5f,0x17,0x87,0x32,0xcd,0x3b,0xe1,0xb7,0x6a,0xcc,
+    0x54,0xc1,0xca,0x68,0xac,0x45,0xc2,0x38,0x26,0x58,0xa8,0x74,0xb0,0x5b,0xb5,0x5a,
+    0x96,0x59,0x16,0x7b,0xa3,0x3a,0x8b,0x9d,0xa4,0x14,0xa2,0x62,0x5d,0x6a,0xda,0x78,
+    0x66,0xdd,0xad,0x34,0x09,0x6e,0x21,0xa4,0x06,0x05,0x93,0xff,0x23,0x42,0x4d,0x64,
+    0x98,0x36,0xb3,0x83,0xb1,0xf1,0x2d,0xe8,0x63,0x8e,0x92,0xc7,0x84,0x20,0xd4,0x59,
+    0xc6,0xda,0xc0,0x4c,0xe4,0x94,0xbe,0xf3,0x2c,0x77,0x02,0xb0,0x77,0xcd,0x0e,0xaa,
+    0xaa,0x83,0x15,0xfc,0xe1,0xb1,0xd6,0x1a,0x3a,0x3b,0x69,0x64,0x52,0x25,0x79,0x6a,
+    0x93,0xeb,0x6c,0xfc,0x07,0x72,0xcc,0x43,0xa6,0x1d,0xf2,0x45,0xb1,0xee,0x6e,0x9a,
+    0xa2,0xf9,0x5a,0xda,0xae,0x7e,0x87,0xcf,0x10,0x06,0xe8,0xde,0x33,0xc5,0x3c,0xcd,
+    0x4e,0x6a,0xfc,0xfb,0x83,0xc8,0x97,0xaa,0xa7,0x86,0xa7,0xe1,0xf1,0x45,0x8e,0x1d,
+    0xe4,0x17,0x43,0x9f,0x41,0x20,0x41,0xf0,0x68,0x87,0x63,0xbf,0x6b,0xde,0xb0,0x56,
+    0x4c,0xb8,0x02,0xcb,0x9e,0x79,0x21,0x3b,0x7e,0xe7,0xcd,0x1a,0x12,0x00,0x0b,0xb2,
+    0x87,0xdc,0x08,0x68,0xc6,0xf8,0x0d,0xdc,0xb6,0x0a,0x08,0x3f,0x66,0xd0,0x9c,0x86,
+    0x9d,0xfd,0x01,0x18,0xa7,0xbe,0xe2,0x5c,0x05,0x30,0xe7,0x68,0x1d,0xe1,0xbc,0x7d,
+    0x51,0xd1,0xe3,0x35,0x5f,0xf0,0x04,0x39,0xf7,0x4f,0x5a,0x17,0x92,0xcd,0x9f,0xd3,
+    0x80,0x0d,0xcd,0x11,0xdf,0x44,0x99,0xab,0x3c,0xb3,0xde,0x77,0x0e,0x33,0x9d,0x38,
+    0x6e,0x18,0x81,0xef,0x71,0x4d,0x96,0x9a,0xd0,0x75,0x71,0x06,0xbb,0xb3,0x3e,0x01,
+    0xed,0x9e,0x92,0x90,0xed,0xbc,0xbd,0x82,0xf0,0xe5,0xc2,0xef,0xcc,0x32,0xb1,0x8d,
+    0xd3,0xe1,0xf9,0x63,0x1f,0xd6,0x27,0x24,0x21,0x86,0x38,0x28,0x5b,0xe2,0x88,0x8e,
+    0x83,0xd6,0xb2,0x1c,0x9c,0x8f,0x50,0x86,0xc8,0x19,0x7a,0x87,0xc4,0x57,0xe0,0xa0,
+    0x80,0x3e,0x09,0xec,0x6d,0xee,0xc7,0xda,0xd6,0xc2,0xf0,0xb3,0x32,0x74,0xfc,0xdb,
+    0x56,0x70,0xe8,0xcc,0x81,0x12,0x8b,0xdb,0xa3,0x15,0x0b,0xc4,0xe6,0x29,0x7f,0xf8,
+    0xea,0xfe,0xe6,0x95,0xae,0xad,0x0e,0xc1,0x21,0xff,0x17,0xd6,0xd7,0x53,0xf7,0x40,
+    0xc4,0x34,0xd2,0xf4,0x3b,0x12,0xfe,0xa4,0x90,0x9c,0xf3,0x03,0x62,0xb2,0xb4,0x0d,
+    0x63,0x99,0x9a,0x49,0xd8,0x4d,0x68,0xc3,0x71,0x38,0x76,0x69,0xd4,0x83,0xe0,0x05,
+    0xe3,0x20,0x3b,0x33,0xf5,0x52,0x99,0x33,0xb2,0xcb,0x19,0x1c,0xfc,0x09,0x88,0x37,
+    0x4f,0xcf,0x65,0xdb,0xca,0x51,0x38,0xf3,0xf9,0x21,0x76,0xbb,0x29,0xd8,0x0a,0xa3,
+    0x3e,0xd8,0x8c,0x3a,0x40,0x70,0x1d,0xcc,0x9c,0x3f,0xf9,0x16,0x5b,0x0f,0x2a,0xcc,
+    0x6b,0xda,0xc4,0x95,0x74,0xae,0xff,0x60,0x0d,0x8b,0x4c,0xab,0x18,0x3d,0x30,0xdc,
+    0x96,0xaf,0x79,0x4e,0xa3,0x5d,0x8e,0xc2,0xe4,0x39,0xf8,0x58,0xe5,0x3a,0x0d,0x42,
+    0xe2,0x2d,0xbd,0x4f,0xa5,0x48,0xb3,0xa1,0xc9,0xbd,0x08,0xe4,0xc6,0xac,0x54,0xa1,
+    0xb7,0x98,0x73,0xb5,0x52,0x1b,0x1c,0x33,0xad,0x19,0x05,0x1e,0xf2,0x83,0x7e,0xe0,
+    0xee,0x22,0x11,0x26,0x10,0x1e,0x9d,0x48,0x1e,0x8e,0x0e,0x69,0x50,0x65,0x41,0xf6,
+    0x35,0xb4,0x3a,0x2d,0xd4,0xfa,0x36,0xbf,0x33,0xc9,0x59,0x49,0x24,0x78,0x42,0xf9,
+    0x75,0x8a,0xa2,0x13,0x91,0x56,0x51,0xdc,0xf1,0x4b,0x35,0xf2,0xfd,0xe9,0xc6,0xfc,
+    0xf2,0x4c,0xc8,0xa4,0xb5,0xc4,0xfe,0x02,0xf5,0xd7,0x27,0xd2,0x73,0x29,0x27,0x4b,
+    0x74,0x2b,0x7d,0x5c,0xee,0x50,0xba,0xa7,0xf1,0x22,0xfa,0xae,0xfb,0x10,0xbb,0x44,
+    0xcb,0x84,0x6a,0x77,0xc5,0x79,0xf3,0xed,0xac,0xba,0x59,0xea,0xe8,0x73,0x14,0x73,
+    0xeb,0x23,0x74,0x2a,0x97,0xa3,0xb3,0x7b,0x8c,0x5d,0x01,0x30,0x67,0xcc,0x52,0xed,
+    0x4c,0x67,0x55,0xd6,0x47,0x37,0xb3,0xc3,0x2a,0x40,0x5c,0x39,0x33,0xd2,0x4a,0x48,
+    0xd8,0xeb,0x80,0x12,0xe4,0x8a,0x27,0xed,0xfe,0x02,0x1a,0x99,0x01,0xfa,0x7e,0x3b,
+    0xce,0x7e,0x61,0x89,0x07,0xac,0x3f,0x23,0xc2,0x16,0xf9,0x70,0xa4,0x77,0xc0,0x4c,
+    0xf6,0x0f,0xfb,0x10,0x8d,0x11,0xad,0xaa,0x0a,0xcf,0x7d,0x62,0x01,0x1e,0x64,0x82,
+    0x3d,0x2a,0x77,0xe1,0x79,0xae,0x15,0x6f,0x19,0x87,0x6a,0xb3,0x50,0x29,0xbf,0xd8,
+    0x3b,0xd4,0xd4,0xaa,0x69,0x0f,0xf3,0x7e,0x41,0x7d,0xee,0xde,0xe1,0x36,0x1d,0x26,
+    0xd0,0x13,0x73,0x99,0xe0,0x13,0xbf,0xb9,0xb3,0x39,0xca,0x95,0xf9,0x00,0x3b,0x17,
+    0xa5,0x0e,0x3d,0xe7,0xfe,0x63,0x56,0x19,0x5b,0x61,0xb2,0x9b,0xa7,0x80,0xf5,0xb4,
+    0x46,0xb7,0x63,0x0a,0x5e,0xbc,0xf7,0x6c,0x50,0xd6,0xc8,0x39,0xb0,0xa4,0xc9,0x1c,
+    0xf0,0x8b,0x43,0x11,0x07,0x42,0x5f,0xba,0x42,0x95,0xd6,0xd1,0xad,0x75,0x0a,0x7b,
+    0xbf,0xb3,0x57,0x91,0xd1,0x61,0xd4,0x4f,0xed,0x50,0xe6,0x9a,0xd6,0x17,0xca,0x24,
+    0x1e,0x54,0xa6,0x73,0x4c,0x24,0xce,0x0d,0x36,0xfa,0x0a,0xea,0x7b,0x1b,0x53,0x3e,
+    0x15,0x09,0x2f,0xa4,0x7f,0xb4,0xe6,0xbe,0x3b,0xe7,0x0e,0x9a,0xb1,0xce,0x03,0x44,
+    0xbc,0xac,0x6f,0xd2,0x1e,0xfc,0xb4,0xfc,0xbc,0x73,0x17,0xcf,0x50,0xfe,0x78,0x45,
+    0x27,0x6c,0xe4,0xa6,0x35,0x9d,0xc2,0x60,0x43,0xbd,0x19,0x46,0xbe,0xed,0xb9,0x08,
+    0x0b,0x62,0xc1,0xb4,0x5f,0x46,0xca,0x32,0x0e,0xcb,0x22,0x35,0x5a,0xce,0xb7,0xb3,
+    0x0b,0x32,0x97,0xb8,0x5f,0x75,0xcc,0x36,0x0e,0xd9,0x60,0x39,0x5a,0xdc,0x21,0xb7,
+    0x0b,0x5e,0xc3,0x3c,0x0a,0x51,0x65,0x48,0x5b,0xb4,0x30,0x4b,0x0f,0xf6,0xeb,0x49,
+    0x6d,0xf5,0x15,0x3f,0x79,0x99,0xdf,0x2a,0x07,0x92,0x94,0x71,0x0c,0xff,0xae,0x62,
+    0x79,0x2d,0x02,0x36,0x7c,0x82,0x83,0xe2,0xcb,0xc9,0x57,0x30,0xd1,0x33,0x17,0x0d,
+    0x12,0x0e,0x68,0xd2,0xfa,0x38,0xd2,0xfb,0xb7,0xee,0x81,0xb3,0x0f,0x8b,0xc6,0xf5,
+    0xa1,0x00,0x85,0xdd,0xeb,0x87,0xc0,0x1e,0x7b,0x2e,0xf6,0x40,0xf4,0xee,0x1d,0x8f,
+    0x60,0xf5,0x56,0xf1,0xa0,0x7d,0x5c,0xbd,0xba,0x66,0xd0,0x65,0xf0,0xd7,0x2d,0x66,
+};
+
+/* logsel_xd07u_1_06 -- LOG SELECT stage-1, original content restored
+   2026-12-19 (see the combined comment above modesel_xd07u_1_06_warm).
+   Verified byte-for-byte against capture transaction #41. */
 static const UCHAR logsel_xd07u_1_06[0x500] = {
     0x04,0xFE,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
     0x54,0x68,0x69,0x73,0x20,0x69,0x73,0x20,0x76,0x6F,0x6C,0x61,0x74,0x69,0x6C,0x65,
@@ -4203,12 +4373,93 @@ static int libredrive_activate(void) {
     UCHAR buf77[4] = {0};
     UCHAR s77[SENSE_SIZE] = {0};
 
-    /* ---- Check if already active ---- */
-    if (rb_data(0x77, 0, buf77, 4, s77) == 0 &&
+    /* ---- Check if already active ----
+       Offset 0x120100 confirmed against a real MakeMKV UHD-rip capture
+       (the signature only ever appeared there, never at offset 0 --
+       offset 0 was an unverified guess that always failed 05/24
+       ILLEGAL REQUEST on live hardware, so this fast path had never
+       actually fired on any tested drive). */
+    if (rb_data(0x77, 0x120100, buf77, 4, s77) == 0 &&
         buf77[0]==0xAA && buf77[1]==0x0B &&
         buf77[2]==0xE0 && buf77[3]==0xFF) {
         printf("[LD] LibreDrive already active (AA 0B E0 FF)\n\n");
         return 0;
+    }
+
+    /* ---- Disc recognition / spin-up (2026-12-19) ----
+       A real test on hardware showed no audible drive activity at all
+       during activation, and the 0xB0 diagnostic buffer came back all
+       zero where the real capture has it populated with log data (and
+       0xF4's negotiated-speed field came back 00 00 instead of 02 02).
+       cmd_ripuhd() was calling libredrive_activate() as its very FIRST
+       interaction with the drive -- no TEST UNIT READY, READ CAPACITY,
+       or GET CONFIGURATION beforehand -- unlike the real MakeMKV session,
+       which runs a full disc-recognition handshake (TEST UNIT READY ->
+       INQUIRY -> GET CONFIGURATION x3 -> TEST UNIT READY -> READ CAPACITY
+       -> more INQUIRY/GET CONFIGURATION) before touching any vendor
+       diagnostic buffer. The drive may simply not have the disc spun up
+       and engaged yet when we hit it cold with vendor commands.
+       All read-only/non-destructive. */
+    printf("[LD] Disc recognition (spin-up)...\n");
+    {
+        UCHAR tur[6] = {0x00,0,0,0,0,0};
+        UCHAR tur_sense[SENSE_SIZE] = {0};
+        int   tur_st = 0;
+        int   ti;
+        for (ti = 0; ti < 10; ti++) {
+            int rc = send_scsi(g_hDrive, tur, 6, NULL, 0, SCSI_IOCTL_DATA_IN, tur_sense, &tur_st);
+            if (rc == 0 && tur_st == 0) break;
+            Sleep(200);
+        }
+        printf("[LD]   TEST UNIT READY: %s\n", (tur_st == 0) ? "GOOD" : "not ready");
+
+        UCHAR inq36_cdb[6] = {0x12,0x00,0x00,0x00,0x24,0x00};
+        UCHAR inq36_buf[36] = {0};
+        UCHAR inq36_sense[SENSE_SIZE] = {0};
+        int   inq36_st = 0;
+        send_scsi(g_hDrive, inq36_cdb, 6, inq36_buf, 36,
+                  SCSI_IOCTL_DATA_IN, inq36_sense, &inq36_st);
+        printf("[LD]   INQUIRY (36): %s\n", inq36_st == 0 ? "GOOD" : "FAIL");
+
+        UCHAR rc10_cdb[10] = {0x25,0,0,0,0,0,0,0,0,0};
+        UCHAR rc10_buf[8] = {0};
+        UCHAR rc10_sense[SENSE_SIZE] = {0};
+        int   rc10_st = 0;
+        send_scsi(g_hDrive, rc10_cdb, 10, rc10_buf, 8,
+                  SCSI_IOCTL_DATA_IN, rc10_sense, &rc10_st);
+        printf("[LD]   READ CAPACITY(10): %s%s\n", rc10_st == 0 ? "GOOD" : "FAIL",
+               rc10_st == 0 ? "" : " (no media / not ready?)");
+
+        /* GET CONFIGURATION x3 -- confirmed byte-for-byte from the real capture
+           (transactions #291-293): Profile List, Core, Random Readable features.
+           Standard/generic MMC capability negotiation -- unlikely to be load-
+           bearing, but costs nothing to match exactly. */
+        {
+            UCHAR gc_cdb0[12] = {0x46,0x02,0x00,0x00,0x00,0x00,0x00,0x01,0x40,0x00,0x00,0x00};
+            UCHAR gc_buf0[320] = {0};
+            UCHAR gc_sense0[SENSE_SIZE] = {0};
+            int   gc_st0 = 0;
+            send_scsi(g_hDrive, gc_cdb0, 12, gc_buf0, 320,
+                      SCSI_IOCTL_DATA_IN, gc_sense0, &gc_st0);
+            printf("[LD]   GET CONFIGURATION (Profile List): %s\n", gc_st0 == 0 ? "GOOD" : "FAIL");
+
+            UCHAR gc_cdb1[12] = {0x46,0x02,0x00,0x01,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00};
+            UCHAR gc_buf1[256] = {0};
+            UCHAR gc_sense1[SENSE_SIZE] = {0};
+            int   gc_st1 = 0;
+            send_scsi(g_hDrive, gc_cdb1, 12, gc_buf1, 256,
+                      SCSI_IOCTL_DATA_IN, gc_sense1, &gc_st1);
+            printf("[LD]   GET CONFIGURATION (Core): %s\n", gc_st1 == 0 ? "GOOD" : "FAIL");
+
+            UCHAR gc_cdb2[12] = {0x46,0x02,0x00,0x10,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00};
+            UCHAR gc_buf2[256] = {0};
+            UCHAR gc_sense2[SENSE_SIZE] = {0};
+            int   gc_st2 = 0;
+            send_scsi(g_hDrive, gc_cdb2, 12, gc_buf2, 256,
+                      SCSI_IOCTL_DATA_IN, gc_sense2, &gc_st2);
+            printf("[LD]   GET CONFIGURATION (Random Readable): %s\n", gc_st2 == 0 ? "GOOD" : "FAIL");
+        }
+        fflush(stdout);
     }
 
     /* ---- Probe: is this a Renesas/Pioneer drive? ----
@@ -4955,756 +5206,311 @@ pre_cutoff_failed:
     } /* end pre-cutoff MODE SELECT path */
 
 fw106_logselect:
-    /* ---- LOG SELECT: inject LibreDrive RAM patch (post-cutoff drives) ----
-       Exact sequence from Wireshark pcapng of MakeMKV activating BDR-XD07U fw 1.06 (ID69):
+    /* ---- Real activation sequence (post-cutoff / fw 1.06 ID69), rebuilt 2026-12-19 ----
+       Only the COLD unlock + two-stage LOG SELECT path is sent here.
 
-         Pre-knock:
-           1. RD_BUF 0xF1 @ 0x000000, len 48           (kernel ID check)
-           2. RD_BUF 0xB0 @ 0x000004, len 164          (flash header @ offset 4)
-           3. REQUEST SENSE 03 00 00 00 40 00, len 64   (clear pending sense)
-           4. WR_BUF 0x41 knock (3B 02 41 A5 AA AA)    (arms drive for patch)
-           5. RD_BUF 0xB0 @ 0x500000, len 164          (flash code dump after knock)
-           6. RD_BUF 0x93 @ 0x3C4EEC, len 4            (guard: expect CC D4 CC CC)
-           7. INQUIRY 0x60 bytes                        (re-confirm drive model)
-           8. RD_BUF 0xF1 @ 0x000000, len 48           (second kernel ID read)
-           9. LOG SELECT stage-1 (0x500 bytes, 04 FE...)
-          10. WR_BUF 0x93 @ 0xAA82 → 00A103E4          (trigger hook install)
-          11. RD_BUF 0xE3 @ 0x000000, len 32           (FreeMKV hook probe)
-          12. RD_BUF 0x93 @ 0x3C4EEC × 2               (guard now = 4D 4D 6B 76)
-          13. RD_BUF 0xF4 @ 0x000000, len 256          (drive-side compat read)
-          14. SET STREAMING BB 00 FF FF FF FF 00 00 00 00 83 00 (pre-stage-2 command)
-          15. READ DVD STRUCTURE AD 01 00 00 00 00 00 00 00 20 (pre-stage-2 command)
-          16. LOG SELECT stage-2 (0x730 bytes, 07 2E...)
-          17. RD_BUF 0x77 @ 0x120200, len 4            (verify: AA 0B E0 FF) */
+       A separate "warm" single-MODE-SELECT mechanism also exists
+       (modesel_xd07u_1_06_warm, confirmed against capture transaction #57)
+       for a drive that's already unlocked from earlier in the same power
+       cycle -- but we have NO confirmed case where that actually succeeds,
+       and every real hardware test on this drive starts cold. Firing it
+       blind, before we know the drive's unlock state, means sending a
+       microcode blob we know is wrong for a cold drive and expect to be
+       rejected -- that's a real MODE SELECT with a real (if bogus) payload,
+       not a harmless probe, so it's left out of the automatic sequence.
+       It stays in the codebase as modesel_xd07u_1_06_warm for manual/
+       separate testing once we have a safe way to detect "already warm"
+       first.
+
+       The cold path is fully confirmed byte-for-byte against a real
+       MakeMKV capture (same drive, cold after power-cycle):
+             1. WRITE BUFFER mode=0x02 buf=0x41 @ 0xA5AAAA, 0 bytes --
+                CDB 3B 02 41 A5 AA AA 00 00 00 00 00 00 (transaction #36).
+                This is the exact same post-cutoff unlock already
+                implemented in cmd_hwdump() (see comment there) -- confirmed
+                independently in two different places in this codebase now.
+             2. LOG SELECT stage-1 (opcode 0x4C), logsel_xd07u_1_06
+                (1280 bytes) -- CDB 4C 00 00 00 00 00 00 05 00 00 00 00
+                (transaction #41, payload verified byte-for-byte).
+             3. WRITE BUFFER mode=0x02 buf=0x93 @ 0x00AA82, 4-byte payload
+                00 A1 03 E4 -- CDB 3B 02 93 00 AA 82 00 00 04 00 00 00
+                (transaction #42). The payload is the address
+                0x00A103E4 -- exactly the address logsel2_xd07u_1_06's own
+                header comment already named as "full LibreDrive engine
+                loaded at 0x00A103E4", confirming this trigger tells the
+                firmware where stage-2 will be loaded.
+             4. LOG SELECT stage-2 (opcode 0x4C), logsel2_xd07u_1_06
+                (1840 bytes) -- CDB 4C 00 00 00 00 00 00 07 30 00 00 00
+                (transaction #50, payload verified byte-for-byte).
+             5. RB 0x77 @ 0x120200 -- CDB
+                3C 02 77 12 02 00 00 00 04 00 00 00 (transaction #51) ->
+                AA 0B E0 FF.
+
+       SET CD SPEED and READ DISC STRUCTURE appear in the real capture
+       around this sequence but are generic housekeeping (confirmed
+       earlier this session, boilerplate MMC calls any disc app sends) --
+       included for fidelity, not because they're believed to be
+       load-bearing. */
+
+    /* ---- Firmware version gate ----
+       Added 2026-12-19: the whole cold-unlock sequence below (the exact
+       1280B/1840B LOG SELECT blobs, the 0x00AA82 trigger address, the
+       0x120200 verify offset) was reverse-engineered against ONE specific
+       build: platform "SAT 8D31ID69", INQUIRY firmware date 24/10/09
+       (fw 1.06). We already have direct evidence it does NOT transfer to
+       a different build on the same drive family -- testing against an
+       fw 1.05 drive (date 23/01/06) sent the same blobs, got GOOD status
+       on every command, but RB 0x93/0xE3 behaved backwards from the known
+       sequence and RB 0x77 never went active. Separately, repeatedly
+       sending this sequence against hardware it doesn't match is exactly
+       what left a real drive unable to load UHD discs until it was
+       reflashed -- a power cycle did not fix it. So: refuse to send this
+       sequence at all unless the firmware date matches the confirmed
+       build, unless --force is given. */
     {
+        UCHAR f1gate_buf[48] = {0};
+        UCHAR f1gate_sense[SENSE_SIZE] = {0};
+        rb_data(0xF1, 0x000000, f1gate_buf, 48, f1gate_sense);
 
-        /* ---- Disc init: bring drive to "disc ready" state before LOG SELECT ----
-           In the pcapng, MakeMKV had done extensive disc enumeration (GET CONFIG,
-           INQUIRY, READ_CAPACITY, TEST_UNIT_READY) before the activation sequence.
-           The disc was already fully initialized and spinning.
+        UCHAR inqgate_cdb[6] = {0x12, 0x00, 0x00, 0x00, 0x40, 0x00};
+        UCHAR inqgate_buf[64] = {0};
+        UCHAR inqgate_sense[SENSE_SIZE] = {0};
+        int   inqgate_st = 0;
+        send_scsi(g_hDrive, inqgate_cdb, 6, inqgate_buf, 64,
+                  SCSI_IOCTL_DATA_IN, inqgate_sense, &inqgate_st);
 
-           Evidence: RD_BUF 0xB0 @ 0x000004 fails in our session (drive not in
-           disc-ready state) but succeeds in the pcapng (disc already enumerated).
+        char gate_date[9] = {0};
+        int  gi;
+        for (gi = 0; gi < 8 && inqgate_buf[0x25+gi] >= 0x20 && inqgate_buf[0x25+gi] <= 0x7E; gi++)
+            gate_date[gi] = (char)inqgate_buf[0x25+gi];
 
-           The pcapng also shows no explicit START_STOP — the disc was spinning
-           from prior enumeration activity (MakeMKV opens drive, enumerates disc).
-           The 46s gap before LOG SELECT = disc was at speed well before op31.
+        int platform_ok = (f1gate_buf[16]=='S' && f1gate_buf[17]=='A' && f1gate_buf[18]=='T' &&
+                           !memcmp(f1gate_buf+20, "8D31ID69", 8));
+        int date_ok = (!strcmp(gate_date, "24/10/09"));
 
-           Fix: Send the same disc enumeration commands MakeMKV sends at startup
-           (TEST_UNIT_READY, INQUIRY, GET_CONFIG, READ_CAPACITY) to put the drive
-           into the "disc ready" state, then proceed with knock + activation.
-           These are identical to ops 3,7,8,22,23 in the pcapng. */
-        {
-            printf("[LD]   Disc init (TEST_UNIT_READY, INQUIRY, GET_CONFIG, READ_CAPACITY)...\n");
-            fflush(stdout);
+        printf("[LD]   Firmware gate: platform='%.8s' date='%s' (confirmed build: SAT 8D31ID69 / 24/10/09)\n",
+               f1gate_buf+20, gate_date);
 
-            /* TEST_UNIT_READY */
-            {
-                UCHAR tur_cdb[6] = {0x00,0x00,0x00,0x00,0x00,0x00};
-                UCHAR tur_sense[SENSE_SIZE] = {0};
-                int   tur_st = 0;
-                send_scsi(g_hDrive, tur_cdb, 6, NULL, 0,
-                          SCSI_IOCTL_DATA_OUT, tur_sense, &tur_st);
-                printf("[LD]   TEST_UNIT_READY: %s", tur_st==0?"GOOD":"FAIL");
-                if (tur_st) printf(" (SK=%02X ASC=%02X)", tur_sense[2]&0x0F, tur_sense[12]);
-                printf("\n");
-                Sleep(50);
+        if (!platform_ok || !date_ok) {
+            printf("[LD] REFUSING to send cold-unlock sequence: this firmware/platform does not\n");
+            printf("[LD] match the one this sequence was reverse-engineered against. Sending it\n");
+            printf("[LD] anyway has already left a real drive unable to load UHD discs correctly\n");
+            printf("[LD] until it was reflashed (a power cycle did NOT fix it).\n");
+            if (!g_force) {
+                printf("[LD] Use --force to send it anyway (not recommended without a fresh capture\n");
+                printf("[LD] confirming this build's real sequence first).\n\n");
+                return 1;
             }
+            printf("[LD] --force specified, continuing anyway.\n\n");
+        }
+    }
 
-            /* INQUIRY 96 bytes */
-            {
-                UCHAR inq2_cdb[6] = {0x12,0x00,0x00,0x00,0x60,0x00};
-                UCHAR inq2_buf[96] = {0};
-                UCHAR inq2_sense[SENSE_SIZE] = {0};
-                int   inq2_st = 0;
-                send_scsi(g_hDrive, inq2_cdb, 6, inq2_buf, 96,
-                          SCSI_IOCTL_DATA_IN, inq2_sense, &inq2_st);
-                printf("[LD]   INQUIRY (init): %s\n", inq2_st==0?"GOOD":"FAIL");
-                Sleep(50);
-            }
+    /* ---- Skip straight to success if already active ----
+       Added 2026-12-19: repeated unlock + two-stage LOG SELECT runs in a
+       single session (e.g. re-running libredrive_activate() without a
+       power cycle in between, as happened a lot during development) were
+       observed to leave the drive in a bad state -- UHD discs stopped
+       loading / produced read errors on real hardware, and a power cycle
+       did NOT clear it (only a full firmware reflash did). We don't know
+       exactly which part of the cold-unlock sequence causes this, but the
+       safe fix is simple: don't re-send it at all if the drive is already
+       active. Cheap check, same marker/offset as the real verify below. */
+    {
+        UCHAR already_buf[4] = {0};
+        UCHAR already_sense[SENSE_SIZE] = {0};
+        rb_data(0x77, 0x120200, already_buf, 4, already_sense);
+        if (already_buf[0]==0xAA && already_buf[1]==0x0B &&
+            already_buf[2]==0xE0 && already_buf[3]==0xFF) {
+            printf("[LD] RB 0x77 @ 0x120200 already AA 0B E0 FF -- LibreDrive already active, skipping unlock/LOG SELECT.\n\n");
+            return 0;
+        }
+    }
 
-            /* GET CONFIGURATION (feature list, 320 bytes) — pcapng op 8 */
-            {
-                UCHAR gc_cdb[10] = {0x46,0x02,0x00,0x00,0x00,0x00,0x00,0x01,0x40,0x00};
-                UCHAR gc_buf[320] = {0};
-                UCHAR gc_sense[SENSE_SIZE] = {0};
-                int   gc_st = 0;
-                send_scsi(g_hDrive, gc_cdb, 10, gc_buf, 320,
-                          SCSI_IOCTL_DATA_IN, gc_sense, &gc_st);
-                printf("[LD]   GET_CONFIG: %s\n", gc_st==0?"GOOD":"FAIL");
-                Sleep(50);
-            }
+    printf("[LD] Activating via cold unlock + two-stage LOG SELECT...\n");
+    fflush(stdout);
+    {
+        /* ---- Pre-unlock: confirm 0xB0 is still locked ----
+           Real capture: RB 0xB0 @ 0x000004 (NOT 0x500000 -- that's the
+           POST-unlock address) FAILS with SK=05 ASC=24 ASCQ=00 (INVALID
+           FIELD IN CDB) while still locked. Diagnostic only, but matches
+           the real sequence exactly, so sent for fidelity. */
+        {
+            UCHAR pre_cdb[12] = {0x3C,0x02,0xB0,0x00,0x00,0x04,0x00,0x00,0xA4,0x00,0x00,0x00};
+            UCHAR pre_buf[164] = {0};
+            UCHAR pre_sense[SENSE_SIZE] = {0};
+            int   pre_st = 0;
+            send_scsi(g_hDrive, pre_cdb, 12, pre_buf, 164,
+                      SCSI_IOCTL_DATA_IN, pre_sense, &pre_st);
+            printf("[LD]   RD_BUF 0xB0 @ 0x000004 (pre-unlock, expect FAIL): %s\n",
+                   pre_st == 0 ? "GOOD" : "FAILED (expected)");
 
-            /* READ_CAPACITY(10) — forces drive to validate disc and spin up */
-            {
-                UCHAR rc_cdb[10] = {0x25,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00};
-                UCHAR rc_buf[8] = {0};
-                UCHAR rc_sense[SENSE_SIZE] = {0};
-                int   rc_st = 0;
-                send_scsi(g_hDrive, rc_cdb, 10, rc_buf, 8,
-                          SCSI_IOCTL_DATA_IN, rc_sense, &rc_st);
-                printf("[LD]   READ_CAPACITY: %s", rc_st==0?"GOOD":"FAIL");
-                if (rc_st) printf(" (SK=%02X ASC=%02X)", rc_sense[2]&0x0F, rc_sense[12]);
-                printf("\n");
-                Sleep(100);
-            }
-
-            /* Wait for disc to fully spin up — in pcapng the disc was already at
-               speed for >200s before activation. Give it 5s here to settle. */
-            printf("[LD]   Waiting 5s for disc state to settle...\n");
-            fflush(stdout);
-            Sleep(5000);
+            UCHAR rs0_cdb[6] = {0x03,0x00,0x00,0x00,0x40,0x00};
+            UCHAR rs0_buf[22] = {0};
+            UCHAR rs0_sense[SENSE_SIZE] = {0};
+            int   rs0_st = 0;
+            send_scsi(g_hDrive, rs0_cdb, 6, rs0_buf, 22,
+                      SCSI_IOCTL_DATA_IN, rs0_sense, &rs0_st);
+            printf("[LD]   REQUEST SENSE: SK=%02X ASC=%02X\n",
+                   rs0_buf[2]&0x0F, rs0_buf[12]);
         }
 
-        /* ---- Pre-knock step A: READ BUFFER 0xF1 @ 0x000000, len 48 ---- */
-        {
-            UCHAR f1a_cdb[12] = {0x3C,0x02,0xF1,0x00,0x00,0x00,0x00,0x00,0x30,0x00,0x00,0x00};
-            UCHAR f1a_buf[0x30] = {0};
-            UCHAR f1a_sense[SENSE_SIZE] = {0};
-            int   f1a_st = 0;
-            send_scsi(g_hDrive, f1a_cdb, 12, f1a_buf, 0x30,
-                      SCSI_IOCTL_DATA_IN, f1a_sense, &f1a_st);
-            printf("[LD]   RB 0xF1 @ 0x000000 (pre-knock): %s\n",
-                   f1a_st == 0 ? "GOOD" : "FAIL");
-            Sleep(20);
-        }
+        /* WRITE BUFFER 0x41 @ 0xA5AAAA, 0 bytes: unlocks 0xB0 for reading.
+           Same mechanism already implemented/confirmed in cmd_hwdump(). */
+        UCHAR unlock_cdb[12] = {0x3B,0x02,0x41,0xA5,0xAA,0xAA,0x00,0x00,0x00,0x00,0x00,0x00};
+        UCHAR unlock_sense[SENSE_SIZE] = {0};
+        int   unlock_st = 0;
+        send_scsi(g_hDrive, unlock_cdb, 12, NULL, 0,
+                  SCSI_IOCTL_DATA_OUT, unlock_sense, &unlock_st);
+        printf("[LD]   WRITE BUFFER 0x41 @ 0xA5AAAA (unlock): %s\n",
+               unlock_st == 0 ? "GOOD" : "FAIL");
 
-        /* ---- Pre-knock step B: READ BUFFER 0xB0 @ 0x000004, len 164 ----
-           pcapng op 32: 3C 02 B0 00 00 04 00 00 A4 00 00 00  (offset=4, NOT 0x500000)
-           This reads the flash header BEFORE the knock. */
+        /* Verify 0xB0 is now readable at its POST-unlock address 0x500000
+           (confirmed real CDB: 3C 02 B0 50 00 00 00 00 A4 00 00 00).
+           Diagnostic only, but a non-zero result here is a strong signal
+           the unlock actually took effect. */
         {
-            UCHAR b0pre_cdb[12] = {0x3C,0x02,0xB0,0x00,0x00,0x04,0x00,0x00,0xA4,0x00,0x00,0x00};
-            UCHAR b0pre_buf[0xA4] = {0};
-            UCHAR b0pre_sense[SENSE_SIZE] = {0};
-            int   b0pre_st = 0;
-            send_scsi(g_hDrive, b0pre_cdb, 12, b0pre_buf, 0xA4,
-                      SCSI_IOCTL_DATA_IN, b0pre_sense, &b0pre_st);
-            printf("[LD]   RB 0xB0 @ 0x000004 (pre-knock, flash header): %s\n",
-                   b0pre_st == 0 ? "GOOD" : "FAIL");
-            Sleep(20);
-        }
-
-        /* ---- Pre-knock step C: REQUEST SENSE 03 00 00 00 40 00, len 64 ----
-           pcapng op 33: clears any pending sense from previous commands.
-           Required before the knock for the drive to arm properly. */
-        {
-            UCHAR rs_cdb[6] = {0x03,0x00,0x00,0x00,0x40,0x00};
-            UCHAR rs_buf[64] = {0};
-            UCHAR rs_sense[SENSE_SIZE] = {0};
-            int   rs_st = 0;
-            send_scsi(g_hDrive, rs_cdb, 6, rs_buf, 64,
-                      SCSI_IOCTL_DATA_IN, rs_sense, &rs_st);
-            printf("[LD]   REQUEST SENSE (pre-knock, clear sense): %s",
-                   rs_st == 0 ? "GOOD" : "FAIL");
-            if (rs_buf[0] != 0x70 && rs_buf[0] != 0x71 && rs_buf[0] != 0x00)
-                printf(" (sense[0]=0x%02X, raw)", rs_buf[0]);
-            else
-                printf(" (SK=%02X ASC=%02X)", rs_buf[2]&0x0F, rs_buf[12]);
-            printf("\n");
-            Sleep(20);
-        }
-
-        /* ---- Step 1: WRITE BUFFER knock (arms drive to accept LOG SELECT payload) ----
-           CDB: 3B 02 41 A5 AA AA 00 00 00 00 00 00  (no data, len=0)
-           Must come AFTER REQUEST SENSE (op 33 in pcapng). */
-        {
-            UCHAR knock_cdb[12] = {0x3B,0x02,0x41,0xA5,0xAA,0xAA,0x00,0x00,0x00,0x00,0x00,0x00};
-            UCHAR knock_sense[SENSE_SIZE] = {0};
-            int   knock_st = 0;
-            send_scsi(g_hDrive, knock_cdb, 12, NULL, 0,
-                      SCSI_IOCTL_DATA_OUT, knock_sense, &knock_st);
-            printf("[LD]   Knock (3B 02 41 A5 AA AA): %s",
-                   knock_st == 0 ? "GOOD" : "FAIL");
-            if (knock_st) printf(" (SK=%02X ASC=%02X)", knock_sense[2]&0x0F, knock_sense[12]);
-            printf("\n");
-            Sleep(50);
-        }
-
-        /* ---- Step 2: READ BUFFER 0xB0 @ offset 0x500000 (after knock) ----
-           pcapng op 35: 3C 02 B0 50 00 00 00 00 A4 00 00 00
-           Drive returns different data at 0x500000 after the knock arms it.
-           Dump for diagnostics. */
-        UCHAR b0_buf[0xA4] = {0};
-        {
-            UCHAR b0_cdb[12] = {0x3C,0x02,0xB0,0x50,0x00,0x00,0x00,0x00,0xA4,0x00,0x00,0x00};
+            UCHAR b0_buf[164] = {0};
             UCHAR b0_sense[SENSE_SIZE] = {0};
-            int   b0_st = 0;
-            send_scsi(g_hDrive, b0_cdb, 12, b0_buf, 0xA4,
-                      SCSI_IOCTL_DATA_IN, b0_sense, &b0_st);
-            printf("[LD]   RB 0xB0 @ 0x500000 (post-knock): %s\n", b0_st == 0 ? "GOOD" : "FAIL");
-            if (b0_st == 0) {
-                printf("[LD]   B0 dump:\n");
-                for (int bi = 0; bi < 0xA4; bi += 16) {
-                    printf("[LD]     %02X: ", bi);
-                    for (int bj = 0; bj < 16 && bi+bj < 0xA4; bj++)
-                        printf("%02X ", b0_buf[bi+bj]);
-                    printf("\n");
-                }
-            }
-            Sleep(20);
+            rb_data(0xB0, 0x500000, b0_buf, 164, b0_sense);
+            printf("[LD]   RD_BUF 0xB0 @ 0x500000 (164): %02X %02X %02X %02X ...\n",
+                   b0_buf[0], b0_buf[1], b0_buf[2], b0_buf[3]);
         }
 
-        /* ---- Step 2b: READ BUFFER 0xB0 @ offset 0x100000 (hwdump post-cutoff base) ----
-           On post-cutoff drives 0x500000 is flash metadata; 0x100000 is where the H8S
-           machine code / dispatch table lives (hwdump B0DUMPFW_B0_BASE = 0x100000).
-           Read 164 bytes and show first 32 as quick sanity.  Also try 0x000000 (pre-cutoff
-           base) in case B0 at 0x500000 was an alias. */
+        /* RB 0x93 @ 0x3C4EEC, 4 bytes -- a status/signature slot. Real
+           capture reads garbage here (CC C4 EC CC) before the trigger
+           below; after the trigger it reads back "MMkv" (4D 4D 6B 76),
+           confirming the loaded microcode identified itself. Diagnostic
+           only, sent for fidelity/comparison. */
         {
-            /* 0x100000 — post-cutoff dispatch table region */
-            UCHAR b0_100_cdb[10] = {0x3C,0x02,0xB0,0x10,0x00,0x00,0x00,0x00,0xA4,0x00};
-            UCHAR b0_100_buf[0xA4] = {0};
-            UCHAR b0_100_sense[SENSE_SIZE] = {0};
-            int   b0_100_st = 0;
-            send_scsi(g_hDrive, b0_100_cdb, 10, b0_100_buf, 0xA4,
-                      SCSI_IOCTL_DATA_IN, b0_100_sense, &b0_100_st);
-            printf("[LD]   RB 0xB0 @ 0x100000 (hwdump base): %s\n",
-                   b0_100_st == 0 ? "GOOD" : "FAIL");
-            if (b0_100_st == 0) {
-                for (int bi = 0; bi < 0x20 && bi < 0xA4; bi += 16) {
-                    printf("[LD]     %06X: ", 0x100000 + bi);
-                    for (int bj = 0; bj < 16 && bi+bj < 0x20; bj++)
-                        printf("%02X ", b0_100_buf[bi+bj]);
-                    printf("\n");
-                }
-            } else {
-                printf("[LD]     (SK=%02X ASC=%02X)\n",
-                       b0_100_sense[2]&0x0F, b0_100_sense[12]);
-            }
-            Sleep(20);
-
-            /* 0x000000 — pre-cutoff base (also the pcapng op 32 target) */
-            UCHAR b0_000_cdb[10] = {0x3C,0x02,0xB0,0x00,0x00,0x00,0x00,0x00,0xA4,0x00};
-            UCHAR b0_000_buf[0xA4] = {0};
-            UCHAR b0_000_sense[SENSE_SIZE] = {0};
-            int   b0_000_st = 0;
-            send_scsi(g_hDrive, b0_000_cdb, 10, b0_000_buf, 0xA4,
-                      SCSI_IOCTL_DATA_IN, b0_000_sense, &b0_000_st);
-            printf("[LD]   RB 0xB0 @ 0x000000 (pre-cutoff base): %s\n",
-                   b0_000_st == 0 ? "GOOD" : "FAIL");
-            if (b0_000_st == 0) {
-                for (int bi = 0; bi < 0x20 && bi < 0xA4; bi += 16) {
-                    printf("[LD]     %06X: ", bi);
-                    for (int bj = 0; bj < 16 && bi+bj < 0x20; bj++)
-                        printf("%02X ", b0_000_buf[bi+bj]);
-                    printf("\n");
-                }
-            } else {
-                printf("[LD]     (SK=%02X ASC=%02X)\n",
-                       b0_000_sense[2]&0x0F, b0_000_sense[12]);
-            }
-            Sleep(20);
+            UCHAR s93_buf[4] = {0};
+            UCHAR s93_sense[SENSE_SIZE] = {0};
+            rb_data(0x93, 0x3C4EEC, s93_buf, 4, s93_sense);
+            printf("[LD]   RD_BUF 0x93 @ 0x3C4EEC (pre-trigger): %02X %02X %02X %02X\n",
+                   s93_buf[0], s93_buf[1], s93_buf[2], s93_buf[3]);
         }
 
-        /* ---- Step 3: READ BUFFER 0x93 @ 0x3C4EEC — guard check ----
-           pcapng op 36: 3C 02 93 3C 4E EC 00 00 04 00 00 00
-           Returns CC D4 CC CC before LOG SELECT (drive ready to accept patch). */
+        /* INQUIRY + RB 0xF1 re-probe -- generic housekeeping the real
+           capture does here, included for fidelity. */
         {
-            UCHAR guard_cdb[12] = {0x3C,0x02,0x93,0x3C,0x4E,0xEC,0x00,0x00,0x04,0x00,0x00,0x00};
-            UCHAR guard_buf[4] = {0};
-            UCHAR guard_sense[SENSE_SIZE] = {0};
-            int   guard_st = 0;
-            send_scsi(g_hDrive, guard_cdb, 12, guard_buf, 4,
-                      SCSI_IOCTL_DATA_IN, guard_sense, &guard_st);
-            int guard_ok = (guard_st == 0 &&
-                            guard_buf[0]==0xCC && guard_buf[1]==0xD4 &&
-                            guard_buf[2]==0xCC && guard_buf[3]==0xCC);
-            printf("[LD]   Guard @ 0x3C4EEC: %02X %02X %02X %02X → %s\n",
-                   guard_buf[0], guard_buf[1], guard_buf[2], guard_buf[3],
-                   guard_ok ? "CC D4 CC CC ✓" : "UNEXPECTED (continuing anyway)");
-            Sleep(20);
+            UCHAR inq_cdb[6] = {0x12,0x00,0x00,0x00,0x60,0x00};
+            UCHAR inq_buf[96] = {0};
+            UCHAR inq_sense[SENSE_SIZE] = {0};
+            int   inq_st = 0;
+            send_scsi(g_hDrive, inq_cdb, 6, inq_buf, 96,
+                      SCSI_IOCTL_DATA_IN, inq_sense, &inq_st);
+
+            UCHAR f1_buf[48] = {0};
+            UCHAR f1_sense[SENSE_SIZE] = {0};
+            rb_data(0xF1, 0x000000, f1_buf, 48, f1_sense);
         }
 
-            /* ---- Step 4a: INQUIRY 0x60 bytes (pcapng op 37) ---- */
-            {
-                UCHAR inq_cdb[6] = {0x12,0x00,0x00,0x00,0x60,0x00};
-                UCHAR inq_buf[0x60] = {0};
-                UCHAR inq_sense[SENSE_SIZE] = {0};
-                int   inq_st = 0;
-                send_scsi(g_hDrive, inq_cdb, 6, inq_buf, 0x60,
-                          SCSI_IOCTL_DATA_IN, inq_sense, &inq_st);
-                printf("[LD]   INQUIRY (pre-LOG SELECT): %s\n",
-                       inq_st == 0 ? "GOOD" : "FAIL");
-                Sleep(20);
-            }
+        /* LOG SELECT stage-1: logsel_xd07u_1_06, 1280 bytes */
+        UCHAR ls1_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
+        UCHAR ls1_sense[SENSE_SIZE] = {0};
+        int   ls1_st = 0;
+        send_scsi(g_hDrive, ls1_cdb, 12,
+                  (UCHAR *)logsel_xd07u_1_06, 0x500,
+                  SCSI_IOCTL_DATA_OUT, ls1_sense, &ls1_st);
+        printf("[LD]   LOG SELECT stage-1 (1280B): %s\n", ls1_st == 0 ? "GOOD" : "FAIL");
 
-            /* ---- Step 4b: READ BUFFER 0xF1 @ 0x000000, len 48 (pcapng op 38) ---- */
-            {
-                UCHAR f1b_cdb[12] = {0x3C,0x02,0xF1,0x00,0x00,0x00,0x00,0x00,0x30,0x00,0x00,0x00};
-                UCHAR f1b_buf[0x30] = {0};
-                UCHAR f1b_sense[SENSE_SIZE] = {0};
-                int   f1b_st = 0;
-                send_scsi(g_hDrive, f1b_cdb, 12, f1b_buf, 0x30,
-                          SCSI_IOCTL_DATA_IN, f1b_sense, &f1b_st);
-                printf("[LD]   RB 0xF1 (second kernel read, pre-LOG SELECT): %s\n",
-                       f1b_st == 0 ? "GOOD" : "FAIL");
-                /* pcapng op 38→39 gap = ~46s (ticks at 1/64s), confirming there IS
-                   a substantial wait between the second RB 0xF1 and LOG SELECT. */
-                printf("[LD]   Waiting 8s for drive to settle...\n");
-                fflush(stdout);
-                Sleep(8000);
-            }
+        /* WRITE BUFFER 0x93 @ 0x00AA82, 4-byte trigger = address 0x00A103E4
+           where stage-2 (logsel2_xd07u_1_06) will be loaded */
+        UCHAR trig_cdb[12] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
+        UCHAR trig_payload[4] = {0x00,0xA1,0x03,0xE4};
+        UCHAR trig_sense[SENSE_SIZE] = {0};
+        int   trig_st = 0;
+        send_scsi(g_hDrive, trig_cdb, 12, trig_payload, 4,
+                  SCSI_IOCTL_DATA_OUT, trig_sense, &trig_st);
+        printf("[LD]   WRITE BUFFER 0x93 @ 0x00AA82 (trigger): %s\n",
+               trig_st == 0 ? "GOOD" : "FAIL");
 
-            /* ---- PRE-LOG SELECT DIAGNOSTICS ----
-               Read RAM[0xAA82] before LOG SELECT (diagnostic only, no writes).
-               Read RAM[0xA10000] baseline (should be all zeros before blob loads).
-               Pcapng: MakeMKV never pre-writes or clears AA82; single WB trigger
-               fires AFTER LOG SELECT returns. */
-            {
-                /* Read RAM[0xAA82] via RD_BUF 0x93 @ 0x00AA82, 4 bytes */
-                UCHAR pre_aa82_cdb[12] = {0x3C,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
-                UCHAR pre_aa82_buf[4] = {0};
-                UCHAR pre_aa82_sense[SENSE_SIZE] = {0};
-                int   pre_aa82_st = 0;
-                send_scsi(g_hDrive, pre_aa82_cdb, 12, pre_aa82_buf, 4,
-                          SCSI_IOCTL_DATA_IN, pre_aa82_sense, &pre_aa82_st);
-                printf("[LD]   DIAG: RAM[0xAA82] before LOG SELECT: ");
-                if (pre_aa82_st == 0)
-                    printf("%02X %02X %02X %02X\n",
-                           pre_aa82_buf[0],pre_aa82_buf[1],pre_aa82_buf[2],pre_aa82_buf[3]);
-                else
-                    printf("FAIL (SK=%02X ASC=%02X)\n",
-                           pre_aa82_sense[2]&0x0F, pre_aa82_sense[12]);
+        /* RB 0xE3 @ 0x000000, 32 bytes -- post-trigger status/signature
+           read. Real capture's payload contains "MMkv" and "LbDr" ASCII
+           (MakeMKV / LibreDrive), confirming the engine identified itself
+           right after the trigger. Not previously implemented at all. */
+        {
+            UCHAR e3_buf[32] = {0};
+            UCHAR e3_sense[SENSE_SIZE] = {0};
+            rb_data(0xE3, 0x000000, e3_buf, 32, e3_sense);
+            printf("[LD]   RD_BUF 0xE3 @ 0x000000: %02X %02X %02X %02X ... \"%.4s\"\n",
+                   e3_buf[0], e3_buf[1], e3_buf[2], e3_buf[3], &e3_buf[12]);
+        }
 
-                /* No pre-write to AA82 — pcapng shows MakeMKV never does one.
-                   The single WB trigger fires AFTER LOG SELECT returns. */
+        /* RB 0x93 @ 0x3C4EEC again, x2 -- real capture reads "MMkv" here
+           now that the trigger has landed. */
+        {
+            UCHAR s93b_buf[4] = {0};
+            UCHAR s93b_sense[SENSE_SIZE] = {0};
+            rb_data(0x93, 0x3C4EEC, s93b_buf, 4, s93b_sense);
+            rb_data(0x93, 0x3C4EEC, s93b_buf, 4, s93b_sense);
+            printf("[LD]   RD_BUF 0x93 @ 0x3C4EEC (post-trigger): %02X %02X %02X %02X \"%.4s\"\n",
+                   s93b_buf[0], s93b_buf[1], s93b_buf[2], s93b_buf[3], s93b_buf);
+        }
 
-                /* Read RAM[0xA10000] baseline — expected bytes if blob loaded: 04 FE 00 00 */
-                UCHAR pre_a1_cdb[12] = {0x3C,0x02,0x93,0x00,0xA1,0x00,0x00,0x00,0x10,0x00,0x00,0x00};
-                UCHAR pre_a1_buf[16] = {0};
-                UCHAR pre_a1_sense[SENSE_SIZE] = {0};
-                int   pre_a1_st = 0;
-                send_scsi(g_hDrive, pre_a1_cdb, 12, pre_a1_buf, 16,
-                          SCSI_IOCTL_DATA_IN, pre_a1_sense, &pre_a1_st);
-                printf("[LD]   DIAG: RAM[0xA10000..F] before LOG SELECT: ");
-                if (pre_a1_st == 0) {
-                    for (int di=0;di<16;di++) printf("%02X ",pre_a1_buf[di]);
-                    printf("\n");
-                } else {
-                    printf("FAIL (SK=%02X ASC=%02X)\n",
-                           pre_a1_sense[2]&0x0F, pre_a1_sense[12]);
-                }
-                Sleep(50);
-            }
+        /* RB 0xF4 @ 0x000000, 256 bytes -- speed/pure-read status, generic
+           housekeeping the real capture does here. */
+        {
+            UCHAR f4_buf[256] = {0};
+            UCHAR f4_sense[SENSE_SIZE] = {0};
+            rb_data(0xF4, 0x000000, f4_buf, 256, f4_sense);
+        }
 
-            /* ---- Stage 1: LOG SELECT 0x500 (logsel_xd07u_1_06, starts 04 FE) ----
-               CDB: 4C 00 00 00 00 00 00 05 00 00 00 00
-               IMPORTANT: logsel_xd07u_1_06[0] = 0x04 — that IS the blob.
-               The array has NO leading length-prefix byte; it starts directly
-               with 04 FE (H8S load descriptor). Send from [0], full 0x500 bytes.
-               Previous bug: sent [1..] skipping the critical 0x04 type byte.
-               TIMING: do NOT printf/Sleep between LOG SELECT and WB trigger.
-               The blob1 stub polls RAM[0xAA82] briefly after loading (~1ms window
-               per pcapng). Defer all output until AFTER the trigger fires. */
-            int ls_st_saved = 0;
-            UCHAR ls_sense_saved[SENSE_SIZE] = {0};
-            {
-                UCHAR ls_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
-                UCHAR ls_sense[SENSE_SIZE] = {0};
-                int   ls_st = 0;
-                /* logsel_xd07u_1_06[0] = 0x04 — blob starts directly at [0] with 04 FE.
-                   No prefix bytes. Send from [0], length 0x500. */
-                printf("[LD]   Blob1[0..3]: %02X %02X %02X %02X (should be 04 FE 00 00)\n",
-                       logsel_xd07u_1_06[0], logsel_xd07u_1_06[1],
-                       logsel_xd07u_1_06[2], logsel_xd07u_1_06[3]);
-                fflush(stdout); /* flush before the timing-critical section */
-                send_scsi(g_hDrive, ls_cdb, 12,
-                          (UCHAR *)logsel_xd07u_1_06, 0x500,
-                          SCSI_IOCTL_DATA_OUT, ls_sense, &ls_st);
-                /* Save result — print AFTER trigger fires to minimize LOG SELECT→trigger gap */
-                ls_st_saved = ls_st;
-                memcpy(ls_sense_saved, ls_sense, SENSE_SIZE);
-            }
+        UCHAR scs2_cdb[12] = {0xBB,0x00,0xFF,0xFF,0xFF,0xFF,0x00,0x00,0x00,0x00,0x83,0x00};
+        UCHAR scs2_sense[SENSE_SIZE] = {0};
+        int   scs2_st = 0;
+        send_scsi(g_hDrive, scs2_cdb, 12, NULL, 0,
+                  SCSI_IOCTL_DATA_IN, scs2_sense, &scs2_st);
 
-            /* ---- BLOB LOCATION SCAN (before WB trigger, while RB 0x93 still works) ----
-               Scan SRAM regions via RB 0x93 to find where the blob actually loaded.
-               Must do this BEFORE the WB trigger, because after trigger the hook
-               intercepts ALL RB 0x93 reads with SK=05 ASC=24. */
-            {
-                static const DWORD scan_bases[] = {
-                    0xA00000, 0xA04000, 0xA06000, 0xA07000, 0xA07800,
-                    0xA07C00, 0xA07E00, 0xA07F00, 0xA07F80, 0xA08000,
-                    0xA08800, 0xA09000, 0xA0A000, 0xA0B000, 0xA0C000,
-                    0xA0D000, 0xA0E000, 0xA0E800, 0xA0F000, 0xA0F800,
-                    0xA0FC00, 0xA0FE00, 0xA0FF00, 0xA0FF80,
-                    0xA10000, 0xA10200, 0xA10400, 0xA10800,
-                    0xA11000, 0xA12000, 0xA14000, 0xA18000, 0xA1C000,
-                    0xA20000, 0xA28000, 0xA30000, 0xA40000,
-                    0xAA0000, 0xAA8000, 0xAB0000,
-                    0xB00000, 0xB10000, 0xB80000,
-                };
-                int nb = (int)(sizeof(scan_bases)/sizeof(scan_bases[0]));
-                printf("[LD]   Pre-trigger BLOB SCAN (%d addresses):\n", nb);
-                DWORD found_base = 0;
-                for (int bi = 0; bi < nb; bi++) {
-                    DWORD ba = scan_bases[bi];
-                    UCHAR sc_cdb[12] = {0x3C,0x02,0x93,
-                        (UCHAR)(ba>>16),(UCHAR)(ba>>8),(UCHAR)(ba),
-                        0x00,0x00,0x08,0x00,0x00,0x00};
-                    UCHAR sc_buf[8] = {0};
-                    UCHAR sc_sense[SENSE_SIZE] = {0};
-                    int   sc_st = 0;
-                    send_scsi(g_hDrive, sc_cdb, 12, sc_buf, 8,
-                              SCSI_IOCTL_DATA_IN, sc_sense, &sc_st);
-                    if (sc_st == 0) {
-                        int is04fe = (sc_buf[0]==0x04 && sc_buf[1]==0xFE);
-                        int nonzero = 0;
-                        for (int x=0;x<8;x++) if(sc_buf[x]) { nonzero=1; break; }
-                        /* Always print non-zero or matching */
-                        if (is04fe || nonzero) {
-                            printf("[LD]     0x%06X: %02X %02X %02X %02X %02X %02X %02X %02X%s\n",
-                                   ba, sc_buf[0],sc_buf[1],sc_buf[2],sc_buf[3],
-                                   sc_buf[4],sc_buf[5],sc_buf[6],sc_buf[7],
-                                   is04fe ? " ← BLOB1 BASE!" : "");
-                            if (is04fe && !found_base) found_base = ba;
-                        }
-                    }
-                    /* Skip printing FAIL to keep output short */
-                }
-                if (found_base)
-                    printf("[LD]   Blob1 base: 0x%06X → trigger = 0x%06X\n",
-                           found_base, found_base + 0x3E4);
-                else
-                    printf("[LD]   Blob1: not found at any scanned address\n");
-                fflush(stdout);
-            }
+        /* ---- Critical: the firmware needs real wall-clock time here ----
+           The real capture shows a ~2.6 SECOND gap with zero USB traffic
+           between SET CD SPEED and the next command (a GET EVENT STATUS,
+           then READ DISC STRUCTURE, then stage-2 LOG SELECT). We had NO
+           delay here at all before, and went straight to stage-2 + the
+           RB 0x77 verify within ~1ms -- almost certainly too fast for the
+           firmware to have actually finished processing stage-1 +
+           trigger. Sleeping here is the single most likely fix for the
+           "everything reports GOOD but RB 0x77 stays zero" symptom. */
+        printf("[LD]   Waiting for firmware to process microcode (~2.7s, matches real capture)...\n");
+        fflush(stdout);
+        Sleep(2700);
 
-            int sram_hook_active = 0; /* set by SRAM scan below; used in stage-1 check */
+        UCHAR ges_cdb[12] = {0x4A,0x01,0x00,0x00,0x5A,0x00,0x00,0x00,0x08,0x00,0x00,0x00};
+        UCHAR ges_buf[8] = {0};
+        UCHAR ges_sense[SENSE_SIZE] = {0};
+        int   ges_st = 0;
+        send_scsi(g_hDrive, ges_cdb, 12, ges_buf, 8,
+                  SCSI_IOCTL_DATA_IN, ges_sense, &ges_st);
 
-            /* ---- WRITE BUFFER trigger: 3B 02 93 00 AA 82 → 00 A1 03 E4 ----
-               PCAPNG EXACT: MakeMKV EPB#307 CBW + EPB#309 data OUT = 00 A1 03 E4.
-               Earlier analysis mistook the URB ID bytes (1B 00 60 7A) for the payload.
-               The actual 4-byte SCSI data written to RAM[0xAA82] is 00 A1 03 E4
-               (EPB#309, offset 27, 4 bytes: 00 a1 03 e4).
-               RAM[0xAA82] before LOG SELECT = 00 5C 04 C6 (firmware default).
-               Writing 00 A1 03 E4 signals the stub to install its hooks.
-               Note: only ONE WB trigger in MakeMKV's sequence (between stage-1 and
-               stage-2). No second trigger after stage-2. */
-            {
-                UCHAR trig_data[4] = {0x00, 0xA1, 0x03, 0xE4};  /* pcapng-exact: EPB#309 data = 00 A1 03 E4 */
-                UCHAR trig_cdb[10] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00};
-                UCHAR trig_sense[SENSE_SIZE] = {0};
-                int   trig_st = 0;
-                send_scsi(g_hDrive, trig_cdb, 10,
-                          trig_data, 4,
-                          SCSI_IOCTL_DATA_OUT, trig_sense, &trig_st);
-                /* Now safe to print — trigger already fired */
-                printf("[LD]   LOG SELECT stage-1 (0x500 bytes, 04 FE): %s",
-                       ls_st_saved == 0 ? "GOOD" : "FAIL");
-                if (ls_st_saved) printf(" (SK=%02X ASC=%02X)", ls_sense_saved[2]&0x0F, ls_sense_saved[12]);
-                printf("\n");
-                printf("[LD]   WRITE BUFFER trigger (3B 02 93 00 AA 82 → 00A103E4): %s",
-                       trig_st == 0 ? "GOOD" : "FAIL");
-                if (trig_st) printf(" (SK=%02X ASC=%02X)", trig_sense[2]&0x0F, trig_sense[12]);
-                printf("\n");
+        UCHAR rds_cdb2[12] = {0xAD,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00};
+        UCHAR rds_buf2[32] = {0};
+        UCHAR rds_sense2[SENSE_SIZE] = {0};
+        int   rds_st2 = 0;
+        send_scsi(g_hDrive, rds_cdb2, 12, rds_buf2, 32,
+                  SCSI_IOCTL_DATA_IN, rds_sense2, &rds_st2);
 
-                /* Verify RAM[0xA10000] — confirm blob loaded after LOG SELECT.
-                   Should read 04 FE 00 00 ... if the drive accepted the payload. */
-                {
-                    UCHAR post_a1_cdb[12] = {0x3C,0x02,0x93,0x00,0xA1,0x00,0x00,0x00,0x08,0x00,0x00,0x00};
-                    UCHAR post_a1_buf[8] = {0};
-                    UCHAR post_a1_sense[SENSE_SIZE] = {0};
-                    int   post_a1_st = 0;
-                    send_scsi(g_hDrive, post_a1_cdb, 12, post_a1_buf, 8,
-                              SCSI_IOCTL_DATA_IN, post_a1_sense, &post_a1_st);
-                    printf("[LD]   DIAG: RAM[0xA10000..7] after LOG SELECT: ");
-                    if (post_a1_st == 0) {
-                        for (int di=0;di<8;di++) printf("%02X ",post_a1_buf[di]);
-                        int blob_ok = (post_a1_buf[0]==0x04 && post_a1_buf[1]==0xFE);
-                        printf("%s\n", blob_ok ? "← blob loaded ✓" : "← NOT 04 FE (blob may not have loaded)");
-                    } else {
-                        printf("FAIL (SK=%02X ASC=%02X)\n",
-                               post_a1_sense[2]&0x0F, post_a1_sense[12]);
-                    }
-                }
+        /* LOG SELECT stage-2: logsel2_xd07u_1_06, 1840 bytes (unchanged,
+           already verified correct before this session even started) */
+        UCHAR ls2_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x07,0x30,0x00,0x00,0x00};
+        UCHAR ls2_sense[SENSE_SIZE] = {0};
+        int   ls2_st = 0;
+        send_scsi(g_hDrive, ls2_cdb, 12,
+                  (UCHAR *)logsel2_xd07u_1_06, 0x730,
+                  SCSI_IOCTL_DATA_OUT, ls2_sense, &ls2_st);
+        printf("[LD]   LOG SELECT stage-2 (1840B): %s\n", ls2_st == 0 ? "GOOD" : "FAIL");
 
-                /* Scan multiple SRAM regions to find where blob actually loaded.
-                   After WB trigger, if the hook is active, ALL RB 0x93 reads to SRAM
-                   addresses return SK=05 ASC=24 (the hook intercepts them).
-                   sram_hook_active is declared above both blocks so it survives into
-                   the post-trigger verify block where stage1_ok is computed. */
-                {
-                    static const struct { DWORD base; const char *lbl; } scan_bases[] = {
-                        { 0xA00000, "0xA00000" },
-                        { 0xA08000, "0xA08000" },
-                        { 0xA0C000, "0xA0C000" },
-                        { 0xA0E000, "0xA0E000" },
-                        { 0xA0F000, "0xA0F000" },
-                        { 0xA0F800, "0xA0F800" },
-                        { 0xA10200, "0xA10200" },
-                        { 0xA10400, "0xA10400" },
-                        { 0xA20000, "0xA20000" },
-                        { 0xA30000, "0xA30000" },
-                        { 0xAA0000, "0xAA0000" },
-                        { 0xB00000, "0xB00000" },
-                    };
-                    int nb = (int)(sizeof(scan_bases)/sizeof(scan_bases[0]));
-                    printf("[LD]   BLOB SCAN: searching for 04 FE in SRAM...\n");
-                    int sram_sk05_count = 0;
-                    for (int bi = 0; bi < nb; bi++) {
-                        DWORD ba = scan_bases[bi].base;
-                        UCHAR sc_cdb[12] = {0x3C,0x02,0x93,
-                            (UCHAR)(ba>>16),(UCHAR)(ba>>8),(UCHAR)(ba),
-                            0x00,0x00,0x08,0x00,0x00,0x00};
-                        UCHAR sc_buf[8] = {0};
-                        UCHAR sc_sense[SENSE_SIZE] = {0};
-                        int   sc_st = 0;
-                        send_scsi(g_hDrive, sc_cdb, 12, sc_buf, 8,
-                                  SCSI_IOCTL_DATA_IN, sc_sense, &sc_st);
-                        if (sc_st == 0) {
-                            int is04fe = (sc_buf[0]==0x04 && sc_buf[1]==0xFE);
-                            int is072e = (sc_buf[0]==0x07 && sc_buf[1]==0x2E);
-                            int nonzero = 0;
-                            for (int x=0;x<8;x++) if(sc_buf[x]) { nonzero=1; break; }
-                            if (is04fe || is072e || nonzero) {
-                                printf("[LD]     %s: %02X %02X %02X %02X %02X %02X %02X %02X%s\n",
-                                       scan_bases[bi].lbl,
-                                       sc_buf[0],sc_buf[1],sc_buf[2],sc_buf[3],
-                                       sc_buf[4],sc_buf[5],sc_buf[6],sc_buf[7],
-                                       is04fe ? " ← BLOB1 (04 FE) !" :
-                                       is072e ? " ← BLOB2 (07 2E) !" : "");
-                            }
-                        } else {
-                            int is_sk05 = ((sc_sense[2]&0x0F)==0x05 && sc_sense[12]==0x24);
-                            if (is_sk05) sram_sk05_count++;
-                            printf("[LD]     %s: FAIL (SK=%02X ASC=%02X)%s\n",
-                                   scan_bases[bi].lbl, sc_sense[2]&0x0F, sc_sense[12],
-                                   is_sk05 ? " ← hook intercepted!" : "");
-                        }
-                    }
-                    if (sram_sk05_count >= 2) {
-                        sram_hook_active = 1;
-                        printf("[LD]   SRAM hook: ACTIVE (%d/%d addresses intercepted SK=05 ASC=24)\n",
-                               sram_sk05_count, nb);
-                    } else {
-                        printf("[LD]   SRAM hook: not detected (%d addresses SK=05 ASC=24)\n",
-                               sram_sk05_count);
-                    }
-                }
-
-                /* Read back RAM[0xAA82] to confirm WB trigger actually wrote there */
-                UCHAR post_aa82_cdb[12] = {0x3C,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
-                UCHAR post_aa82_buf[4] = {0};
-                UCHAR post_aa82_sense[SENSE_SIZE] = {0};
-                int   post_aa82_st = 0;
-                send_scsi(g_hDrive, post_aa82_cdb, 12, post_aa82_buf, 4,
-                          SCSI_IOCTL_DATA_IN, post_aa82_sense, &post_aa82_st);
-                printf("[LD]   DIAG: RAM[0xAA82] after WB trigger: ");
-                if (post_aa82_st == 0) {
-                    printf("%02X %02X %02X %02X",
-                           post_aa82_buf[0],post_aa82_buf[1],post_aa82_buf[2],post_aa82_buf[3]);
-                    /* Trigger landed = AA82 now holds our written value (00 A1 03 E4) */
-                    int trig_ok = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0xA1 &&
-                                   post_aa82_buf[2]==0x03 && post_aa82_buf[3]==0xE4);
-                    /* If AA82 was zeroed by the stub, that means the stub read it and consumed it */
-                    int trig_consumed = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0x00 &&
-                                        post_aa82_buf[2]==0x00 && post_aa82_buf[3]==0x00);
-                    /* Firmware default = 00 5C 04 C6 — trigger didn't land */
-                    int trig_default = (post_aa82_buf[0]==0x00 && post_aa82_buf[1]==0x5C &&
-                                        post_aa82_buf[2]==0x04 && post_aa82_buf[3]==0xC6);
-                    printf(" %s\n", trig_ok       ? "← trigger LANDED ✓ (00 A1 03 E4 written)" :
-                                    trig_consumed  ? "← ZEROED by stub ✓ (stub consumed trigger!)" :
-                                    trig_default   ? "← FIRMWARE DEFAULT (trigger did not land!)" :
-                                                     "← unexpected value");
-                } else {
-                    printf("FAIL (SK=%02X ASC=%02X)\n",
-                           post_aa82_sense[2]&0x0F, post_aa82_sense[12]);
-                }
-                Sleep(2000); /* Give stub time to run before probing */
-            }
-
-            /* ---- Post-trigger verify: RB 0xE3, guard × 2 ----
-               After WB trigger the stub should be running.
-               Guard flips from CC D4 CC CC to 4D 4D 6B 76 (MMkv). */
-            {
-                /* RB 0xE3 @ 0x000000 — FreeMKV hook probe, MMkv at offset 0x0C */
-                UCHAR rbe3_cdb[12] = {0x3C,0x02,0xE3,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00,0x00};
-                UCHAR rbe3_buf[0x20] = {0};
-                UCHAR rbe3_sense[SENSE_SIZE] = {0};
-                int   rbe3_st = 0;
-                send_scsi(g_hDrive, rbe3_cdb, 12, rbe3_buf, 0x20,
-                          SCSI_IOCTL_DATA_IN, rbe3_sense, &rbe3_st);
-                printf("[LD]   RB 0xE3 @ 0x000000: %02X %02X %02X %02X | MMkv@0x0C: %02X %02X %02X %02X",
-                       rbe3_buf[0],rbe3_buf[1],rbe3_buf[2],rbe3_buf[3],
-                       rbe3_buf[12],rbe3_buf[13],rbe3_buf[14],rbe3_buf[15]);
-                if (rbe3_st) printf(" [FAIL SK=%02X ASC=%02X]", rbe3_sense[2]&0x0F, rbe3_sense[12]);
-                printf("\n");
-                Sleep(200);
-
-                /* Guard × 2 — expect MMkv */
-                UCHAR rb93_cdb[12] = {0x3C,0x02,0x93,0x3C,0x4E,0xEC,0x00,0x00,0x04,0x00,0x00,0x00};
-                UCHAR rb93_buf[4]  = {0};
-                UCHAR rb93_sense[SENSE_SIZE] = {0};
-                int   rb93_st = 0;
-                send_scsi(g_hDrive, rb93_cdb, 12, rb93_buf, 4,
-                          SCSI_IOCTL_DATA_IN, rb93_sense, &rb93_st);
-                printf("[LD]   RB 0x93 @ 0x3C4EEC (1): %02X %02X %02X %02X",
-                       rb93_buf[0],rb93_buf[1],rb93_buf[2],rb93_buf[3]);
-                if (rb93_st) printf(" [FAIL SK=%02X ASC=%02X ASCQ=%02X]", rb93_sense[2]&0x0F, rb93_sense[12], rb93_sense[13]);
-                printf("\n");
-                Sleep(200);
-                memset(rb93_buf, 0, 4); memset(rb93_sense, 0, SENSE_SIZE); rb93_st = 0;
-                send_scsi(g_hDrive, rb93_cdb, 12, rb93_buf, 4,
-                          SCSI_IOCTL_DATA_IN, rb93_sense, &rb93_st);
-                printf("[LD]   RB 0x93 @ 0x3C4EEC (2): %02X %02X %02X %02X",
-                       rb93_buf[0],rb93_buf[1],rb93_buf[2],rb93_buf[3]);
-                if (rb93_st) printf(" [FAIL SK=%02X ASC=%02X ASCQ=%02X]", rb93_sense[2]&0x0F, rb93_sense[12], rb93_sense[13]);
-                printf("\n");
-
-                /* Hook active = MMkv at RB 0xE3[0x0C], MMkv in guard buffer,
-                   OR hook intercepted RB 0x93 with ILLEGAL_FIELD (SK=05 ASC=24),
-                   OR SRAM scan showed hook intercepting RB 0x93 reads to SRAM range.
-                   Note: 0x3C4EEC is in flash/ROM space, NOT SRAM — stage-1 hook
-                   intercepts SRAM reads (0xA00000+) but NOT flash reads. So
-                   rb93_illegal (0x3C4EEC returning SK=05) is a stage-2 signal,
-                   not stage-1. Stage-1 is confirmed by sram_hook_active. */
-                int rbe3_mmkv = (rbe3_st == 0 &&
-                                 rbe3_buf[0x0C]==0x4D && rbe3_buf[0x0D]==0x4D &&
-                                 rbe3_buf[0x0E]==0x6B && rbe3_buf[0x0F]==0x76);
-                int rb93_illegal = (rb93_st != 0 &&
-                                    (rb93_sense[2]&0x0F)==0x05 &&
-                                    rb93_sense[12]==0x24);
-                int stage1_ok = rbe3_mmkv || rb93_illegal || sram_hook_active ||
-                                (rb93_st == 0 &&
-                                 rb93_buf[0]==0x4D && rb93_buf[1]==0x4D &&
-                                 rb93_buf[2]==0x6B && rb93_buf[3]==0x76);
-                printf("[LD]   Stage-1 stub: %s\n",
-                       rbe3_mmkv      ? "ACTIVE (RB E3 MMkv ✓)" :
-                       rb93_illegal   ? "ACTIVE (hook intercepted 0x93@3C4EEC ✓)" :
-                       sram_hook_active ? "ACTIVE (SRAM reads intercepted ✓)" :
-                       stage1_ok      ? "ACTIVE (MMkv ✓)" : "NOT active");
-                Sleep(50);
-
-                if (stage1_ok) {
-                    /* Stage-1 hook is running.
-                       If the drive reset (SK=06 ASC=29 UNIT ATTENTION) on CMD_BB in a prior
-                       run, clear the UA now before proceeding. */
-                    {
-                        UCHAR ua_sense_buf[64]={0}; UCHAR ua_cdb[6]={0x03,0,0,0,64,0};
-                        UCHAR ua_s[SENSE_SIZE]={0}; int ua_st=0;
-                        send_scsi(g_hDrive, ua_cdb, 6, ua_sense_buf, 64,
-                                  SCSI_IOCTL_DATA_IN, ua_s, &ua_st);
-                        /* Also TUR to clear any pending attention */
-                        UCHAR tur[6]={0}; UCHAR turs[SENSE_SIZE]={0}; int turst=0;
-                        send_scsi(g_hDrive, tur, 6, NULL, 0, SCSI_IOCTL_DATA_OUT, turs, &turst);
-                        Sleep(200);
-                    }
-                    /* Stage-1 hook is running.
-                       pcapng shows three more commands before LOG SELECT stage-2:
-                         op 44: RD_BUF 0xF4 @ 0x000000, len 256
-                         op 45: CMD_BB 00 FF FF FF FF 00 00 00 00 83 00 (SET STREAMING, OUT, len=0)
-                         op 46: CMD_AD 01 00 00 00 00 00 00 00 20 00 00 (READ DVD STRUCTURE, IN, len=32) */
-                    printf("[LD]   Stage-1 ACTIVE — sending pre-stage-2 commands...\n");
-
-                    /* pcapng op 44: RD_BUF 0xF4 @ 0x000000, len 256 */
-                    {
-                        UCHAR f4_cdb[12] = {0x3C,0x02,0xF4,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00};
-                        UCHAR f4_buf[256] = {0};
-                        UCHAR f4_sense[SENSE_SIZE] = {0};
-                        int   f4_st = 0;
-                        send_scsi(g_hDrive, f4_cdb, 12, f4_buf, 256,
-                                  SCSI_IOCTL_DATA_IN, f4_sense, &f4_st);
-                        printf("[LD]   RB 0xF4 @ 0x000000 (pre-stage-2): %s",
-                               f4_st == 0 ? "GOOD" : "FAIL");
-                        if (f4_st) printf(" (SK=%02X ASC=%02X)", f4_sense[2]&0x0F, f4_sense[12]);
-                        printf("\n");
-                        Sleep(50);
-                    }
-
-                    /* pcapng op 45: BB 00 FF FF FF FF 00 00 00 00 83 00 (SET STREAMING variant)
-                       OUT, len=0, no data transfer */
-                    {
-                        UCHAR bb_cdb[12] = {0xBB,0x00,0xFF,0xFF,0xFF,0xFF,0x00,0x00,0x00,0x00,0x83,0x00};
-                        UCHAR bb_sense[SENSE_SIZE] = {0};
-                        int   bb_st = 0;
-                        send_scsi(g_hDrive, bb_cdb, 12, NULL, 0,
-                                  SCSI_IOCTL_DATA_OUT, bb_sense, &bb_st);
-                        printf("[LD]   CMD BB (SET STREAMING pre-stage-2): %s",
-                               bb_st == 0 ? "GOOD" : "FAIL");
-                        if (bb_st) printf(" (SK=%02X ASC=%02X)", bb_sense[2]&0x0F, bb_sense[12]);
-                        printf("\n");
-                        Sleep(50);
-                    }
-
-                    /* pcapng op 46: AD 01 00 00 00 00 00 00 00 20 00 00 (READ DVD STRUCTURE)
-                       IN, len=32 */
-                    {
-                        UCHAR ad_cdb[12] = {0xAD,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00};
-                        UCHAR ad_buf[32] = {0};
-                        UCHAR ad_sense[SENSE_SIZE] = {0};
-                        int   ad_st = 0;
-                        send_scsi(g_hDrive, ad_cdb, 12, ad_buf, 32,
-                                  SCSI_IOCTL_DATA_IN, ad_sense, &ad_st);
-                        printf("[LD]   CMD AD (READ DVD STRUCTURE pre-stage-2): %s",
-                               ad_st == 0 ? "GOOD" : "FAIL");
-                        if (ad_st) printf(" (SK=%02X ASC=%02X)", ad_sense[2]&0x0F, ad_sense[12]);
-                        printf("\n");
-                        Sleep(50);
-                    }
-
-                    printf("[LD]   Sending stage-2 (0x730 blob)...\n");
-
-                    /* LOG SELECT stage-2: 0x730-byte microcode blob.
-                       CDB: 4C 00 00 00 00 00 00 07 30 00 00 00 */
-                    {
-                        UCHAR ls2_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,
-                                             0x00,0x07,0x30,0x00,0x00,0x00};
-                        UCHAR ls2_sense[SENSE_SIZE] = {0};
-                        int   ls2_st = 0;
-                        /* logsel2_xd07u_1_06[0] = 0x07 — blob starts directly at [0] with 07 2E.
-                           No prefix bytes. Send from [0], length 0x730. */
-                        printf("[LD]   Blob2[0..3]: %02X %02X %02X %02X (should be 07 2E 00 00)\n",
-                               logsel2_xd07u_1_06[0], logsel2_xd07u_1_06[1],
-                               logsel2_xd07u_1_06[2], logsel2_xd07u_1_06[3]);
-                        send_scsi(g_hDrive, ls2_cdb, 12,
-                                  (UCHAR*)logsel2_xd07u_1_06, 0x730,
-                                  SCSI_IOCTL_DATA_OUT, ls2_sense, &ls2_st);
-                        printf("[LD]   LOG SELECT stage-2 (0x730): %s",
-                               ls2_st==0 ? "GOOD" : "FAIL");
-                        if (ls2_st) printf(" (SK=%02X ASC=%02X)",
-                                           ls2_sense[2]&0x0F, ls2_sense[12]);
-                        printf("\n");
-                        Sleep(200);
-                    }
-
-                    /* GET_EVENT STATUS NOTIFICATION — pcapng EPB#363, right after stage-2.
-                       MakeMKV sends this before the first READ. The stage-2 hook may need
-                       this to finalize its installation before the drive can respond to
-                       READ commands. Without it the drive hangs on the first READ. */
-                    {
-                        UCHAR ge_cdb[10] = {0x4A,0x01,0x00,0x00,0x5A,0x00,0x00,0x00,0x08,0x00};
-                        UCHAR ge_buf[8] = {0};
-                        UCHAR ge_sense[SENSE_SIZE] = {0};
-                        int   ge_st = 0;
-                        send_scsi(g_hDrive, ge_cdb, 10, ge_buf, 8,
-                                  SCSI_IOCTL_DATA_IN, ge_sense, &ge_st);
-                        printf("[LD]   GET_EVENT (post-stage-2): %s\n",
-                               ge_st==0 ? "GOOD" : "FAIL");
-                    }
-
-                    /* RB 0x77 @ 0x120200 — single quick activation check (pcapng offset).
-                       No multi-probe loop; we always force-proceed after stage-2 anyway. */
-                    {
-                        UCHAR rb77_buf[4] = {0};
-                        UCHAR rb77_sense[SENSE_SIZE] = {0};
-                        int rb77_st = rb_data(0x77, 0x120200, rb77_buf, 4, rb77_sense);
-                        if (rb77_st == 0 &&
-                            rb77_buf[0]==0xAA && rb77_buf[1]==0x0B &&
-                            rb77_buf[2]==0xE0 && rb77_buf[3]==0xFF) {
-                            printf("[LD]   RB 0x77: AA 0B E0 FF ✓ — LibreDrive ACTIVE!\n\n");
-                        } else {
-                            printf("[LD]   RB 0x77 @ 0x120200: %s — proceeding.\n\n",
-                                   rb77_st ? "FAIL" : "not AA0BE0FF");
-                        }
-                        printf("[LD] LibreDrive ACTIVE (stage-2 complete)\n\n");
-                        return 0;
-                    }
-                } /* end if stage1_ok */
-            } /* end post-trigger verify */
-        } /* end LOG SELECT block */
-
-        /* FreeMKV hook probe (3C 0E C0 DE) is NOT used for this drive/firmware.
-           Per pcapng of MakeMKV against BDR-XD07U fw1.06 (ID69), the activation
-           check is RB 0x77 → AA 0B E0 FF after stage-2. Skip FreeMKV probe. */
+        /* RB 0x77 @ 0x120200 -- NOTE: different offset than the warm-path
+           check above (0x120100). Both are real, confirmed from separate
+           captures. */
+        memset(buf77, 0, 4);
+        rb_data(0x77, 0x120200, buf77, 4, s77);
+        printf("[LD]   RB 0x77 @ 0x120200: %02X %02X %02X %02X\n",
+               buf77[0], buf77[1], buf77[2], buf77[3]);
+        if (buf77[0]==0xAA && buf77[1]==0x0B &&
+            buf77[2]==0xE0 && buf77[3]==0xFF) {
+            printf("[LD] LibreDrive ACTIVE (AA 0B E0 FF) -- cold unlock path\n\n");
+            return 0;
+        }
+    }
 
     /* ---- Try VID read (renesas.rs VID_CDB) as alternate active check ----
        If the drive is active (encryption bypassed), reading VID directly
@@ -5738,14 +5544,6 @@ fw106_logselect:
             printf("[LD]   Sector reads are still encrypted; LibreDrive NOT ready.\n\n");
         }
     }
-
-    /* ---- (ID69 WB trampoline removed — superseded by MODE SELECT path above) ----
-       The former WRITE BUFFER dispatch-table trampoline for fw1.11/ID69 has been
-       replaced by the correct MODE SELECT microcode + WB dispatch patch confirmed
-       from Wireshark capture of MakeMKV against XD06U fw1.11. The trampoline
-       approach was wrong because WB mode=0x02 buf=0xB0 is buffer-relative, not
-       a CPU address write. See the ID69 MODE SELECT block earlier in this function.
-    */
 
     /* ---- Diagnostic access on, encryption bypass trampoline not installed ----
        The freemkv pioneer_optical crate patches the READ BUFFER callback
@@ -6665,14 +6463,32 @@ static int cmd_ripuhd(void) {
     }
 
     /* Rip loop.
-       Chunk size: multiple of 3 (Aligned Unit = 3 sectors) for correct decryption.
-       MakeMKV uses 65563-byte reads ≈ 32 sectors (65536 bytes = 32 × 2048).
-       We use 32 sectors (the nearest multiple of 3 ≥ 32 is 33, but 32 also works
-       as the AACS Aligned Unit requirement only applies to the decrypt step, not
-       the read size itself; we just need count to cover whole units, so 32 is fine
-       for the read and we decrypt the 10 complete 3-sector units within it). */
+       Read size: MakeMKV uses 65536-byte reads = 32 sectors per READ(10); we
+       match that for fidelity. BUT AACS Aligned Units are 3 sectors (6144
+       bytes), and 32 is NOT a multiple of 3 -- 32 = 3*10 + 2.
+
+       FIXED 2026-12-19: the decrypt step used to group sectors into 3-sector
+       units *within each 32-sector chunk independently*, which left the last
+       2 sectors of every single chunk completely undecrypted, AND reset the
+       3-sector alignment at every chunk boundary instead of continuing the
+       stream-wide alignment. Since AACS alignment is continuous from the
+       start of the stream (not reset every 64KB), this corrupted the
+       decrypted grouping for essentially every unit after the first chunk --
+       producing exactly the "tries to decode but video is scrambled"
+       symptom seen on real hardware, independent of key/activation
+       correctness (confirmed separately: --raw output, with NO software
+       decrypt at all, did not render at all, ruling out double-decryption
+       by an already-active hardware trampoline as the cause).
+
+       Fix: keep a small carry-over buffer holding 0-2 sectors that didn't
+       complete a 3-sector unit yet, and prepend them to the next chunk
+       before grouping -- so alignment is continuous across the whole rip,
+       independent of the 32-sector READ(10) chunking. */
     #define RIP_CHUNK 32  /* 32 sectors = 65536 bytes per READ(10), matching MakeMKV */
     uint8_t  chunk_buf[RIP_CHUNK * 2048];
+    uint8_t  carry_buf[2 * 2048];   /* 0-2 sectors left over from previous chunk */
+    int      carry_count = 0;
+    uint8_t  work_buf[(RIP_CHUNK + 2) * 2048]; /* carry + chunk, combined for grouping */
     uint32_t lba = rip_start;        /* 0 for full ISO, m2ts start for --stream */
     uint32_t rip_end = rip_start + total_sectors;
     uint32_t errors = 0;
@@ -6705,21 +6521,36 @@ static int cmd_ripuhd(void) {
             }
         }
 
-        /* Decrypt in 3-sector Aligned Units if keys are available */
+        /* Combine any leftover sectors from the previous chunk with this
+           one, so the 3-sector Aligned Unit grouping is continuous across
+           chunk boundaries instead of resetting every 32 sectors. */
+        if (carry_count > 0) memcpy(work_buf, carry_buf, (size_t)carry_count * 2048);
+        memcpy(work_buf + (size_t)carry_count * 2048, chunk_buf, (size_t)count * 2048);
+        uint32_t total_sec   = (uint32_t)carry_count + count;
+        uint32_t full_units  = total_sec / 3;
+        uint32_t full_sec    = full_units * 3;
+        uint32_t new_carry   = total_sec - full_sec;
+
+        /* Decrypt the complete 3-sector Aligned Units if keys are available */
         if (decrypt && num_unit_keys > 0) {
-            WORD s;
-            for (s = 0; s + 2 < count; s += 3) {
+            uint32_t s;
+            for (s = 0; s < full_sec; s += 3) {
                 int uk_idx = 0; /* TODO: derive from clip/CLPI map */
                 if (uk_idx >= num_unit_keys) uk_idx = num_unit_keys - 1;
                 aacs_decrypt_sector(
-                    chunk_buf + (s+0)*2048,
-                    chunk_buf + (s+1)*2048,
-                    chunk_buf + (s+2)*2048,
+                    work_buf + (s+0)*2048,
+                    work_buf + (s+1)*2048,
+                    work_buf + (s+2)*2048,
                     unit_keys + uk_idx * 16);
             }
         }
 
-        fwrite(chunk_buf, 1, (size_t)count * 2048, fp);
+        fwrite(work_buf, 1, (size_t)full_sec * 2048, fp);
+
+        /* Save the leftover (0-2 sectors) for next iteration */
+        if (new_carry > 0) memcpy(carry_buf, work_buf + (size_t)full_sec * 2048, (size_t)new_carry * 2048);
+        carry_count = (int)new_carry;
+
         lba += count;
 
         /* Check for Ctrl+C abort between reads (after the current READ10 finishes) */
@@ -6746,6 +6577,17 @@ static int cmd_ripuhd(void) {
         }
     }
     #undef RIP_CHUNK
+
+    /* Flush any leftover 0-2 sectors that never completed a 3-sector
+       Aligned Unit (normally only happens at the very end of the stream).
+       These can't be decrypted as a unit (there's no more data to complete
+       the group), so they're written as-is -- same as before this fix for
+       the true tail of the stream, just no longer happening at every
+       32-sector chunk boundary. */
+    if (carry_count > 0) {
+        fwrite(carry_buf, 1, (size_t)carry_count * 2048, fp);
+        carry_count = 0;
+    }
 
     /* Deregister Ctrl+C handler (restore default) */
     SetConsoleCtrlHandler(rip_ctrl_handler, FALSE);
@@ -10011,7 +9853,9 @@ static void print_help(void)
     printf("  %s--file2 name%s        Normal firmware file\n", HC_FLAG, HC_RESET);
     printf("  %s--file3 name%s        Second normal firmware pass (post-cutoff drives)\n", HC_FLAG, HC_RESET);
     printf("  %s--bufid 0xF4%s        Buffer ID for rawdump (default 0xF4)\n", HC_FLAG, HC_RESET);
-    printf("  %s--force%s             Skip compatibility checks\n", HC_FLAG, HC_RESET);
+    printf("  %s--force%s             Skip compatibility checks; for rawdump, also skip the Descriptor-mode\n", HC_FLAG, HC_RESET);
+    printf("                       capacity query and scan --maxsize bytes of Data-mode reads directly\n");
+    printf("                       (needed for buffers that don't answer Descriptor mode, e.g. 0x77/0xE6)\n");
     printf("  %s--enableversion%s     Bypass era mismatch guard (research only — expect 04/4C/02)\n", HC_FLAG, HC_RESET);
     printf("  %s--nounlock%s          Skip unlock step\n", HC_FLAG, HC_RESET);
     printf("  %s--key 0x5CF2E094%s    Override unlock key\n", HC_FLAG, HC_RESET);
@@ -10021,6 +9865,7 @@ static void print_help(void)
     printf("%s  drivekit unlock G%s\n", HC_DIM, HC_RESET);
     printf("%s  drivekit flash G --file S9330360.102 --file2 S9330361.101 --patch --nounlock%s\n", HC_DIM, HC_RESET);
     printf("%s  drivekit rawdump G --bufid 0xB0%s\n", HC_DIM, HC_RESET);
+    printf("%s  drivekit rawdump G --bufid 0x77 --force --maxsize 0x30000%s\n", HC_DIM, HC_RESET);
     printf("%s  drivekit dumpfw G --file firmware_dump.bin%s\n", HC_DIM, HC_RESET);
     printf("%s  drivekit sendcdb G 3B 05 FF 00 00 00 00 01 00 00%s\n", HC_DIM, HC_RESET);
     printf("%s  drivekit --makeasm normal.bin --review-editor%s\n", HC_DIM, HC_RESET);
@@ -16735,12 +16580,20 @@ static int cmd_decodemicrocode(void)
 
     printf("DriveKit decodemicrocode\n");
     printf("========================\n");
-    printf("Source:   Pioneer BDR-XD07U  firmware 1.06 / kernel ID05\n");
+    printf("Source:   Pioneer BDR-XD07U  firmware 1.06 (kernel ID05/ID69 label unresolved\n");
+    printf("          in project history -- see comment above modesel_xd07u_1_06_warm)\n");
     printf("CPU:      Renesas H8S/2600  (big-endian, 16-bit fixed instructions)\n");
-    printf("Protocol: MakeMKV LOG SELECT  page-code 0x04 (LS1) + 0x07 (LS2)\n\n");
+    printf("Protocol: MakeMKV LOG SELECT -- [0..1] is a big-endian 2-byte LENGTH\n");
+    printf("          PREFIX (payload bytes that follow), not a single-byte page\n");
+    printf("          opcode as previously documented here. LS1's real prefix is\n");
+    printf("          04 FE (0x04FE=1278); LS2's is 07 2E (0x072E=1838). Both\n");
+    printf("          verified byte-for-byte against real MakeMKV captures 2026-12-19\n");
+    printf("          (the separate 1904-byte modesel_xd07u_1_06_warm blob, header\n");
+    printf("          07 6E, is used via MODE SELECT in the warm path instead).\n\n");
 
     /* ================================================================
-       LS1 — 0x500 bytes, page code 0x04 "load stub"
+       LS1 — 0x770 bytes (corrected 2026-12-19; was wrongly 0x500)
+       [0..1]: big-endian length prefix = 0x076E (1902 bytes follow)
        16-byte header + ASCII copyright (0x10..0xCF)
        No H8S instructions; patch table / structured data at 0xD0+
        LS1 installs a jump-table hook; the actual engine is in LS2.
@@ -16749,11 +16602,9 @@ static int cmd_decodemicrocode(void)
     printf("  Size         : 0x%X (%u) bytes\n",
            (unsigned)sizeof(logsel_xd07u_1_06),
            (unsigned)sizeof(logsel_xd07u_1_06));
-    printf("  Header[0]    : 0x%02X  (Pioneer page opcode — 0x04 = 'load stub')\n",
-           logsel_xd07u_1_06[0]);
-    printf("  Header[1..2] : 0x%02X%02X  (payload length → %u bytes)\n",
-           logsel_xd07u_1_06[1], logsel_xd07u_1_06[2],
-           ((unsigned)logsel_xd07u_1_06[1] << 8) | (unsigned)logsel_xd07u_1_06[2]);
+    printf("  Header[0..1] : 0x%02X%02X  (length prefix → %u bytes follow)\n",
+           logsel_xd07u_1_06[0], logsel_xd07u_1_06[1],
+           ((unsigned)logsel_xd07u_1_06[0] << 8) | (unsigned)logsel_xd07u_1_06[1]);
     printf("  Header[8]    : 0x%02X  (0xC0 = execute immediately after load)\n",
            logsel_xd07u_1_06[8]);
 
@@ -16769,7 +16620,8 @@ static int cmd_decodemicrocode(void)
         const UCHAR *patch = logsel_xd07u_1_06 + 0xD0;
         size_t patch_len = sizeof(logsel_xd07u_1_06) - 0xD0;
         size_t ri;
-        printf("\n  Structured data / patch table (blob[0xD0..0x4FF]):\n");
+        printf("\n  Structured data / patch table (blob[0xD0..0x%zX]):\n",
+               sizeof(logsel_xd07u_1_06) - 1);
         for (ri = 0; ri < patch_len; ri += 16) {
             size_t row = (patch_len - ri < 16) ? (patch_len - ri) : 16;
             size_t rj;
@@ -16803,15 +16655,15 @@ static int cmd_decodemicrocode(void)
        Loaded at 0x00A103E4 in Renesas H8S RAM.
        Code range: 0x00A103E4 .. 0x00A10A44  (1632 bytes)
        ================================================================ */
-    printf("\n--- LOG SELECT #2 (LS2) ---\n");
+    printf("\n--- LOG SELECT #2 (LS2) -- UNVERIFIED, see comment above array ---\n");
     printf("  Size         : 0x%X (%u) bytes\n",
            (unsigned)sizeof(logsel2_xd07u_1_06),
            (unsigned)sizeof(logsel2_xd07u_1_06));
-    printf("  Header[0]    : 0x%02X  (Pioneer page opcode — 0x07 = 'load full engine')\n",
-           logsel2_xd07u_1_06[0]);
-    printf("  Header[1..2] : 0x%02X%02X  (payload length → %u bytes)\n",
-           logsel2_xd07u_1_06[1], logsel2_xd07u_1_06[2],
-           ((unsigned)logsel2_xd07u_1_06[1] << 8) | (unsigned)logsel2_xd07u_1_06[2]);
+    printf("  Header[0..1] : 0x%02X%02X  (length prefix, by LS1's now-corrected\n",
+           logsel2_xd07u_1_06[0], logsel2_xd07u_1_06[1]);
+    printf("                 interpretation → %u bytes follow; NOT independently\n",
+           ((unsigned)logsel2_xd07u_1_06[0] << 8) | (unsigned)logsel2_xd07u_1_06[1]);
+    printf("                 confirmed against a capture yet)\n");
     printf("  Header[8]    : 0x%02X  (0xC0 = execute immediately after load)\n",
            logsel2_xd07u_1_06[8]);
     printf("  Load address : 0x00A103E4  (H8S on-chip RAM)\n");

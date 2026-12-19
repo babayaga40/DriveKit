@@ -25,7 +25,7 @@ New to DriveKit? See **[USERGUIDE.md](USERGUIDE.md)** for step-by-step flashing 
   Post-cutoff Pioneer firmware blocks the MODE SELECT microcode path entirely. Activation requires a **knock command** (`3B 02 41 A5 AA AA`) sent first to gate the sequence, followed by a **LOG SELECT** command carrying the activation blob instead of MODE SELECT. The LOG SELECT approach bypasses the hardened MODE SELECT counter-measures present in post-cutoff firmware. The WB handler-patch step is shared between both paths once the blob has been accepted.
 
 - **Firmware-generation dispatch** uses INQUIRY firmware date (byte `[0x25]`) as the **primary** signal — date `< 22/12/27` = pre-cutoff (MODE SELECT path), otherwise post-cutoff (LOG SELECT path). RB 0x77 initial state (`0x00`/`0xBD` = pre, `0xAA` = already active) is logged as a secondary cross-check. Date is authoritative because RB 0x77 = `0x00` is ambiguous across drive families (confirmed: ID69/XD06U and ID05/XD07U both return `0x00` pre-cutoff but need different activation blobs).
-- Added **`ripuhd`**, a full UHD Blu-ray ripper. Implements a UDF 2.5 Metadata Partition walker (Extended File Entry / Type 2 partition maps), reads `AACS/Unit_Key_RO.inf`, looks up the VUK in `keydb.cfg`, and rips the disc as a decrypted ISO. Confirmed working on BDR-XD06U (SAT 8B30/ID69, FW 1.11) with full AACS decryption (`Mode: DECRYPTED`). Progress display shows MB/s and ETA, updating every 2 seconds.
+- Added **`ripuhd`**, a full UHD Blu-ray ripper. Implements a UDF 2.5 Metadata Partition walker (Extended File Entry / Type 2 partition maps), reads `AACS/Unit_Key_RO.inf`, looks up the VUK in `keydb.cfg`, and rips the disc as a decrypted ISO. Runs end-to-end on BDR-XD06U (SAT 8B30/ID69, FW 1.11) with `Mode: DECRYPTED` reported — **but playback of the output was not actually confirmed working on `ID69`; see the suspect/under-re-investigation warning under [Confirmed working](#-confirmed-working). `ID05` firmware on the same physical drive is the one confirmed to produce a genuinely playable rip.** Progress display shows MB/s and ETA, updating every 2 seconds.
 
 **November 2026 milestones:**
 - DriveKit successfully performed a **pre-cutoff → post-cutoff upgrade** on a **Pioneer BDR-XD07U (SAT 8D31 / ID05)**: 1.04 → 1.06, using the new 4-transfer kernel layout. Commit returned SCSI GOOD; post-reflash INQUIRY confirmed firmware 1.06.
@@ -65,6 +65,18 @@ This tool talks to your optical drive at the raw SCSI/ATAPI command level and in
 - Run as Administrator on Windows
 - After the execution trigger **do not unplug or interrupt power** while the drive performs its internal reflash; a GOOD commit response is not the end of the process
 - A disc in the drive will cause unlock to fail — always eject first
+
+### ⚠️ `ripuhd` is dangerous to use right now (December 2026)
+
+`ripuhd`'s LibreDrive activation (the cold unlock + two-stage `LOG SELECT` sequence) is **actively under development and has already caused real drive problems** during testing: after repeated activation runs in a single session (re-running `ripuhd`/`drivekit` several times without a power cycle in between), a real BDR-XD07U drive stopped loading UHD discs correctly and started producing read errors on discs that had worked moments before. **A power cycle did NOT fix this — only a full firmware reflash did.**
+
+If you use `ripuhd` and your drive starts behaving oddly with UHD discs (fails to load, read errors, discs that worked before now don't):
+
+1. Stop running `ripuhd`/activation commands on the drive immediately.
+2. Reflash the drive's firmware (ideally with the exact image you were already running) — this is currently the only known fix.
+3. Confirm the drive reads normal BD/DVD discs and a known-good UHD disc again before resuming any testing.
+
+Until this is better understood, treat every `ripuhd` run as a real risk to the drive's working state, not just a software experiment — keep a firmware backup handy and don't run it repeatedly back-to-back.
 
 ---
 
@@ -242,6 +254,8 @@ Note: WRITE BUFFER offsets ≠ file offsets; they are not proven physical NAND a
 - DriveKit's own pre/post check changed from `UHD: No` to `UHD: Yes`; a real UHD test on the drive and a post-flash `b0dumpfw` comparison were both reported as passing by the tester
 - One flash on one drive so far; see [Linux](#linux-experimental)
 
+**⚠️ SUSPECT / UNDER RE-INVESTIGATION — both entries below (`ID69`):** a later same-drive comparison (December 2026) found that on `ID69` firmware, `ripuhd` appears to activate LibreDrive and rip successfully (SCSI GOOD throughout, `Mode: DECRYPTED` reported) but the output is **not actually playable** in any media player — while the identical tool, on the same physical drive crossflashed to `ID05` firmware instead, produces a genuinely playable file. The "verified playable" claims below were made too early and have not held up; treat the activation sequences and SCSI traces as accurate records of what was sent, but do **not** treat the playability claims as confirmed until this is re-tested and resolved. See the `0x77`/WB `0xB0` handler-patch investigation for the current working theory.
+
 **UHD Blu-ray drive-level LibreDrive rip — BDR-XD07U (December 2026, DriveKit verified):**
 - Drive: BDR-XD07U (SAT 8D31/ID69, firmware 1.06, post-cutoff / LibreDrive-capable via two-stage LOG SELECT)
 - Confirmed: `ripuhd` ripped a UHD Blu-ray (*The Running Man*, 79.95 GB) with drive-level decryption active
@@ -249,14 +263,14 @@ Note: WRITE BUFFER offsets ≠ file offsets; they are not proven physical NAND a
 - Drive decrypts sectors transparently via firmware hook — no AACS key exchange required from host
 - Pre-rip sequence (pcapng-exact): SET_CD_SPEED → GET_EVENT → READ DVD STRUCTURE fmt=0x00 (seeds hook key material)
 - Rip speed: ~15 MB/s sustained, errors: 0
-- Output verified playable (first frame decoded in media player confirmed decryption working)
+- ~~Output verified playable (first frame decoded in media player confirmed decryption working)~~ **retracted — not actually confirmed playable, see warning above**
 
 **UHD Blu-ray decrypted rip — BDR-XD06U (December 2026, DriveKit verified):**
 - Drive: BDR-XD06U (SAT 8B30/ID69, firmware 1.11, pre-cutoff / LibreDrive-capable)
 - Confirmed: `ripuhd` ripped a UHD Blu-ray as a fully decrypted ISO
 - UDF walk: AACS directory located at LBA 1421 (vblock 1101 via Metadata Partition); `Unit_Key_RO.inf` read successfully
 - keydb: VUK found; unit keys derived; `Mode: DECRYPTED (1 unit keys)`
-- Output ISO verified playable with correct decryption
+- ~~Output ISO verified playable with correct decryption~~ **retracted — not actually confirmed playable, see warning above**
 
 **POST→PRE downgrade — BDR-XD06U (November 2026, DriveKit verified):**
 - Drive: BDR-XD06U (SAT 8B30/ID69, serial NKDL005825JP), firmware **1.12** (post-cutoff, date `23/03/03`)
@@ -594,6 +608,8 @@ drivekit decodenormal --file S8D31051.104 --file2 decoded_body.bin
 
 ### ripuhd command
 
+**⚠️ Dangerous to use right now — see [the warning above](#️-ripuhd-is-dangerous-to-use-right-now-december-2026).** LibreDrive activation is under active development and has already left a real drive unable to load UHD discs correctly until it was reflashed. A power cycle alone did not fix it. Keep a firmware backup on hand and avoid running this repeatedly back-to-back.
+
 Rips a UHD Blu-ray disc to a decrypted ISO image. Requires a LibreDrive-capable drive (e.g. BDR-XD06U/XD07U flashed to a pre-cutoff UHD firmware) and a `keydb.cfg` with the disc's Volume Unique Key.
 
 ```
@@ -639,8 +655,8 @@ Progress updates every 2 seconds showing percentage, current LBA, read speed (MB
 - Sufficient free disk space — a full UHD disc is up to ~100 GB
 
 **Confirmed working (December 2026):**
-- BDR-XD06U (SAT 8B30/ID69, firmware 1.11, pre-cutoff) — full decrypted rip, `Mode: DECRYPTED (1 unit keys)`, VUK found in keydb
-- BDR-XD07U (SAT 8D31/ID69, firmware 1.06) — drive-level LibreDrive decryption (`AA 0B E0 FF` ✓), ~15 MB/s, verified playable
+- BDR-XD06U (SAT 8B30/ID69, firmware 1.11, pre-cutoff) — full decrypted rip, `Mode: DECRYPTED (1 unit keys)`, VUK found in keydb — **⚠️ playback not actually confirmed; see suspect/under-re-investigation warning above**
+- BDR-XD07U (SAT 8D31/ID69, firmware 1.06) — drive-level LibreDrive decryption (`AA 0B E0 FF` ✓), ~15 MB/s — **⚠️ "verified playable" claim retracted, see warning above**
 
 ---
 
@@ -756,6 +772,7 @@ year letter (N=2022, O=2023, P=2024...)
 | `0xFC` | Diagnostic circular log, 16 KiB (`READ BUFFER` 0xFC, 0x4000 bytes). Records: `55 AA <ts:3> <id:3> <len> <payload>`, with periodic `55 BB` blocks (`SAT 8D31` + 4 bytes). The identity block (firmware revision/date, serial, factory string) is logged one character per record at each power-up. Event ids are not yet decoded. `diag` reads and decodes it (read only); seen on a BDR-XD07U (SAT 8D31), support on other firmware not confirmed |
 | `0xD0` `0xE0` `0xE1` `0xE5` `0xE7` `0xA4` `0xA8` `0x50` | Small fixed status/record surfaces read by `diag --more` (support varies by firmware; contents not yet decoded) |
 | `0xE6` | Internal engineering self-test register, offset `0x010000`, read as 8 bytes (only the first 4 are actually returned). Used by Pioneer's own utility's hidden hardware-diagnostic routine, not anything exposed in its normal UI — see [Engineering Self-Test Harness](#engineering-self-test-harness-reverse-engineered-from-the-pioneer-utility-exe) |
+| `0x77` | Unknown purpose. `READ BUFFER` mode `0x02`, offset `0x120100`, length 4 → payload `AA 0B E0 FF`. Seen once in a MakeMKV UHD-disc rip capture, immediately before the actual `READ` sequence starts — no paired `WRITE BUFFER`, no repeat occurrence to compare against. Could be an authentication/region check, a diagnostic the firmware runs unconditionally, or something else entirely; needs live probing (or a second sighting) to make any real progress |
 | `0xB0` | Live firmware/memory stream containing decrypted Kernel and Normal on tested drives. Sequential capture begins at live offset `0x100000`; Kernel at `0x400000`, Normal at `0x410000`. `hwdump` uses 2 KiB chunks; `b0dumpfw`/`b0scankey` use 32 KiB chunks. **Seeking works at least on a post-cutoff BDR-XD07U (SAT 8D31/ID69, FW 1.06): `report` read the Normal image directly at `0x410000` without crawling from `0x100000`. Not yet confirmed on pre-cutoff drives, so the tools keep the sequential stream as a fallback.** See [Live Firmware Extraction](#live-firmware-extraction-b0scankey--b0dumpfw). |
 | `0xF1` | Drive identity: serial, platform, kernel ID, firmware version |
 | `0xF4` | NAND flash contents — readable without unlock on post-cutoff drives. MakeMKV reads in sequential `0xA4` chunks. Also dual-purposed (mode `0x02`, offset 0, length `0x100`) as the read-speed status surface; see [Read Speed Control](#read-speed-control-speedcheck--setspeed) |

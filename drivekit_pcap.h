@@ -135,6 +135,7 @@ static const char *dkpc_op_color(unsigned op)
     case 0x1b:                       return C_YELLOW;
     case 0x15: case 0x55:            return C_GREEN;
     case 0x1a: case 0x5a:            return C_GREEN;
+    case 0x51:                       return C_CYAN;
     default:                         return C_WHITE;
     }
 }
@@ -158,6 +159,7 @@ static const char *dkpc_name(unsigned op)
     case 0x4a: return "GET EVENT STATUS";
     case 0x4c: return "LOG SELECT";
     case 0x4d: return "LOG SENSE";
+    case 0x51: return "READ DISC INFORMATION";
     case 0x55: return "MODE SELECT(10)";
     case 0x5a: return "MODE SENSE(10)";
     case 0xa3: return "SEND KEY";
@@ -705,6 +707,97 @@ static void dkpc_inquiry_decode(FILE *o, const unsigned char *pay, size_t n)
             vendor, product, rev);
 }
 
+/* READ DISC INFORMATION response, Data Type 000b -- Standard Disc
+ * Information (MMC-5 6.22.3.1 / Table 376). Only meaningful when the CDB
+ * requested Data Type 0; Track Resources / POW Resources (types 1/2) use
+ * different layouts and are not parsed here. */
+static void dkpc_discinfo_decode(FILE *o, const unsigned char *pay, size_t n)
+{
+    static const char *dkpc_state_last_session[4] = {
+        "Empty Session", "Incomplete Session", "Reserved/Damaged Session", "Complete Session"
+    };
+    static const char *dkpc_disc_status[4] = {
+        "Empty Disc", "Incomplete Disc", "Finalized Disc", "Others"
+    };
+    static const char *dkpc_bg_format[4] = {
+        "N/A (not CD-RW/DVD+RW, or blank)", "Started, not running/complete",
+        "In progress", "Completed"
+    };
+    unsigned infoLen, dtype, erasable, stateLast, discStatus;
+    unsigned didV, dbcV, uru, dacV, dbit, bgFmt;
+    unsigned numSessions, firstTrackLast, lastTrackLast;
+    unsigned discType;
+    const char *discTypeName;
+
+    if (n < 3)
+        return;
+    infoLen = dkpc_u16(pay, 1);
+
+    dtype      = (pay[2] >> 5) & 0x07;
+    erasable   = (pay[2] >> 4) & 1;
+    stateLast  = (pay[2] >> 2) & 0x03;
+    discStatus = pay[2] & 0x03;
+
+    fprintf(o,
+        "  " C_DIM "Disc Information:" C_RESET " Length=%u DataType=%u Erasable=%u"
+        " StateOfLastSession=%u (%s) DiscStatus=%u (" C_BGREEN "%s" C_RESET ")\n",
+        infoLen, dtype, erasable, stateLast, dkpc_state_last_session[stateLast],
+        discStatus, dkpc_disc_status[discStatus]);
+
+    if (n < 12)
+        return;
+
+    numSessions    = pay[4]  | ((unsigned)pay[9]  << 8);
+    firstTrackLast = pay[5]  | ((unsigned)pay[10] << 8);
+    lastTrackLast  = pay[6]  | ((unsigned)pay[11] << 8);
+
+    fprintf(o,
+        "  FirstTrackOnDisc=%u Sessions=%u FirstTrackInLastSession=%u LastTrackInLastSession=%u\n",
+        pay[3], numSessions, firstTrackLast, lastTrackLast);
+
+    if (n < 9)
+        return;
+
+    didV     = (pay[7] >> 7) & 1;
+    dbcV     = (pay[7] >> 6) & 1;
+    uru      = (pay[7] >> 5) & 1;
+    dacV     = (pay[7] >> 4) & 1;
+    dbit     = (pay[7] >> 2) & 1;
+    bgFmt    = pay[7] & 0x03;
+    discType = pay[8];
+    switch (discType) {
+    case 0x00: discTypeName = "CD-DA or CD-ROM Disc"; break;
+    case 0x10: discTypeName = "CD-I Disc"; break;
+    case 0x20: discTypeName = "CD-ROM XA Disc"; break;
+    case 0xFF: discTypeName = "Undefined"; break;
+    default:   discTypeName = "Reserved"; break;
+    }
+    fprintf(o,
+        "  DID_V=%u DBC_V=%u URU=%u DAC_V=%u Dbit=%u BGFormatStatus=%u (%s)"
+        " DiscType=%02X (%s)\n",
+        didV, dbcV, uru, dacV, dbit, bgFmt, dkpc_bg_format[bgFmt],
+        discType, discTypeName);
+
+    if (n >= 16)
+        fprintf(o, "  DiscIdentification=%08" PRIX32 " (valid=%u)\n",
+                dkpc_u32(pay + 12, 1), didV);
+    if (n >= 20)
+        fprintf(o, "  LastSessionLeadInStartAddress=%08" PRIX32 "\n", dkpc_u32(pay + 16, 1));
+    if (n >= 24)
+        fprintf(o, "  LastPossibleLeadOutStartAddress=%08" PRIX32 "\n", dkpc_u32(pay + 20, 1));
+    if (n >= 32) {
+        size_t i;
+        fprintf(o, "  DiscBarCode=");
+        for (i = 0; i < 8; i++)
+            fprintf(o, "%02X", pay[24 + i]);
+        fprintf(o, " (valid=%u)\n", dbcV);
+    }
+    if (n >= 33)
+        fprintf(o, "  DiscApplicationCode=%02X (valid=%u)\n", pay[32], dacV);
+    if (n >= 34)
+        fprintf(o, "  NumberOfOPCTables=%u\n", pay[33]);
+}
+
 /* Feature Codes (MMC-5 Table 85), confirmed against the official T10
  * draft (0000h-0110h plus the Vendor Specific range). Explicit "Reserved"
  * / "Legacy" ranges are named as such per the spec rather than falling
@@ -1084,6 +1177,17 @@ static void dkpc_fields(FILE *o, const unsigned char *c, size_t n)
         fprintf(o,
             "  LBA=" C_CYAN "%" PRIu32 C_RESET " PMI=%u Control=%02X\n",
             dkpc_u32(c + 2, 1), c[8] & 1, c[9]);
+    } else if (n >= 10 && c[0] == 0x51) {
+        /* READ DISC INFORMATION -- MMC-5 Table 374 */
+        static const char *dkpc_discinfo_type[8] = {
+            "Standard Disc Information", "Track Resources Information",
+            "POW Resources Information", "Reserved", "Reserved",
+            "Reserved", "Reserved", "Reserved"
+        };
+        unsigned dtype = c[1] & 0x07;
+        fprintf(o,
+            "  DataType=%u (%s) Allocation=%u Control=%02X\n",
+            dtype, dkpc_discinfo_type[dtype], dkpc_u16(c + 7, 1), c[9]);
     } else if (n >= 10 && c[0] == 0x43) {
         /* READ TOC/PMA/ATIP -- Format field (byte[2] bits 3:0) */
         static const char *dkpc_toc_fmt[6] = {
@@ -1337,6 +1441,9 @@ static void dkpc_emit(FILE *o, dkpc_tx *t, int filter, int status,
 
     if (t->cdb[0] == 0x12 && !(t->cdb[1] & 1) && t->used >= 5)
         dkpc_inquiry_decode(o, t->preview, t->used);
+
+    if (t->cdb[0] == 0x51 && (t->cdb[1] & 0x07) == 0 && t->used >= 3)
+        dkpc_discinfo_decode(o, t->preview, t->used);
 
     if (t->used) {
         wb_trig = (t->cdb[0] == 0x3b && t->clen >= 10 && t->cdb[2] == 0xFF

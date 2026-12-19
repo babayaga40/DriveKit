@@ -13,7 +13,9 @@ New to DriveKit? See **[USERGUIDE.md](USERGUIDE.md)** for step-by-step flashing 
 ---
 
 **December 2026 milestones:**
-- Added **PCAP Explorer (Pass 001–009)** — native offline PCAPNG/USBPcap SCSI transaction analysis, dynamic opcode selection, interactive transaction browsing, full captured payload inspection, and private HEX editing workspaces. No optical drive or Wireshark installation is required for offline analysis. See [PCAP Explorer](#pcap-explorer).
+- Added **PCAP Explorer (now Pass 013, up from Pass 001–009)** — native offline PCAPNG/USBPcap SCSI transaction analysis, dynamic opcode selection, interactive transaction browsing, full captured payload inspection, and private HEX editing workspaces. No optical drive or Wireshark installation is required for offline analysis. See [PCAP Explorer](#pcap-explorer).
+- **PCAP Explorer decoding expanded toward full MMC coverage.** `dkpc_asc()` now carries the complete MMC-5 Annex F.10 "Drive Sense Key, ASC and ASCQ Assignments" table (~60 additional codes, several wording corrections) plus the general T10 code `0x0412` ("LOGICAL UNIT NOT READY, OFFLINE") seen live during firmware flashing. Added full field decoding for `MODE SELECT(6)/(10)` and `MODE SENSE(6)/(10)` (previously unnamed or placeholder-only), a from-scratch standard `INQUIRY` response decoder (Vendor/Product/Revision strings, version and capability flag bytes), and corrected `START STOP UNIT` to MMC-5's own Power Conditions table and Format-Layer field (it had been using a generic SBC/ATA layout). All additions verified byte-for-byte against real captures where available.
+- **Discovered and reverse-engineered undocumented Pioneer utility features.** Added **`speedcheck`/`setspeed`** (read-speed control — Standard/2x/4x/6x) and, as a related find, **`pureread`/`setpureread`** (audio-CD Pure Read interpolation mode) — see [Read Speed Control](#read-speed-control-speedcheck--setspeed). Separately, disassembled the Pioneer utility's own `.exe` in IDA to document a hidden **Engineering Self-Test Harness** built around buffer `0xE6` (see [Engineering Self-Test Harness](#engineering-self-test-harness-reverse-engineered-from-the-pioneer-utility-exe)), and traced a drive-enumeration routine that only reveals an extra application window for **BDR-XD05** (`SAT 8231`) units — a confirmed, model-gated hidden feature in the same binary used for XD06/XD07.
 - **LibreDrive activation fully reverse-engineered for both drive generations.** A 164 MB MakeMKV USB traffic capture (BDR-XD06U SAT 8B30/ID69, FW 1.11) was parsed to pin down the two distinct activation paths:
 
   **Pre-cutoff path (MODE SELECT + WB handler-patch):**
@@ -359,7 +361,7 @@ The key table should be treated as a cross-check rather than the sole source of 
 - BDR-XD08U — **1.00** (2022-04-03), kernel ID05
 - BDR-XD07U — **1.04** (2022-05-31), kernel ID05 ✅ UHD capable
 - BDR-XD06U — **1.11** (SAT 8B30/ID69) ✅ UHD capable — b0 suite confirmed (Nov 2026)
-- BDR-XD05 — **3.01 / 2.10 / 1.21**
+- BDR-XD05 — **3.01 / 2.10 / 1.21** (SAT 8231)
 
 ---
 
@@ -835,6 +837,8 @@ It turned out to be one small piece of a much larger internal engineering/factor
 None of this is part of the drive's own MMC/SPC command set — it's entirely a property of this one Pioneer utility binary, reverse-engineered from its disassembly rather than inferred from traffic alone. Treat the `0xE6` buffer as vendor/tool-specific, not a general Pioneer-drive feature, unless confirmed otherwise in a different utility or drive family.
 
 **Aside — a hint this code is shared across drive families.** The utility's own startup routine (`InitInstance`-style init, unrelated to the `0xE6` harness above) guards against a second instance using a hardcoded mutex/shared-memory name: `"PRIONEER_BD_DRIVE_UTILITY_FOR_BDR-UX02"` — typo in "Pioneer" and all, baked straight into the compiled string. BDR-XD-UX02 was never a released retail drive. A name like that, for a product that doesn't exist, is the kind of thing an engineer types once into a template early on and then never touches again across years of reuse — it's a much stronger sign of one shared codebase being dragged forward across drive generations than a real model name would have been. That lines up with everything else found in this binary (the generic SCSI wrapper layer, the `0xE6` test dispatcher, the `0xF4` speed-control/Pure Read transport already confirmed working unmodified on both XD07 and XD08) — none of it is model-specific code, it's all infrastructure the same utility build carries from drive to drive. Worth treating as a hint rather than proof: the string could equally be a one-off internal dev-rig name that got copy-pasted into several unrelated tools rather than the direct ancestor of this exact binary.
+
+**A confirmed example of drive-gated behavior in the same utility.** The drive-enumeration routine (`sub_403E70`) walks every optical drive letter, populates the utility's drive-selection dropdown from each drive's `0xF1` identity text, and — separately — checks that identity text against the literal string `"SAT 8231GENERAL "`. `SAT 8231` is the **BDR-XD05's** platform code. Whichever drive ends up selected, an extra application window is only shown (`ShowWindow`-equivalent, `nCmdShow=5`) when that drive matched `SAT 8231`; for every other platform (`8B30`/`8232`/`8D30`/`8D31` — the XD06/XD07 codes) the window stays hidden (`nCmdShow=0`). So this isn't just a hint anymore: it's a confirmed, model-gated hidden feature, specific to the XD05, sitting inside the same binary that talks to the XD07.
 
 ---
 

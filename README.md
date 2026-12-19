@@ -753,11 +753,45 @@ year letter (N=2022, O=2023, P=2024...)
 | `0xD0` `0xE0` `0xE1` `0xE5` `0xE6` `0xE7` `0xA4` `0xA8` `0x50` | Small fixed status/record surfaces read by `diag --more` (support varies by firmware; contents not yet decoded) |
 | `0xB0` | Live firmware/memory stream containing decrypted Kernel and Normal on tested drives. Sequential capture begins at live offset `0x100000`; Kernel at `0x400000`, Normal at `0x410000`. `hwdump` uses 2 KiB chunks; `b0dumpfw`/`b0scankey` use 32 KiB chunks. **Seeking works at least on a post-cutoff BDR-XD07U (SAT 8D31/ID69, FW 1.06): `report` read the Normal image directly at `0x410000` without crawling from `0x100000`. Not yet confirmed on pre-cutoff drives, so the tools keep the sequential stream as a fallback.** See [Live Firmware Extraction](#live-firmware-extraction-b0scankey--b0dumpfw). |
 | `0xF1` | Drive identity: serial, platform, kernel ID, firmware version |
-| `0xF4` | NAND flash contents — readable without unlock on post-cutoff drives. MakeMKV reads in sequential `0xA4` chunks |
+| `0xF4` | NAND flash contents — readable without unlock on post-cutoff drives. MakeMKV reads in sequential `0xA4` chunks. Also dual-purposed (mode `0x02`, offset 0, length `0x100`) as the read-speed status surface; see [Read Speed Control](#read-speed-control-speedcheck--setspeed) |
+| `0xFA` | Read-speed commit/apply trigger (`WRITE BUFFER` mode `0x02`). See [Read Speed Control](#read-speed-control-speedcheck--setspeed) |
 | `0xFE` | Kernel/token write target (crossflash protocol) |
 | `0xF0` | Normal firmware write target (both protocols) |
 | `0xFF` | Execution trigger (commit flash to NAND) |
 | `0xE5` | Engineering Mode flag setter |
+
+---
+
+## Read Speed Control (`speedcheck` / `setspeed`)
+
+Pioneer's official utility lets you throttle the drive to 2x, 4x, 6x, or "Standard mode" — useful for quieter/more reliable reads, especially on marginal or scratched discs. This had never been documented publicly; some in the MakeMKV community weren't sure it was even possible to control on Pioneer drives at all. It turned out to have nothing to do with the standard MMC `SET CD SPEED` semantics most tools expect.
+
+### How it was cracked
+
+The investigation started from USB/SCSI captures of the Pioneer utility itself, taken while changing the speed setting in its UI:
+
+1. A `READ BUFFER` (`0x3C`) to buffer `0xF4` and a `WRITE BUFFER` (`0x3B`) to buffer `0xFA` showed up every time the setting was touched — both mode `0x02`, offset 0, length `0x100` (256 bytes).
+2. The `0xFA` write payload was **byte-for-byte identical** (`01 80` + 254 zero bytes) across every capture, regardless of which speed was selected — a dead end at first, since it meant the new speed value wasn't being carried in that write at all.
+3. Diffing several `0xF4` *read* replies against each other (captured with each of the four options selected and saved) isolated exactly two bytes that changed: offset `0x02` (pending/selected) and `0x03` (active/committed) — but this only explained how to *read* the current state, not how to *set* it.
+4. Running the same captures through DriveKit's own `--pcapanalyze` tool (rather than eyeballing fragments pasted out of Wireshark) surfaced a command that had been missed entirely: a `SET CD SPEED` (`0xBB`) issued right before the `0xF4`/`0xFA` pair. Its standard Read/Write Speed fields were always `0x0000` — but byte 10 of the 12-byte CDB, which the MMC spec lists as reserved, varied: `0xC3`, `0xC2`, `0xC1`, `0xC0`.
+5. A final capture cycling through all four options in one sitting, low-to-high, confirmed the exact correspondence: the low nibble of that byte (`3`, `2`, `1`, `0`) matched the resulting `0xF4` committed-speed byte at every step, with no exceptions.
+
+### How it works
+
+1. **`SET CD SPEED` (`0xBB`)**, 12-byte CDB, speed code packed into byte 10 instead of the spec's Read/Write Speed fields:
+   ```
+   BB 08 00 00 00 00 00 00 00 00 <0xC0 | code> 00
+   ```
+   | code | speed |
+   |---|---|
+   | `0x00` | Standard mode |
+   | `0x01` | 6x |
+   | `0x02` | 4x |
+   | `0x03` | 2x |
+2. **`WRITE BUFFER` mode `0x02`, buffer `0xFA`** — a fixed 256-byte commit/apply trigger (`01 80` + zeros), identical regardless of speed. This is what the official utility's "Save to drive" button sends.
+3. **`READ BUFFER` mode `0x02`, buffer `0xF4`, offset 0, length `0x100`** — confirms the change: byte `[2]` is the pending/selected value, byte `[3]` is the active/committed value. Every other byte in the 256-byte reply was identical across all four settings in testing.
+
+`speedcheck` performs step 3 only (read-only). `setspeed --speed <standard|2x|4x|6x>` performs all three steps and verifies the drive actually landed on the requested speed before reporting success. No unlock/authentication step is needed — this works on a stock, unmodified drive, unlike flashing.
 
 ---
 

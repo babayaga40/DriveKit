@@ -574,11 +574,45 @@ year letter (N=2022, O=2023, P=2024...)
 | `0xA0` | Modellstreng og opplåsingsnøkkel (etter sperredatoen) / egenskapsdata (før sperredatoen) |
 | `0xB0` | Dekryptert H8S/2600-kode fra kjernen i RAM, klar for disassemblering. Etter `hwdump` leses blokker på `0x800` byte opp til `0x880800`; før sperredatoen fra `0x100000` (8,7 MB), etter fra `0x500000` (7,5 MB) |
 | `0xF1` | Stasjonsidentitet: serienummer, plattform, kjerne-ID og fastvareversjon |
-| `0xF4` | Innhold fra NAND-flash, lesbart uten opplåsing på nyere stasjoner. MakeMKV leser sekvensielle blokker på `0xA4` |
+| `0xF4` | Innhold fra NAND-flash, lesbart uten opplåsing på nyere stasjoner. MakeMKV leser sekvensielle blokker på `0xA4`. Brukes også (modus `0x02`, offset 0, lengde `0x100`) som statusflate for lesehastighet; se [Styring av lesehastighet](#styring-av-lesehastighet-speedcheck--setspeed) |
+| `0xFA` | Utløser for å lagre/aktivere ny lesehastighet (`WRITE BUFFER` modus `0x02`). Se [Styring av lesehastighet](#styring-av-lesehastighet-speedcheck--setspeed) |
 | `0xFE` | Målbuffer for kjerne-/token-skriving i crossflash |
 | `0xF0` | Målbuffer for Normal-fastvare i begge protokoller |
 | `0xFF` | Utløser for å fullføre skrivingen til NAND |
 | `0xE5` | Setter flagget for Engineering Mode |
+
+---
+
+## Styring av lesehastighet (`speedcheck` / `setspeed`)
+
+Pioneers offisielle verktøy lar deg sette lesehastigheten til 2x, 4x, 6x eller «Standard mode» — nyttig for stillere/mer pålitelig lesing, særlig på marginale eller ripete plater. Dette har aldri vært dokumentert offentlig tidligere; enkelte i MakeMKV-miljøet var usikre på om det i det hele tatt var mulig å styre dette på Pioneer-stasjoner. Det viste seg å ha lite med den vanlige MMC-kommandoen `SET CD SPEED` å gjøre, slik de fleste verktøy forventer.
+
+### Slik ble det knekket
+
+Undersøkelsen startet med USB/SCSI-opptak av Pioneers eget verktøy, tatt mens hastigheten ble endret i brukergrensesnittet:
+
+1. En `READ BUFFER` (`0x3C`) til buffer `0xF4` og en `WRITE BUFFER` (`0x3B`) til buffer `0xFA` dukket opp hver gang innstillingen ble rørt — begge modus `0x02`, offset 0, lengde `0x100` (256 byte).
+2. `0xFA`-skrivingens nyttelast var **identisk byte for byte** (`01 80` + 254 nullbyte) i alle opptak, uavhengig av valgt hastighet — en blindvei i starten, siden det betydde at den nye hastighetsverdien ikke ble sendt i den skrivingen i det hele tatt.
+3. Ved å sammenligne flere `0xF4`-leseresultater mot hverandre (tatt opp med hver av de fire valgene valgt og lagret) ble nøyaktig to byte som endret seg isolert: offset `0x02` (valgt/ventende) og `0x03` (aktiv/lagret) — men dette forklarte bare hvordan man *leser* gjeldende tilstand, ikke hvordan man *setter* den.
+4. Ved å kjøre de samme opptakene gjennom DriveKits eget `--pcapanalyze`-verktøy (i stedet for å lete manuelt gjennom utdrag limt inn fra Wireshark) dukket det opp en kommando som tidligere var oversett: en `SET CD SPEED` (`0xBB`) sendt rett før `0xF4`/`0xFA`-paret. De vanlige feltene for lese-/skrivehastighet var alltid `0x0000` — men byte 10 i den 12-byte lange CDB-en, som MMC-spesifikasjonen lister som reservert, varierte: `0xC3`, `0xC2`, `0xC1`, `0xC0`.
+5. Et siste opptak som gikk gjennom alle fire valgene i én økt, fra lavest til høyest, bekreftet sammenhengen nøyaktig: den lave halvbyten i denne byten (`3`, `2`, `1`, `0`) stemte overens med den resulterende lagrede hastighetsbyten i `0xF4` ved hvert steg, uten unntak.
+
+### Slik fungerer det
+
+1. **`SET CD SPEED` (`0xBB`)**, 12-byte CDB, med hastighetskoden pakket inn i byte 10 i stedet for spesifikasjonens felt for lese-/skrivehastighet:
+   ```
+   BB 08 00 00 00 00 00 00 00 00 <0xC0 | kode> 00
+   ```
+   | kode | hastighet |
+   |---|---|
+   | `0x00` | Standard mode |
+   | `0x01` | 6x |
+   | `0x02` | 4x |
+   | `0x03` | 2x |
+2. **`WRITE BUFFER` modus `0x02`, buffer `0xFA`** — en fast 256-byte utløser for lagring/aktivering (`01 80` + nuller), identisk uansett hastighet. Dette er det samme som det offisielle verktøyets «Save to drive»-knapp sender.
+3. **`READ BUFFER` modus `0x02`, buffer `0xF4`, offset 0, lengde `0x100`** — bekrefter endringen: byte `[2]` er valgt/ventende verdi, byte `[3]` er aktiv/lagret verdi. Alle andre byte i de 256 byte lange svaret var identiske for alle fire innstillingene under testing.
+
+`speedcheck` utfører kun steg 3 (skrivebeskyttet). `setspeed --speed <standard|2x|4x|6x>` utfører alle tre stegene og bekrefter at stasjonen faktisk endte opp på ønsket hastighet før den melder suksess. Ingen opplåsing/autentisering kreves — dette fungerer på en helt ordinær, uendret stasjon, i motsetning til flashing.
 
 ---
 

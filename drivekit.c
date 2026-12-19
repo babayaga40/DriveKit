@@ -5523,7 +5523,13 @@ static int libredrive_activate(void) {
                 /* Confirmed-compatible firmware revisions per blob -- see
                    fw_rev_confirmed() above for why this exists and why it's a
                    list, not a single exact match. */
-                static const char *fw_8b30_69[]  = {"1.11", "1.06"};
+                /* 2026-12-19: "1.06" was removed from this list -- it was misattributed
+                   from an earlier session's confusion between this platform and the
+                   XD07U (0x8D31/ID69), which genuinely has a confirmed fw 1.06 build, but
+                   on the entirely separate post-cutoff knock+LOG SELECT path (see
+                   fw106_logselect's own gate below, which requires platform "8D31ID69"
+                   specifically). Only "1.11" is actually confirmed for 0x8B30. */
+                static const char *fw_8b30_69[]  = {"1.11"};
                 static const char *fw_8801_58[]  = {"1.53"};
                 static const char *fw_8d31_69[]  = {"1.04"}; /* pre-cutoff; this platform+kernelID
                                                                  is ALSO seen at fw 1.06, but that's

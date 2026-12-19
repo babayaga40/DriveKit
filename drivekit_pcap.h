@@ -654,6 +654,57 @@ static void dkpc_capacity_decode(FILE *o, const unsigned char *pay, size_t n)
         blockLen ? ((double)(lastLBA + 1) * blockLen) / (1024.0 * 1024.0) : 0.0);
 }
 
+/* Standard INQUIRY response (EVPD=0) -- SPC-3 layout, confirmed by MMC-5
+ * 6.9.2 (Table 320: Peripheral Device Type 00101b for MM drives, Response
+ * Data Format 0011b, all the listed flag bits 0, Vendor/Product/Revision
+ * strings per SPC-3). Only meaningful when the CDB's EVPD bit is 0 -- a
+ * VPD page (EVPD=1) uses a different response layout and is not parsed
+ * here. */
+static void dkpc_inquiry_decode(FILE *o, const unsigned char *pay, size_t n)
+{
+    unsigned pqual, pdt, rmb, version, normaca, hisup, rdf;
+    char vendor[9] = {0}, product[17] = {0}, rev[5] = {0};
+    size_t i;
+    if (n < 5)
+        return;
+    pqual   = (pay[0] >> 5) & 0x07;
+    pdt     = pay[0] & 0x1F;
+    rmb     = (pay[1] >> 7) & 1;
+    version = pay[2];
+    normaca = (pay[3] >> 5) & 1;
+    hisup   = (pay[3] >> 4) & 1;
+    rdf     = pay[3] & 0x0F;
+    fprintf(o,
+        "  " C_DIM "INQUIRY:" C_RESET " PeripheralQualifier=%u PeripheralDeviceType=%u (%s)"
+        " RMB=%u Version=%02X NormACA=%u HiSup=%u ResponseDataFormat=%u AdditionalLength=%u\n",
+        pqual, pdt, pdt == 0x05 ? "CD/DVD device" : "other",
+        rmb, version, normaca, hisup, rdf, pay[4]);
+    if (n >= 8) {
+        unsigned sccs    = (pay[5] >> 7) & 1, acc  = (pay[5] >> 6) & 1;
+        unsigned tpgs    = (pay[5] >> 4) & 3, c3pc = (pay[5] >> 3) & 1;
+        unsigned protect = pay[5] & 1;
+        unsigned bque    = (pay[6] >> 7) & 1, encserv = (pay[6] >> 6) & 1;
+        unsigned multip  = (pay[6] >> 4) & 1, mchngr  = (pay[6] >> 3) & 1;
+        unsigned addr16  = pay[6] & 1;
+        unsigned wbus16  = (pay[7] >> 5) & 1, sync   = (pay[7] >> 4) & 1;
+        unsigned linked  = (pay[7] >> 3) & 1, cmdque = (pay[7] >> 1) & 1;
+        fprintf(o,
+            "  SCCS=%u ACC=%u TPGS=%u 3PC=%u Protect=%u"
+            " BQue=%u EncServ=%u MultiP=%u MChngr=%u Addr16=%u"
+            " WBus16=%u Sync=%u Linked=%u CmdQue=%u\n",
+            sccs, acc, tpgs, c3pc, protect, bque, encserv, multip, mchngr,
+            addr16, wbus16, sync, linked, cmdque);
+    }
+    for (i = 0; i < 8 && 8 + i < n;  i++) vendor[i]  = (char)pay[8 + i];
+    for (i = 0; i < 16 && 16 + i < n; i++) product[i] = (char)pay[16 + i];
+    for (i = 0; i < 4 && 32 + i < n;  i++) rev[i]     = (char)pay[32 + i];
+    if (vendor[0] || product[0] || rev[0])
+        fprintf(o,
+            "  Vendor=\"" C_BGREEN "%s" C_RESET "\" Product=\"" C_BGREEN "%s"
+            C_RESET "\" Revision=\"" C_BGREEN "%s" C_RESET "\"\n",
+            vendor, product, rev);
+}
+
 /* Feature Codes (MMC-5 Table 85), confirmed against the official T10
  * draft (0000h-0110h plus the Vendor Specific range). Explicit "Reserved"
  * / "Legacy" ranges are named as such per the spec rather than falling
@@ -1283,6 +1334,9 @@ static void dkpc_emit(FILE *o, dkpc_tx *t, int filter, int status,
 
     if (t->cdb[0] == 0x4a && t->used >= 4)
         dkpc_ges_decode(o, t->preview, t->used);
+
+    if (t->cdb[0] == 0x12 && !(t->cdb[1] & 1) && t->used >= 5)
+        dkpc_inquiry_decode(o, t->preview, t->used);
 
     if (t->used) {
         wb_trig = (t->cdb[0] == 0x3b && t->clen >= 10 && t->cdb[2] == 0xFF
@@ -3835,7 +3889,7 @@ static void dkpc_cursor_workspace(const dkpc_record *r)
         start = at[part] / 128 * 128;
         dkpc_clear();
 
-        printf(C_HDR "PASS 012" C_RESET " | %s%s" C_RESET
+        printf(C_HDR "HEX EDITOR" C_RESET " | %s%s" C_RESET
                " | %zu bytes | cursor " C_CYAN "%08zX" C_RESET " | nibble %d\n",
                part ? C_BMAGENTA : C_BCYAN,
                part ? "PAYLOAD" : "CDB",
@@ -4068,7 +4122,7 @@ static int dkpc_choose(const dkpc_index *x, int current)
     for (;;) {
         dkpc_clear();
         printf(C_HDR "SELECT SCSI COMMAND" C_RESET
-               " - PASS 012 - " C_BGREEN "READ ONLY" C_RESET "\n"
+               " - " C_BGREEN "READ ONLY" C_RESET "\n"
                C_DIM "Opcode / Command / Count" C_RESET "\n\n");
 
         start = at / 12 * 12;
@@ -4485,7 +4539,7 @@ static int dk_pcap_browse(const char *path, int opcode)
 #endif
 
     /* Fallback line-mode browser */
-    printf(C_HDR "PCAP Explorer PASS 012" C_RESET " (read-only): %s\n", path);
+    printf(C_HDR "PCAP Explorer" C_RESET " (read-only): %s\n", path);
     {
         int    ops[257];
         size_t counts[256], m = dkpc_menu(&x, ops, counts), j;

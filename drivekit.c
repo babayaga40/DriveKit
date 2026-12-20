@@ -119,6 +119,7 @@ static char    g_speedArg[16] = {0};    /* --speed: target for setspeed (standar
 static char    g_modeArg[16] = {0};     /* --mode: target for setpureread (standard|master|perfect) */
 static volatile int g_rip_abort = 0;   /* set by Ctrl+C handler during ripuhd; checked between reads */
 static int     g_list_drives = 0;       /* --drives: print supported-drive table and exit, no drive needed */
+static int     g_ps_scangap = 0;        /* powerstats --scangap: also scan the unread 0xB0 gap before the sector footer */
 
 /* Forward typedef so PIONEER_DRIVE can be used in early functions */
 typedef struct PIONEER_DRIVE_S {
@@ -9645,6 +9646,10 @@ static void print_help(void)
     printf("  %skeycheck%s      Show unlock key for connected drive\n", HC_CMD, HC_RESET);
     printf("  %scheckcompat%s   Check drive against compatibility.json\n", HC_CMD, HC_RESET);
     printf("  %sreport%s        %sRead-only%s drive summary to paste into posts (--out file, --serial, --uhd, --no-uhd)\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
+    printf("  %spowerstats%s    %sRead-only%s power/life counters: powered-on time, tray cycles, per-media\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
+    printf("                  read/write + calibration time, init count (confirmed on 0x8D31/ID69 and 0x8801/ID58)\n");
+    printf("                  %s--scangap%s         also scan the unread 0xB0 region before the sector\n", HC_FLAG, HC_RESET);
+    printf("                                    footer, for anything not covered by the known field table\n");
     printf("  %sspeedcheck%s    %sRead-only%s: show selected/active read speed (Standard, 2x, 4x, 6x)\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
     printf("  %ssetspeed%s      Change read speed: --speed standard|2x|4x|6x (no flash writes)\n", HC_CMD, HC_RESET);
     printf("  %spureread%s      %sRead-only%s: show Pure Read audio-CD interpolation mode (Standard, Master, Perfect)\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
@@ -11608,6 +11613,7 @@ static int dk_pcap_command(int argc, char **argv)
 #include "drivekit_report.h"   /* report command (read-only drive summary) */
 #include "drivekit_diag.h"     /* diag command (read-only 0xFC log + 0xA0 parameters) */
 #include "drivekit_f4.h"       /* f4scan command (read-only 0xF4 survey / offline analysis) */
+#include "drivekit_powerstats.h" /* powerstats command (read-only power/life counters) */
 
 /* Turn on ANSI escape-code interpretation for --help's colours.
    Linux terminals already do this; on Windows it has to be requested
@@ -11711,6 +11717,8 @@ int main(int argc, char *argv[])
             g_maxDumpSize = (DWORD)strtoul(argv[++i], NULL, 0);
         } else if (strcmp(argv[i], "--drives") == 0) {
             g_list_drives = 1;
+        } else if (strcmp(argv[i], "--scangap") == 0) {
+            g_ps_scangap = 1;
         } else if (!drv) {
             /* Drive letter: single letter A-Z, not a flag or path */
             int isFlag = (argv[i][0] == '-');
@@ -11950,12 +11958,14 @@ int main(int argc, char *argv[])
         strcmp(cmd, "pureread")    != 0 &&
         strcmp(cmd, "setpureread") != 0 &&
         strcmp(cmd, "unlock")      != 0 &&
-        strcmp(cmd, "brutekey")    != 0)
+        strcmp(cmd, "brutekey")    != 0 &&
+        strcmp(cmd, "powerstats")  != 0)
         print_drive_info(g_hDrive, g_drivePath);
 
     if      (strcmp(cmd, "inquiry")     == 0) ret = cmd_inquiry();
     else if (strcmp(cmd, "info")        == 0) ret = cmd_inquiry();
     else if (strcmp(cmd, "report")      == 0) ret = cmd_report();
+    else if (strcmp(cmd, "powerstats")  == 0) ret = cmd_powerstats();
     else if (strcmp(cmd, "speedcheck")  == 0) ret = cmd_speedcheck();
     else if (strcmp(cmd, "setspeed")    == 0) {
         if (!g_speedArg[0]) {

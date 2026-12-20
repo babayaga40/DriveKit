@@ -44,7 +44,7 @@
 #endif
 
 #define DKPC_MAX_BLOCK  (64u * 1024u * 1024u)
-#define DKPC_PREVIEW    256u
+#define DKPC_PREVIEW    8192u
 
 /* ── ANSI colour macros ──────────────────────────────────────────────────── */
 #define C_RESET     "\x1b[0m"

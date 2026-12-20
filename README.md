@@ -13,6 +13,7 @@ New to DriveKit? See **[USERGUIDE.md](USERGUIDE.md)** for step-by-step flashing 
 ---
 
 **December 2026 milestones:**
+- Added **`ripbd`** — a ripper for regular (non-UHD) Blu-ray discs. Realized partway through that almost none of `ripuhd`'s machinery is actually UHD-specific: the UDF walker already degrades cleanly to a plain partition offset when there's no UDF Metadata Partition (what standard BD-ROM discs use), and the `keydb.cfg`/VUK/unit-key decryption is the same AACS architecture either way. The only genuinely UHD-only part was the LibreDrive firmware-hook activation dance, which a standard BD drive has never needed — it already returns AACS-encrypted sectors to the host via plain `READ10`. Confirmed end-to-end on real hardware (decrypted, correct playback) the same session it was written. Also added proper `BDMV/PLAYLIST` (`.mpls`) parsing (ported from the playlist parser in MattJackson's freemkv project) so `--stream` resolves the actual main-feature clip list — in playback order, with multi-clip titles fully captured — instead of guessing "the largest single file in `BDMV/STREAM`".
 - Added **`powerstats`** — read-only power/life counters (powered-on time, tray cycles, per-media read/write and calibration time, initialized-disc counts). Reverse-engineered the exact field encoding by disassembling the reference Pioneer utility's own compiled binary down to its field-descriptor data table: each field is a flash-wear-friendly bit-clearing counter where the field's own first 16-bit word is a coarse/cycle counter, scaled by the field's remaining bit capacity, plus a cleared-bit count over the rest of the field as the fine component. Confirmed field-for-field against the reference tool on two independent drives/platforms.
 - Added **PCAP Explorer (now Pass 013, up from Pass 001–009)** — native offline PCAPNG/USBPcap SCSI transaction analysis, dynamic opcode selection, interactive transaction browsing, full captured payload inspection, and private HEX editing workspaces. No optical drive or Wireshark installation is required for offline analysis. See [PCAP Explorer](#pcap-explorer).
 - **PCAP Explorer decoding expanded toward full MMC coverage.** `dkpc_asc()` now carries the complete MMC-5 Annex F.10 "Drive Sense Key, ASC and ASCQ Assignments" table (~60 additional codes, several wording corrections) plus the general T10 code `0x0412` ("LOGICAL UNIT NOT READY, OFFLINE") seen live during firmware flashing. Added full field decoding for `MODE SELECT(6)/(10)` and `MODE SENSE(6)/(10)` (previously unnamed or placeholder-only), a from-scratch standard `INQUIRY` response decoder (Vendor/Product/Revision strings, version and capability flag bytes), and corrected `START STOP UNIT` to MMC-5's own Power Conditions table and Format-Layer field (it had been using a generic SBC/ATA layout). All additions verified byte-for-byte against real captures where available.
@@ -465,9 +466,9 @@ Offline PCAP commands take a capture filename instead of a drive letter.
 | `--key 0x6123789A` | Override unlock key |
 | `--bufid 0xF4` | Buffer ID for rawdump |
 | `--patch` | Apply generation marker patch (`decryptkernel`) |
-| `--keydb <path>` | Path to `keydb.cfg` for UHD ripping (auto-discovered in cwd if omitted) |
-| `--out <file>` | Output ISO path for `ripuhd` (default: `output.iso`); with `--stream`, output `.m2ts` path (default: derived from the disc's own stream filename) |
-| `--stream` | **Recommended** for `ripuhd`: rip just the largest `.m2ts` under `BDMV/STREAM` (the main feature) instead of the whole disc as an ISO — same decryption, a fraction of the data, much faster |
+| `--keydb <path>` | Path to `keydb.cfg` for UHD/Blu-ray ripping (auto-discovered in cwd if omitted) |
+| `--out <file>` | Output ISO path for `ripuhd`/`ripbd` (default: `output.iso`); with `--stream`, output `.m2ts` path (default: derived from the disc's own playlist/stream filename) |
+| `--stream` | **Recommended** for `ripuhd`/`ripbd`: rip just the main feature instead of the whole disc as an ISO — same decryption, a fraction of the data, much faster. For `ripbd`, the main feature is resolved from the disc's own `BDMV/PLAYLIST` (the playlist with the longest total duration), ripping every clip it references in order, rather than guessing the largest single file under `BDMV/STREAM` |
 
 ### Commands
 
@@ -504,6 +505,7 @@ Offline PCAP commands take a capture filename instead of a drive letter.
 | **`disasm`** | **H8S/2600 disassembler — disassemble firmware extracted from 0xB0 or decryptkernel output** |
 | **`asmedit`** | **H8S/2600 ASM text editor — interactive text-mode assembly viewer and editor** |
 | **`ripuhd`** | **UHD Blu-ray ripper — walks UDF 2.5 Metadata Partition, reads AACS keys, rips decrypted ISO; `--stream` (recommended) rips just the main-feature `.m2ts` instead** |
+| **`ripbd`** | **Regular (non-UHD) Blu-ray ripper — no firmware unlock needed, reads AACS-encrypted sectors directly via plain `READ10` (same `keydb.cfg`/VUK/unit-key decryption as `ripuhd`); `--stream` (recommended) resolves the main feature from `BDMV/PLAYLIST` (longest-duration playlist) and rips every clip it references, in order, instead of a single `.m2ts` file guess** |
 | `xordiff` | XOR two encrypted firmware files to find version bytes |
 | `patchfw` | Patch firmware ASCII header to spoof version |
 | `decryptkernel` | Decode KernelFront XOR/rotate cipher on a Pioneer H8S kernel file; outputs raw plaintext body for IDA analysis. `--patch` additionally flips the generation marker (`0xFF→0x01`) and recomputes the body checksum |

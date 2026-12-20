@@ -1,0 +1,274 @@
+/* drivekit_bdnav.h - BD-ROM navigation: BDMV/PLAYLIST .mpls parsing, so
+ * ripbd (and in future ripuhd) can pick the actual main-feature clip list
+ * instead of guessing "the largest single file in BDMV/STREAM".
+ *
+ * Ported from the playlist parser in MattJackson's freemkv project
+ * (libfreemkv/src/mpls.rs), which documents the exact binary layout this
+ * follows. Deliberately NOT ported: the STN stream table (track PID/codec
+ * metadata -- not needed just to pick clips) and the full HDMV navigation
+ * VM (freemkv's bdnav/ module, which emulates First-Play menu navigation
+ * to resolve the feature title byte-for-byte like a real player). That VM
+ * is the "correct" way to find the main feature on discs with interactive
+ * menus, but it's a few hundred more lines of bytecode interpretation for
+ * a case ripbd doesn't need to get exactly right.
+ *
+ * Instead, this uses the same fallback heuristic MakeMKV and most simple
+ * BD tools reach for when skipping full nav resolution: the playlist with
+ * the longest total duration (sum of each PlayItem's out_time - in_time,
+ * in 45kHz PTS ticks) is almost always the movie itself. This is NOT
+ * frame-accurate -- clips are copied whole, not trimmed to each PlayItem's
+ * exact in/out point, since that needs PTS-level parsing of the TS stream
+ * itself (which is exactly the demuxing work this project is deliberately
+ * not taking on -- see the ripbd discussion that led here). What this DOES
+ * fix over the old "largest file" heuristic: a main feature split across
+ * multiple clips (seamless branching, or just multi-part discs) is now
+ * fully captured in the right order, instead of silently ripping only
+ * whichever single clip happened to be biggest.
+ *
+ * Included by drivekit_ripbd.h; uses drivekit.c's read10()/meta_vb2phys()
+ * and the le16/le32 helpers already defined there.
+ */
+#ifndef DRIVEKIT_BDNAV_H
+#define DRIVEKIT_BDNAV_H
+
+#define BDNAV_MAX_DIRENTS   256   /* plenty for PLAYLIST/ or STREAM/ on any real disc */
+#define BDNAV_MAX_PLAYITEMS 256   /* same cap freemkv uses against a malformed/fuzzed count */
+#define BDNAV_MAX_CLIPS     64    /* clips in one resolved feature playlist */
+
+typedef struct {
+    char     name[256];
+    uint32_t start_lba;
+    uint32_t num_sectors;
+} udf_dirent_t;
+
+typedef struct {
+    char     clip_id[6];   /* 5 ASCII chars + NUL, e.g. "00001" */
+    uint32_t in_time;      /* 45kHz PTS ticks */
+    uint32_t out_time;
+} bd_play_item_t;
+
+typedef struct {
+    char           name[256];
+    bd_play_item_t items[BDNAV_MAX_PLAYITEMS];
+    int            num_items;
+    uint64_t       total_ticks; /* sum(out_time - in_time) across all items */
+} bd_playlist_t;
+
+/* List up to max_entries plain files (not subdirectories) directly inside
+   dir_lba, with each one's starting LBA and sector count -- same File
+   Entry/FID walk as udf_find_largest_file() in drivekit.c, generalized to
+   collect every entry instead of tracking only the biggest. */
+static int udf_list_dir(uint32_t dir_lba, udf_dirent_t *out, int max_entries) {
+    uint8_t sec[2048];
+    uint32_t i;
+    int count = 0;
+
+    if (read10(dir_lba, 1, sec, NULL)) return 0;
+    uint16_t tag_id = le16(sec);
+    if (tag_id != 260 && tag_id != 266) return 0;
+
+    uint32_t ext_attr_len, ext_data_len, ad_offset;
+    if (tag_id == 260) {
+        ext_attr_len = le32(sec + 168);
+        ext_data_len = le32(sec + 172);
+        ad_offset    = 176 + ext_attr_len;
+    } else {
+        ext_attr_len = le32(sec + 208);
+        ext_data_len = le32(sec + 212);
+        ad_offset    = 216 + ext_attr_len;
+    }
+    if (ad_offset + 8 > 2048) return 0;
+
+    uint8_t  ad_type = sec[32] & 0x07;
+    if (ad_type != 0 && ad_type != 1) return 0;
+    uint32_t ad_step = (ad_type == 0) ? 8 : 16;
+
+    for (i = ad_offset; i + ad_step <= (uint32_t)(ad_offset + ext_data_len) && i + ad_step <= 2048; i += ad_step) {
+        uint32_t ext_vb  = le32(sec + i + 4);
+        uint32_t abs_loc = meta_vb2phys(ext_vb);
+        uint32_t ext_len = le32(sec + i) & 0x3FFFFFFF;
+        uint32_t remaining = ext_len;
+        uint32_t dsec_lba = abs_loc;
+
+        while (remaining > 0 && count < max_entries) {
+            uint8_t dsec[2048];
+            if (read10(dsec_lba, 1, dsec, NULL)) break;
+            uint32_t chunk = (remaining < 2048) ? remaining : 2048;
+            uint32_t pos = 0;
+            while (pos + 38 <= chunk && count < max_entries) {
+                uint16_t fid_tag = le16(dsec + pos);
+                if (fid_tag != 257) { pos += 4; continue; }
+                uint8_t  fc   = dsec[pos + 18];
+                uint8_t  l_fi = dsec[pos + 19];
+                uint16_t l_iu = le16(dsec + pos + 36);
+                if (pos + 38 + l_iu + l_fi > 2048) { pos += 4; continue; }
+                uint32_t icb_vb  = le32(dsec + pos + 24);
+                uint32_t icb_abs = meta_vb2phys(icb_vb);
+
+                if (l_fi > 0 && !(fc & 0x02)) { /* file, not directory */
+                    const uint8_t *fn = dsec + pos + 38 + l_iu;
+                    char fname_buf[256] = {0};
+                    uint8_t cs = fn[0];
+                    if (cs == 8 && l_fi <= 254) {
+                        uint32_t ci;
+                        for (ci = 0; ci < (uint32_t)(l_fi-1) && ci < 254; ci++)
+                            fname_buf[ci] = (char)fn[ci+1];
+                    } else if (cs == 16 && l_fi <= 255) {
+                        uint32_t ci;
+                        for (ci = 0; ci < (uint32_t)((l_fi-1)/2) && ci < 127; ci++)
+                            fname_buf[ci] = (char)fn[ci*2+2];
+                    }
+
+                    uint8_t fe[2048];
+                    if (read10(icb_abs, 1, fe, NULL) == 0) {
+                        uint16_t fe_tag = le16(fe);
+                        if (fe_tag == 260 || fe_tag == 266) {
+                            uint64_t info_lo = le32(fe + 56);
+                            uint64_t info_hi = le32(fe + 60);
+                            uint64_t info_len = info_lo | (info_hi << 32);
+                            uint32_t fe_eal, fe_edl, fe_ado;
+                            if (fe_tag == 260) {
+                                fe_eal = le32(fe + 168);
+                                fe_edl = le32(fe + 172);
+                                fe_ado = 176 + fe_eal;
+                            } else {
+                                fe_eal = le32(fe + 208);
+                                fe_edl = le32(fe + 212);
+                                fe_ado = 216 + fe_eal;
+                            }
+                            (void)fe_edl;
+                            uint8_t fe_ad_type = fe[32] & 0x07;
+                            if ((fe_ad_type == 0 || fe_ad_type == 1) && fe_ado + 8 <= 2048) {
+                                uint32_t first_vb = le32(fe + fe_ado + 4);
+                                strncpy(out[count].name, fname_buf, sizeof(out[count].name)-1);
+                                out[count].name[sizeof(out[count].name)-1] = '\0';
+                                out[count].start_lba   = meta_vb2phys(first_vb);
+                                out[count].num_sectors = (uint32_t)((info_len + 2047) / 2048);
+                                count++;
+                            }
+                        }
+                    }
+                }
+
+                uint32_t fid_len = 38 + l_iu + l_fi;
+                uint32_t padded  = (fid_len + 3) & ~3u;
+                pos += padded;
+            }
+            remaining -= (remaining < 2048) ? remaining : 2048;
+            dsec_lba++;
+        }
+    }
+    return count;
+}
+
+/* Parse one .mpls file already read into memory. Only what's needed to
+   pick and order clips: clip_id + in/out PTS per PlayItem, and their
+   total duration. The STN table (stream metadata) is deliberately not
+   parsed -- see the file header comment. */
+static int mpls_parse(const uint8_t *data, size_t len, bd_playlist_t *out) {
+    uint32_t playlist_start;
+    uint16_t num_play_items;
+    const uint8_t *pl;
+    uint32_t pos;
+    int i;
+
+    out->num_items = 0;
+    out->total_ticks = 0;
+
+    if (len < 40) return 0;
+    if (memcmp(data, "MPLS", 4) != 0) return 0;
+
+    playlist_start = ((uint32_t)data[8]<<24)|((uint32_t)data[9]<<16)|((uint32_t)data[10]<<8)|data[11];
+    if ((uint64_t)playlist_start + 10 > len) return 0;
+
+    pl = data + playlist_start;
+    num_play_items = (uint16_t)((pl[6]<<8)|pl[7]);
+    if (num_play_items > BDNAV_MAX_PLAYITEMS) num_play_items = BDNAV_MAX_PLAYITEMS;
+
+    pos = 10;
+    for (i = 0; i < num_play_items; i++) {
+        uint16_t item_length;
+        const uint8_t *item;
+
+        if ((uint64_t)(playlist_start + pos + 2) > len) break;
+        item_length = (uint16_t)((pl[pos]<<8)|pl[pos+1]);
+        if ((uint64_t)(playlist_start + pos + 2 + item_length) > len) break;
+
+        item = pl + pos + 2;
+        if (item_length < 20) { pos += 2 + item_length; continue; }
+
+        bd_play_item_t *bpi = &out->items[out->num_items];
+        memcpy(bpi->clip_id, item, 5);
+        bpi->clip_id[5] = '\0';
+        bpi->in_time  = ((uint32_t)item[12]<<24)|((uint32_t)item[13]<<16)|((uint32_t)item[14]<<8)|item[15];
+        bpi->out_time = ((uint32_t)item[16]<<24)|((uint32_t)item[17]<<16)|((uint32_t)item[18]<<8)|item[19];
+        if (bpi->out_time > bpi->in_time)
+            out->total_ticks += (bpi->out_time - bpi->in_time);
+        out->num_items++;
+
+        pos += 2 + item_length;
+        if (out->num_items >= BDNAV_MAX_PLAYITEMS) break;
+    }
+
+    return out->num_items > 0 ? 1 : 0;
+}
+
+/* Walk BDMV/PLAYLIST, parse every .mpls, and pick the one with the
+   longest total duration as the main feature. Fills clip_ids_out (each a
+   5-char clip id, NUL-terminated) in playback order. Returns the number
+   of clips found (0 on failure -- caller should fall back to the old
+   largest-file heuristic). */
+static int bd_resolve_main_feature(uint32_t bdmv_lba,
+                                    char clip_ids_out[][6], int max_clips,
+                                    char *playlist_name_out, size_t playlist_name_sz) {
+    uint32_t playlist_lba = udf_find_subdir(bdmv_lba, "PLAYLIST");
+    udf_dirent_t entries[BDNAV_MAX_DIRENTS];
+    int n, best_idx = -1;
+    bd_playlist_t best;
+    uint64_t best_ticks = 0;
+
+    if (!playlist_lba) return 0;
+    n = udf_list_dir(playlist_lba, entries, BDNAV_MAX_DIRENTS);
+    if (n <= 0) return 0;
+
+    for (int e = 0; e < n; e++) {
+        const char *dot = strrchr(entries[e].name, '.');
+        if (!dot || _stricmp(dot, ".mpls") != 0) continue;
+        if (entries[e].num_sectors == 0) continue;
+
+        size_t   fsize = (size_t)entries[e].num_sectors * 2048;
+        uint8_t *fbuf  = (uint8_t *)malloc(fsize);
+        if (!fbuf) continue;
+
+        int ok = 1;
+        for (uint32_t s = 0; s < entries[e].num_sectors && ok; s++) {
+            if (read10(entries[e].start_lba + s, 1, fbuf + (size_t)s * 2048, NULL))
+                ok = 0;
+        }
+        if (ok) {
+            bd_playlist_t pl;
+            if (mpls_parse(fbuf, fsize, &pl) && pl.total_ticks > best_ticks) {
+                best_ticks = pl.total_ticks;
+                best = pl;
+                strncpy(best.name, entries[e].name, sizeof(best.name)-1);
+                best.name[sizeof(best.name)-1] = '\0';
+                best_idx = e;
+            }
+        }
+        free(fbuf);
+    }
+
+    if (best_idx < 0) return 0;
+
+    int out_n = 0;
+    for (int i = 0; i < best.num_items && out_n < max_clips; i++) {
+        strncpy(clip_ids_out[out_n], best.items[i].clip_id, 6);
+        clip_ids_out[out_n][5] = '\0';
+        out_n++;
+    }
+    if (playlist_name_out)
+        strncpy(playlist_name_out, best.name, playlist_name_sz-1);
+    return out_n;
+}
+
+#endif /* DRIVEKIT_BDNAV_H */

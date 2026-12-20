@@ -9642,6 +9642,15 @@ static void print_help(void)
     printf("                                    the disc's own .m2ts filename)\n");;
     printf("                  %s--drives%s          list drives/firmware with a real activation\n", HC_FLAG, HC_RESET);
     printf("                                    sequence (no drive needed): drivekit ripuhd --drives\n");
+    printf("  %sripbd%s         Rip regular (non-UHD) Blu-ray to ISO file -- no firmware unlock needed\n", HC_CMD, HC_RESET);
+    printf("                  --file2 out.iso   output file (required unless --stream)\n");
+    printf("                  --keydb keydb.cfg keydb for decryption (optional)\n");
+    printf("                  --raw             rip raw encrypted sectors (no decryption)\n");
+    printf("                  %s--stream%s          %srecommended%s: rip just the largest .m2ts (the\n", HC_FLAG, HC_RESET, HC_OK, HC_RESET);
+    printf("                                    main feature) instead of the whole disc as an ISO --\n");
+    printf("                                    same decryption, far less data, much faster\n");
+    printf("                  --out movie.m2ts  output filename for --stream (default: derived from\n");
+    printf("                                    the disc's own .m2ts filename)\n");
     printf("  %smodelcheck%s    Pioneer model lookup and internal model string\n", HC_CMD, HC_RESET);
     printf("  %skeycheck%s      Show unlock key for connected drive\n", HC_CMD, HC_RESET);
     printf("  %scheckcompat%s   Check drive against compatibility.json\n", HC_CMD, HC_RESET);
@@ -11614,6 +11623,7 @@ static int dk_pcap_command(int argc, char **argv)
 #include "drivekit_diag.h"     /* diag command (read-only 0xFC log + 0xA0 parameters) */
 #include "drivekit_f4.h"       /* f4scan command (read-only 0xF4 survey / offline analysis) */
 #include "drivekit_powerstats.h" /* powerstats command (read-only power/life counters) */
+#include "drivekit_ripbd.h"      /* ripbd command (regular, non-UHD Blu-ray rip) */
 
 /* Turn on ANSI escape-code interpretation for --help's colours.
    Linux terminals already do this; on Windows it has to be requested
@@ -11997,6 +12007,7 @@ int main(int argc, char *argv[])
     else if (strcmp(cmd, "uhdcheck")   == 0) ret = cmd_uhdcheck();
     else if (strcmp(cmd, "uhdinfo")    == 0) ret = cmd_uhdinfo();
     else if (strcmp(cmd, "ripuhd")     == 0) ret = cmd_ripuhd();
+    else if (strcmp(cmd, "ripbd")      == 0) ret = cmd_ripbd();
     else if (strcmp(cmd, "diagdump")   == 0) ret = cmd_diagdump();
     else if (strcmp(cmd, "rbprobe")    == 0) ret = cmd_rbprobe();
     else if (strcmp(cmd, "setprobe")   == 0) ret = cmd_setprobe();

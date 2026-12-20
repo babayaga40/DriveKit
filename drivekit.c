@@ -9625,7 +9625,6 @@ static void print_help(void)
     printf("%sIdentification:%s\n", HC_HDR, HC_RESET);
     printf("  %sinfo%s          Full drive information with serial decode\n", HC_CMD, HC_RESET);
     printf("  %sinquiry%s       Read drive vendor/model/firmware (alias: info)\n", HC_CMD, HC_RESET);
-    printf("  %sdiscinfo%s      Read and parse BD/DVD disc information\n", HC_CMD, HC_RESET);
     printf("  %suhdcheck%s      Check if drive is LibreDrive-enabled for UHD reading\n", HC_CMD, HC_RESET);
     printf("                  Tests READ BUFFER 0x77 handshake + AACS version\n");
     printf("  %suhdinfo%s       Show UHD disc metadata: disc hash, AACS version, MKB\n", HC_CMD, HC_RESET);
@@ -9651,9 +9650,6 @@ static void print_help(void)
     printf("                                    same decryption, far less data, much faster\n");
     printf("                  --out movie.m2ts  output filename for --stream (default: derived from\n");
     printf("                                    the disc's own .m2ts filename)\n");
-    printf("  %smodelcheck%s    Pioneer model lookup and internal model string\n", HC_CMD, HC_RESET);
-    printf("  %skeycheck%s      Show unlock key for connected drive\n", HC_CMD, HC_RESET);
-    printf("  %scheckcompat%s   Check drive against compatibility.json\n", HC_CMD, HC_RESET);
     printf("  %sreport%s        %sRead-only%s drive summary to paste into posts (--out file, --serial, --uhd, --no-uhd)\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
     printf("  %spowerstats%s    %sRead-only%s power/life counters: powered-on time, tray cycles, per-media\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
     printf("                  read/write + calibration time, init count (confirmed on 0x8D31/ID69 and 0x8801/ID58)\n");
@@ -9668,7 +9664,6 @@ static void print_help(void)
     printf("  %sf4scan%s        %sRead-only%s survey of the 0xF4 NAND buffer, or analyse a saved dump (--file dump.bin [--file2 other.bin])\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
     printf("  %sprobevendor%s   Probe vendor opcodes 0xC0-0xFF\n", HC_CMD, HC_RESET);
     printf("  %sprobef0%s       Probe READ BUFFER IDs 0xF0-0xFF (dumps all buffers incl 0xF1)\n", HC_CMD, HC_RESET);
-    printf("  %sprobeb0%s       Read/decode RS8801 buffer 0xB0\n", HC_CMD, HC_RESET);
     printf("  %srawdump%s       Raw READ BUFFER dump (--bufid 0xxx)\n", HC_CMD, HC_RESET);
     printf("  %sdumpfw%s        Read/scan Pioneer 5A/2A firmware window (does not unlock)\n\n", HC_CMD, HC_RESET);
     printf("%sFlashing:%s\n", HC_HDR, HC_RESET);
@@ -9678,11 +9673,10 @@ static void print_help(void)
     printf("  %sflash%s         Flash firmware (all eras/families, auto-detects protocol)\n", HC_DANGER, HC_RESET);
     printf("                  --file kernel.bin --file2 normal.bin [--key 0xKEY]\n");
     printf("                  [--nounlock]  skip unlock (drive already in kernel mode)\n");
-    printf("  %sflashfw%s       Recovery flash for kernel-mode drives (use 'flash' instead)\n", HC_DANGER, HC_RESET);
+    printf("                  [--patch]     patch kernel generation marker for post->pre cutoff downgrade\n");
     printf("  %sflashinfo%s     Show flash-relevant drive info (model string, key, platform)\n", HC_CMD, HC_RESET);
     printf("  %sxordiff%s       XOR two encrypted firmware files to find version bytes\n", HC_CMD, HC_RESET);
     printf("                  --file fw_new.bin --file2 fw_old.bin\n");
-    printf("  %spatchfw%s       Patch firmware header to spoof version for downgrade\n", HC_CMD, HC_RESET);
     printf("  %sdecryptkernel%s Decode KernelFront cipher; --patch applies gen-marker fix\n", HC_CMD, HC_RESET);
     printf("                  --file kernel.100 [--patch] [--file2 out.bin]\n");
     printf("  %sdecodenormal%s  Decrypt normal firmware envelope; reports UHD capability\n", HC_CMD, HC_RESET);

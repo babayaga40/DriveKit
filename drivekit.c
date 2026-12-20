@@ -10396,6 +10396,8 @@ static void print_help(void)
     printf("                                    same decryption, far less data, much faster\n");
     printf("                  --out movie.m2ts  output filename for --stream (default: derived from\n");
     printf("                                    the disc's own .m2ts filename)\n");;
+    printf("                  %s--drives%s          list drives/firmware with a real activation\n", HC_FLAG, HC_RESET);
+    printf("                                    sequence (no drive needed): drivekit ripuhd --drives\n");
     printf("  %smodelcheck%s    Pioneer model lookup and internal model string\n", HC_CMD, HC_RESET);
     printf("  %skeycheck%s      Show unlock key for connected drive\n", HC_CMD, HC_RESET);
     printf("  %scheckcompat%s   Check drive against compatibility.json\n", HC_CMD, HC_RESET);

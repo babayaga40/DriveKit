@@ -4118,6 +4118,73 @@ static void aacs_decrypt_sector(uint8_t *s0, uint8_t *s1, uint8_t *s2, const uin
     memcpy(s2, unit+4096, 2048);
 }
 
+/* Does a decrypted 6144-byte Aligned Unit look like valid BDAV transport
+   stream? Real .m2ts is 32 TP packets per Aligned Unit (192 bytes each =
+   4-byte TP_extra_header + 188-byte MPEG-TS packet), and every TS packet
+   starts with sync byte 0x47 at offset 4 within its 192-byte slot. Used
+   below to tell a correctly-decrypted unit from one decrypted with the
+   wrong unit key (which produces unstructured garbage, not valid sync
+   bytes). Tolerant of a handful of bad slots -- a genuine disc read glitch
+   or a rare non-sync-aligned/null-padded packet shouldn't flag a whole
+   unit as wrong -- but rejects units where the great majority don't match,
+   which a wrong key reliably produces (1-in-256 chance per slot by luck). */
+static int ts_sync_ok(const uint8_t *unit) {
+    int i, good = 0;
+    for (i = 0; i < 32; i++)
+        if (unit[i*192 + 4] == 0x47) good++;
+    return good >= 28;
+}
+
+/* Decrypt a 6144-byte Aligned Unit, auto-detecting which of the derived
+   AACS unit keys is correct. Added 2026-12-21: discs with more than one
+   derived unit key (num_unit_keys > 1) use different keys for different
+   clips/titles (CPS units) -- the caller used to hardcode uk_idx=0 for
+   the whole rip, which decrypted any unit actually under a different key
+   into garbage. That's not visible as a hard failure (SCSI reads still
+   succeed, video error-concealment hides most of it), but it corrupts
+   those units' audio into an audible scratch/click -- confirmed on a real
+   disc rip (Westworld S1 D3, 2 unit keys) where MPC's stricter pipeline
+   exposed it while VLC/Kodi's more tolerant demuxers mostly masked it.
+
+   Tries *cached_idx first (correct the overwhelming majority of the time,
+   since the key only changes at clip boundaries, not every unit), then
+   scans the other derived keys in order, validating each attempt with
+   ts_sync_ok(). Updates *cached_idx to whichever key actually worked, so
+   subsequent calls start from the right guess again. Returns 1 if a valid
+   key was found (unit is left decrypted with it); 0 if none of the keys
+   validated (unit is left decrypted with *cached_idx's key as a last
+   resort -- the caller should count this as an error for visibility). */
+static int aacs_decrypt_unit_autokey(uint8_t *unit, const uint8_t *unit_keys,
+                                      int num_unit_keys, int *cached_idx) {
+    if ((unit[0] & 0xC0) == 0) return 1; /* not encrypted, nothing to do */
+    if (num_unit_keys <= 0) return 1;
+    if (*cached_idx < 0 || *cached_idx >= num_unit_keys) *cached_idx = 0;
+
+    uint8_t orig[6144];
+    memcpy(orig, unit, 6144);
+
+    int try_order[256];
+    int n = 0, i;
+    try_order[n++] = *cached_idx;
+    for (i = 0; i < num_unit_keys; i++)
+        if (i != *cached_idx) try_order[n++] = i;
+
+    for (i = 0; i < n; i++) {
+        memcpy(unit, orig, 6144);
+        aacs_decrypt_unit(unit, unit_keys + try_order[i] * 16);
+        if (ts_sync_ok(unit)) {
+            *cached_idx = try_order[i];
+            return 1;
+        }
+    }
+
+    /* None validated -- leave it decrypted with the originally cached
+       key (best guess) rather than raw ciphertext. */
+    memcpy(unit, orig, 6144);
+    aacs_decrypt_unit(unit, unit_keys + *cached_idx * 16);
+    return 0;
+}
+
 /* =========================================================
    LIBREDRIVE_ACTIVATE (Renesas/Pioneer — freemkv SET sequence)
    =========================================================
@@ -6428,6 +6495,8 @@ static int cmd_ripuhd(void) {
     uint32_t lba = rip_start;        /* 0 for full ISO, m2ts start for --stream */
     uint32_t rip_end = rip_start + total_sectors;
     uint32_t errors = 0;
+    uint32_t key_errors = 0;  /* Aligned Units where no derived key validated (see aacs_decrypt_unit_autokey) */
+    int      uk_idx_cache = 0;
     uint32_t last_pct = 0xFF;
     DWORD    t_start = GetTickCount();
 
@@ -6467,17 +6536,17 @@ static int cmd_ripuhd(void) {
         uint32_t full_sec    = full_units * 3;
         uint32_t new_carry   = total_sec - full_sec;
 
-        /* Decrypt the complete 3-sector Aligned Units if keys are available */
+        /* Decrypt the complete 3-sector Aligned Units if keys are available.
+           uk_idx_cache auto-detects which derived unit key is correct per
+           unit (see aacs_decrypt_unit_autokey) instead of assuming index 0
+           for the whole rip -- discs with more than one unit key use
+           different keys for different clips/titles. */
         if (decrypt && num_unit_keys > 0) {
             uint32_t s;
             for (s = 0; s < full_sec; s += 3) {
-                int uk_idx = 0; /* TODO: derive from clip/CLPI map */
-                if (uk_idx >= num_unit_keys) uk_idx = num_unit_keys - 1;
-                aacs_decrypt_sector(
-                    work_buf + (s+0)*2048,
-                    work_buf + (s+1)*2048,
-                    work_buf + (s+2)*2048,
-                    unit_keys + uk_idx * 16);
+                if (!aacs_decrypt_unit_autokey(work_buf + s*2048, unit_keys,
+                                               num_unit_keys, &uk_idx_cache))
+                    key_errors++;
             }
         }
 
@@ -6549,6 +6618,9 @@ static int cmd_ripuhd(void) {
     printf("  Written   : %lu sectors  (%.2f GB)\n",
            (unsigned long)total_sectors, (double)total_sectors*2048.0/1000000000.0);
     printf("  Errors    : %lu\n", (unsigned long)errors);
+    if (num_unit_keys > 1)
+        printf("  Key errors: %lu  (Aligned Units where no derived unit key validated -- %d unit keys on this disc)\n",
+               (unsigned long)key_errors, num_unit_keys);
     printf("  Time      : %d:%02d  (%.1f MB/s avg)\n", el_m, el_s, mb_s_avg);
     printf("  Output    : %s\n\n", iso_path);
     if (!decrypt)

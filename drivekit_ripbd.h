@@ -19,14 +19,19 @@
  *   - keydb.cfg lookup: SHA1(Unit_Key_RO.inf) is MakeMKV's standard
  *     disc-hash format, identical for classic AACS and AACS2/UHD.
  *   - Unit-key derivation and AES-CBC Aligned-Unit decryption
- *     (aacs_derive_unit_keys / aacs_decrypt_sector): same AACS
- *     architecture either way, once a VUK is in hand.
+ *     (aacs_derive_unit_keys / aacs_decrypt_unit_autokey): same AACS
+ *     architecture either way, once a VUK is in hand. Both ripuhd and
+ *     ripbd share the same auto-detecting unit-key dispatch (added
+ *     2026-12-21) -- a disc with more than one derived unit key uses
+ *     different keys for different clips/titles, and both rippers used
+ *     to hardcode index 0 for the whole rip, corrupting any unit under
+ *     a different key.
  *   - --stream BDMV/STREAM walk and the rip loop itself.
  *
  * Included by drivekit.c just before main(); uses its static helpers
  * and globals (read10, send_scsi, g_hDrive, udf_find_aacs_dir,
  * udf_read_file_from_dir, udf_find_subdir, udf_find_largest_file,
- * meta_vb2phys, keydb_lookup, aacs_derive_unit_keys, aacs_decrypt_sector,
+ * meta_vb2phys, keydb_lookup, aacs_derive_unit_keys, aacs_decrypt_unit_autokey,
  * sha1_*, rip_ctrl_handler, rip_drain_drive, g_outFile/g_outFile2,
  * g_keydb_path, g_raw_rip, g_stream_rip, g_rip_abort).
  */
@@ -287,6 +292,8 @@ static int cmd_ripbd(void) {
     int      carry_count = 0;
     uint8_t  work_buf[(RIP_CHUNK + 2) * 2048];
     uint32_t errors = 0;
+    uint32_t key_errors = 0;  /* Aligned Units where no derived key validated (see aacs_decrypt_unit_autokey) */
+    int      uk_idx_cache = 0;
     uint32_t sects_done_total = 0;   /* across all segments, for progress */
     uint32_t lba = rip_start;        /* last LBA touched, for the final report */
     DWORD    t_start = GetTickCount();
@@ -327,16 +334,20 @@ static int cmd_ripbd(void) {
             uint32_t full_sec    = full_units * 3;
             uint32_t new_carry   = total_sec - full_sec;
 
+            /* uk_idx_cache auto-detects which derived unit key is correct per
+               unit (see aacs_decrypt_unit_autokey in drivekit.c) instead of
+               assuming index 0 for the whole rip -- discs with more than one
+               unit key use different keys for different clips/titles. Not
+               reset per segment: a wrong cached guess at a new clip's start
+               just costs one extra failed trial before the scan finds the
+               right key and updates the cache, same as at any other
+               mid-stream key change. */
             if (decrypt && num_unit_keys > 0) {
                 uint32_t s;
                 for (s = 0; s < full_sec; s += 3) {
-                    int uk_idx = 0; /* TODO: derive from clip/CLPI map */
-                    if (uk_idx >= num_unit_keys) uk_idx = num_unit_keys - 1;
-                    aacs_decrypt_sector(
-                        work_buf + (s+0)*2048,
-                        work_buf + (s+1)*2048,
-                        work_buf + (s+2)*2048,
-                        unit_keys + uk_idx * 16);
+                    if (!aacs_decrypt_unit_autokey(work_buf + s*2048, unit_keys,
+                                                   num_unit_keys, &uk_idx_cache))
+                        key_errors++;
                 }
             }
 
@@ -400,6 +411,9 @@ static int cmd_ripbd(void) {
     printf("  Written   : %lu sectors  (%.2f GB)\n",
            (unsigned long)total_sectors, (double)total_sectors*2048.0/1000000000.0);
     printf("  Errors    : %lu\n", (unsigned long)errors);
+    if (num_unit_keys > 1)
+        printf("  Key errors: %lu  (Aligned Units where no derived unit key validated -- %d unit keys on this disc)\n",
+               (unsigned long)key_errors, num_unit_keys);
     printf("  Time      : %d:%02d  (%.1f MB/s avg)\n", el_m, el_s, mb_s_avg);
     printf("  Output    : %s\n\n", iso_path);
     if (!decrypt)

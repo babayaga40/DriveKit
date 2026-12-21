@@ -91,6 +91,7 @@ static int     g_fakedate     = 0; /* --fakedate: patch Generated Date to 22/12/
 static int     g_enableversion = 0; /* --enableversion: bypass era mismatch guard */
 static int     g_skip_checks = 0; /* skip compat/ready checks when chaining */
 static DWORD   g_maxDumpSize = 0;  /* 0 = no limit */
+static DWORD   g_chunkSize   = 0;  /* 0 = use rawdump's default CHUNK_SIZE */
 static int     g_nounlock = 0;    /* skip unlock step */
 static int     g_e5eng   = 0;    /* --e5: send WRITE BUFFER 0xE5 engineering mode enable before unlock */
 static int     g_pre_cutoff = 0; /* set by cmd_crossflash when 0xB0 readable */
@@ -1461,7 +1462,12 @@ static int cmd_rawdump(void)
     /* Apply --maxsize limit if specified */
     if (g_maxDumpSize > 0 && g_maxDumpSize < total)
         total = g_maxDumpSize;
-    chunk = (UCHAR*)malloc(CHUNK_SIZE);
+    /* --chunksize overrides the normal 2KB-per-read default, for probing
+       a buffer whose real max transfer length is smaller than that. */
+    DWORD effChunkSize = g_chunkSize ? g_chunkSize : CHUNK_SIZE;
+    if (g_chunkSize)
+        printf("  Chunk size: 0x%lX bytes (--chunksize)\n\n", effChunkSize);
+    chunk = (UCHAR*)malloc(effChunkSize);
     if (!chunk) return 1;
 
     fp = fopen(fname, "wb");
@@ -1474,7 +1480,7 @@ static int cmd_rawdump(void)
     if (g_bufID == 0xB0) {
         DWORD page = 0;
         while (offset < total) {
-            DWORD thisChunk = CHUNK_SIZE;
+            DWORD thisChunk = effChunkSize;
             if (offset+thisChunk > total) thisChunk = total-offset;
 
             /* Try with rolling offset first, fall back to page 0x04 */
@@ -1494,7 +1500,7 @@ static int cmd_rawdump(void)
         }
     } else {
         while (offset < total) {
-            DWORD thisChunk = CHUNK_SIZE;
+            DWORD thisChunk = effChunkSize;
             if (offset+thisChunk > total) thisChunk = total-offset;
 
             memset(chunk, 0xFF, thisChunk);
@@ -1529,9 +1535,11 @@ static int cmd_rawdump(void)
                            platform identity and firmware data
 
    Keep unlock separate while the dump protocol is still being
-   mapped.  Typical research flow:
+   mapped. (Historical note: this originally assumed a separate
+   standalone `unlock` command beforehand; that command has since
+   been removed as unused -- flash/crossflash do their own internal
+   unlock and don't need it. dumpfw itself still doesn't unlock.)
 
-       drivekit unlock E
        drivekit dumpfw E --file pioneer_firmware_dump.bin
 
    This command reads the proven 0xFFF0-byte response, saves it
@@ -1998,192 +2006,6 @@ static const struct { WORD did; const char *str; } g_mdl_map[] = {
     { 0x9621, "PIONEER BDR-XS08U" },
     { 0, NULL }
 };
-
-static int cmd_unlock(void)
-{
-    UCHAR cdb[12];
-    UCHAR buf[256];
-    UCHAR sense[SENSE_SIZE] = {0};
-    UCHAR sense2[SENSE_SIZE] = {0};
-    UCHAR icdb[6] = {0x12,0,0,0,96,0};
-    UCHAR inq[96] = {0};
-    UCHAR rb[64] = {0};
-    UCHAR payload[PAYLOAD_SIZE] = {0};
-    UCHAR es[8] = {0};
-    UCHAR escdb[10] = {0x4A,0x01,0,0,0x5A,0,0,0,0x08,0};
-    UCHAR a0[16] = {0};
-    UCHAR a0cdb[10] = {0x3C,0x02,0xA0,0,0,0x90,0,0,0x10,0};
-    UCHAR preview[64] = {0};
-    UCHAR psense[SENSE_SIZE] = {0};
-    char  vendor[9]    = {0};
-    char  model[17]    = {0};
-    char  platform[12] = {0};
-    char  kernelID[5]  = {0};
-    char  serial[16]   = {0};
-    int   j, i, k, scsiStatus = 0, st = 0;
-    DWORD cap = 0;
-    WORD  driveID = 0;
-    DWORD unlockKey = 0x6123789A;
-    char *p, *p2;
-
-    printf("=== PIONEER RS8801 SERVICE MODE UNLOCK ===\n\n");
-
-    /* Step 1: INQUIRY */
-    printf("[1/6] INQUIRY...\n");
-    {
-        memset(inq, 0, sizeof(inq));
-        send_scsi(g_hDrive, icdb, 6, inq, 96, SCSI_IOCTL_DATA_IN, sense, &st);
-        if (st != 0) { fprintf(stderr, "  INQUIRY failed\n"); return 1; }
-        memcpy(vendor, &inq[8],  8);
-        memcpy(model,  &inq[16], 16);
-        for (j=7;  j>=0 && vendor[j]==' '; j--) vendor[j] = '\0';
-        for (j=15; j>=0 && model[j]==' ';  j--) model[j]  = '\0';
-        printf("  Vendor  : %s\n", vendor);
-        printf("  Model   : %s\n\n", model);
-        if (strncmp(vendor, "PIONEER", 7) != 0) {
-            fprintf(stderr, "  ERROR: Not a Pioneer drive\n"); return 1;
-        }
-    }
-
-    /* ================================================================
-       CRITICAL ZERO-DELAY SECTION
-       All SCSI ops must happen back-to-back before any printfs!
-       Post-cutoff drives enter kernel mode on 0xF1 read — unlock
-       must follow immediately after.
-       ================================================================ */
-
-    /* 2a: Read 0xA0 to get model string BEFORE 0xF1 triggers kernel mode */
-    {
-        UCHAR a0pre[0x100] = {0};
-        UCHAR a0presense[SENSE_SIZE] = {0};
-        UCHAR a0precdb[10] = {0x3C,0x02,0xA0,0,0,0x90,0,0,0x10,0};
-        int a0prest = 0;
-        send_scsi(g_hDrive, a0precdb, 10, a0pre, 0x100,
-                  SCSI_IOCTL_DATA_IN, a0presense, &a0prest);
-        if (a0prest == 0 && a0pre[0] >= 0x20) {
-            memcpy(g_a0token, a0pre, 0x10);
-            g_has_token = 2;
-        }
-    }
-
-    /* 2b: Read 0xF1 — may trigger kernel mode on post-cutoff drives */
-    rb_data(0xF1, 0, rb, 0x30, sense2);
-
-    /* Parse 0xF1 for serial/platform */
-    for (j=0; j<12 && rb[j]>=0x20&&rb[j]<0x7F; j++) serial[j]   = rb[j];
-    for (j=0; j<8  && rb[16+j]>=0x20&&rb[16+j]<0x7F; j++) platform[j] = rb[16+j];
-    for (j=0; j<4  && rb[24+j]>=0x20&&rb[24+j]<0x7F; j++) kernelID[j] = rb[24+j];
-    p = platform;
-    while (*p && (*p < '0' || *p > '9')) p++;
-    if (*p) driveID = (WORD)strtol(p, NULL, 16);
-    unlockKey = pioneer_key_lookup(driveID, kernelID);
-    if (!unlockKey) unlockKey = 0x6123789A;
-    if (g_key_override) unlockKey = g_key_override;
-
-    /* 2c: Build payload — always use g_mdl_map, 0xA0 never returns correct model string */
-    memset(payload, 0, PAYLOAD_SIZE);
-    {
-        int mi;
-        for (mi = 0; g_mdl_map[mi].did; mi++) {
-            if (g_mdl_map[mi].did == driveID) {
-                memcpy(payload, g_mdl_map[mi].str, 16);
-                break;
-            }
-        }
-        if (!payload[0]) {
-            /* Fallback: PIONEER + model from INQUIRY */
-            memcpy(payload, "PIONEER BDR-    ", 16);
-            p2 = strstr(model, "BDR-");
-            if (p2) { for (k=0; k<7&&p2[k]&&p2[k]!=' '; k++) payload[9+k]=(UCHAR)p2[k]; }
-        }
-    }
-    payload[0x10]=(UCHAR)(unlockKey>> 0);
-    payload[0x11]=(UCHAR)(unlockKey>> 8);
-    payload[0x12]=(UCHAR)(unlockKey>>16);
-    payload[0x13]=(UCHAR)(unlockKey>>24);
-
-    /* Step 3: WRITE BUFFER unlock sweep — try all modes immediately! */
-    {
-        UCHAR modes[]  = {0x04, 0x01, 0x00, 0x0A, 0x0B, 0x0C, 0x0D};
-        UCHAR bufids[] = {0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-        int found = 0;
-        for (i = 0; i < 7; i++) {
-            UCHAR ucdb[10] = {0x3B,modes[i],bufids[i],0,0,0,0,0x00,0x20,0};
-            UCHAR usense[SENSE_SIZE] = {0};
-            int ust = 0;
-            send_scsi(g_hDrive, ucdb, 10, payload, 0x20,
-                      SCSI_IOCTL_DATA_OUT, usense, &ust);
-            if (ust == 0 || (usense[2]&0x0F) == 0x00) {
-                g_unlock_mode  = modes[i];
-                g_unlock_bufid = bufids[i];
-                found = 1;
-                memcpy(sense, usense, SENSE_SIZE);
-                break;
-            }
-            memcpy(sense, usense, SENSE_SIZE);
-        }
-
-        /* ===== NOW safe to print ===== */
-        printf("[2/6] READ BUFFER 0xF1...\n");
-        {
-            char month[16]={0}, year[32]={0}, country[32]={0};
-            pioneer_serial_decode(serial, month, year, country);
-            printf("  Serial  : %s\n", serial);
-            printf("  Mfg Date: %s %s\n", month, year);
-            printf("  Country : %s\n", country);
-            printf("  Platform: %s\n", platform);
-            printf("  Drive ID: 0x%04X\n\n", driveID);
-        }
-
-        printf("[3/6] WRITE BUFFER unlock...\n");
-        printf("  Payload : %.16s + 0x%08lX\n", (char*)payload, unlockKey);
-        if (found) {
-            printf("  Status  : GOOD (mode=0x%02X bufID=0x%02X)\n\n",
-                   g_unlock_mode, g_unlock_bufid);
-        } else {
-            printf("  Status  : FAIL (key=%02X ASC=%02X)\n",
-                   sense[2]&0x0F, sense[12]);
-            printf("  ERROR: All unlock modes rejected.\n");
-            return 1;
-        }
-    }
-    Sleep(500);
-
-    /* Step 4: GET EVENT STATUS */
-    printf("[4/6] GET EVENT STATUS...\n");
-    send_scsi(g_hDrive, escdb, 10, es, 8, SCSI_IOCTL_DATA_IN, sense, &scsiStatus);
-    printf("  Event: %02X %02X %02X %02X\n\n", es[0],es[1],es[2],es[3]);
-    Sleep(100);
-
-    /* Step 5: INQUIRY again */
-    printf("[5/6] INQUIRY (2nd)...\n");
-    cmd_inquiry();
-
-    /* Step 6: READ BUFFER 0xA0 */
-    printf("[6/6] READ BUFFER 0xA0...\n");
-    send_scsi(g_hDrive, a0cdb, 10, a0, 16, SCSI_IOCTL_DATA_IN, sense, &scsiStatus);
-    printf("  Response: ");
-    for (i = 0; i < 16; i++) printf("%02X ", a0[i]);
-    printf("\n\n");
-    Sleep(100);
-
-    /* Verify 0xF4 accessibility */
-    printf("Verifying 0xF4 accessibility...\n");
-    if (!rb_descriptor(0xF4, &cap) && cap > 0) {
-        printf("  0xF4 accessible! Capacity: 0x%08lX bytes\n", cap);
-        if (rb_data(0xF4, 0, preview, 64, psense) == 0) {
-            printf("  Preview:");
-            hex_dump(preview, 64, 64);
-        }
-        printf("\n  *** Service mode active ***\n");
-        printf("  Run: drivekit rawdump %c\n", g_drivePath[4]);
-    } else {
-        printf("  0xF4 not accessible after unlock.\n");
-        printf("  Key may be incorrect - try: drivekit brutekey %c\n", g_drivePath[4]);
-    }
-
-    return 0;
-}
 
 /* =========================================================
    CMD_HWDUMP
@@ -7033,7 +6855,6 @@ static int cmd_probeb0(void)
         printf("  Read failed: key=%02X ASC=%02X ASCQ=%02X\n",
                sense[2]&0x0F, sense[12], sense[13]);
         printf("\n  NOTE: Buffer 0xB0 may require service mode unlock first.\n");
-        printf("  Try: drivekit unlock G  then  drivekit probeb0 G\n");
     }
 
     /* ---- Step 5: try full buffer range at various offsets ---- */
@@ -8392,8 +8213,7 @@ static int cmd_keycheck(void)
            (UCHAR)(foundKey>>8),
            (UCHAR)(foundKey>>16),
            (UCHAR)(foundKey>>24));
-    printf("  unlock cmd    : will use this key automatically\n");
-    printf("  Run: drivekit unlock %c\n\n", g_drivePath[4]);
+    printf("  To use this key explicitly, pass it to flash: --key 0x%08lX\n\n", foundKey);
 
     /* Step 5: Full vendor key table */
     printf("\n[5] Complete vendor key table (from BDRFlash sub_40F2A8):\n\n");
@@ -8408,148 +8228,6 @@ static int cmd_keycheck(void)
     printf("  %-12s  computed    Pioneer (per drive ID)\n", "PIONEER");
     printf("  %-12s  0x6123789A  default fallback\n", "(other)");
 
-    return 0;
-}
-
-/* =========================================================
-   COMMAND: brutekey
-   Tries all known Pioneer keys with the correct CDB
-   (mode=4, bufID=0xFF, len=0x100) to find which one
-   the BDR-211M accepts.
-   ========================================================= */
-static int cmd_brutekey(void)
-{
-    UCHAR sense[SENSE_SIZE];
-    UCHAR payload[PAYLOAD_SIZE];
-    int   st, j;
-
-    /* All known Pioneer keys from BDRFlash sub_40F2A8 */
-    static const struct { DWORD key; const char *name; } keys[] = {
-        { 0x6123789A, "default/fallback"   },
-        { 0xC2DAB750, "BDR-207/208/211M"   },
-        { 0xC2DAB751, "BDR-TD05/212T/BDS7" },
-        { 0xC2DAB752, "BDR-US02"           },
-        { 0xC2DAB753, "BDR-US03"           },
-        { 0xC2DAB754, "BDR-US04"           },
-        { 0xC2DAB755, "BDR-209"            },
-        { 0xC2DAB756, "BDR-XS06"           },
-        { 0xC2DAB757, "BDR-X12T"           },
-        { 0xDFD324A4, "BDR-XD05"           },
-        { 0xDD59883C, "BDR-XD04"           },
-        { 0xE98F6A5B, "early BD 0x1000"    },
-        { 0x656DC5AE, "early BD 0x1003"    },
-        { 0x5F3924CA, "early BD 0x1005"    },
-        { 0xBF4014BE, "early BD 0x1007"    },
-        { 0x9522F716, "early BD 0x1014"    },
-        { 0xE35349E4, "BDR-US01"           },
-        /* Computed variants from BDRFlash loc_40F6C3 */
-        { 0xE98F6A5B, "si=6 branch"        },
-        { 0xDFD324A4, "si=7 branch"        },
-    };
-    int nkeys = sizeof(keys)/sizeof(keys[0]);
-
-    printf("=== BRUTE KEY SEARCH ===\n\n");
-    printf("  Testing %d keys, CDB: 3B 04 FF ... 00 01 00 00\n\n", nkeys);
-    printf("  %-12s  %-22s  %s\n", "Key", "Model", "Result");
-    printf("  %-12s  %-22s  %s\n",
-           "------------","----------------------","------");
-
-    /* Build base payload - model string "PIONEER  BDR-211" */
-    memset(payload, 0, PAYLOAD_SIZE);
-    payload[0x00]='P'; payload[0x01]='I'; payload[0x02]='O';
-    payload[0x03]='N'; payload[0x04]='E'; payload[0x05]='E';
-    payload[0x06]='R'; payload[0x07]=' '; payload[0x08]=' ';
-    payload[0x09]='B'; payload[0x0A]='D'; payload[0x0B]='R';
-    payload[0x0C]='-'; payload[0x0D]='2'; payload[0x0E]='1';
-    payload[0x0F]='1';
-
-    UCHAR wcdb[10] = {0x3B,0x04,0xFF,0,0,0,0,0x01,0,0};
-
-    for (j = 0; j < nkeys; j++) {
-        DWORD key = keys[j].key;
-
-        /* Insert key little-endian at offset 0x10 */
-        payload[0x10] = (UCHAR)(key);
-        payload[0x11] = (UCHAR)(key>>8);
-        payload[0x12] = (UCHAR)(key>>16);
-        payload[0x13] = (UCHAR)(key>>24);
-
-        memset(sense, 0, SENSE_SIZE);
-        send_scsi(g_hDrive, wcdb, 10, payload, PAYLOAD_SIZE,
-                  SCSI_IOCTL_DATA_OUT, sense, &st);
-
-        printf("  0x%08lX    %-22s  ", key, keys[j].name);
-
-        if (st == 0) {
-            printf("*** GOOD ***\n");
-            Sleep(500);
-
-            /* Complete the unlock sequence */
-            {
-                UCHAR es[8];
-                UCHAR escdb[10]={0x4A,0x01,0,0,0x5A,0,0,0,0x08,0};
-                memset(es, 0, sizeof(es));
-                send_scsi(g_hDrive, escdb, 10, es, 8,
-                          SCSI_IOCTL_DATA_IN, sense, &st);
-                printf("  GET EVENT STATUS: %02X %02X %02X %02X\n",
-                       es[0],es[1],es[2],es[3]);
-            }
-            Sleep(100);
-            {
-                UCHAR a0[16];
-                UCHAR a0cdb[10]={0x3C,0x02,0xA0,0,0,0x90,0,0,0x10,0};
-                memset(a0, 0, sizeof(a0));
-                send_scsi(g_hDrive, a0cdb, 10, a0, 16,
-                          SCSI_IOCTL_DATA_IN, sense, &st);
-                printf("  READ BUFFER 0xA0: %02X %02X %02X %02X\n",
-                       a0[0],a0[1],a0[2],a0[3]);
-            }
-            Sleep(200);
-
-            /* Probe all vendor buffers */
-            printf("  Probing buffers:\n");
-            {
-                static const UCHAR ids[] = {
-                    0xF0,0xF1,0xF2,0xF3,0xF4,0xF5,
-                    0xF6,0xF7,0xF8,0xF9,0xFA,0xFB,
-                    0xFC,0xFD,0xFE,0xA0
-                };
-                int b;
-                for (b = 0; b < 16; b++) {
-                    DWORD cap = 0;
-                    if (!rb_descriptor(ids[b], &cap) && cap > 0)
-                        printf("    0x%02X  accessible  0x%08lX bytes\n",
-                               ids[b], cap);
-                }
-            }
-
-            /* Check 0xF4 specifically */
-            {
-                DWORD cap = 0;
-                if (!rb_descriptor(0xF4, &cap) && cap > 0) {
-                    printf("\n  *** 0xF4 ACCESSIBLE - SERVICE MODE ACTIVE ***\n");
-                    printf("  Key: 0x%08lX (%s)\n", key, keys[j].name);
-                    printf("  Run: drivekit rawdump %c\n", g_drivePath[4]);
-                    return 0;
-                } else {
-                    printf("  0xF4 still locked - drive may need rawdump with different bufID\n");
-                    printf("  Try: drivekit probef0 %c\n", g_drivePath[4]);
-                    return 0;
-                }
-            }
-        } else {
-            UCHAR asc = sense[12];
-            if (asc == 0x26)
-                printf("INVALID PARAM (wrong key)\n");
-            else
-                printf("key=%02X ASC=%02X\n",
-                       sense[2]&0x0F, asc);
-        }
-        Sleep(50);
-    }
-
-    printf("\n  All keys tried. None produced GOOD + 0xF4 accessible.\n");
-    printf("  The payload model string or structure may be wrong.\n");
     return 0;
 }
 
@@ -9738,7 +9416,6 @@ static void print_help(void)
     printf("  %srawdump%s       Raw READ BUFFER dump (--bufid 0xxx)\n", HC_CMD, HC_RESET);
     printf("  %sdumpfw%s        Read/scan Pioneer 5A/2A firmware window (does not unlock)\n\n", HC_CMD, HC_RESET);
     printf("%sFlashing:%s\n", HC_HDR, HC_RESET);
-    printf("  %sunlock%s        Pioneer service mode unlock (auto session token)\n", HC_CMD, HC_RESET);
     printf("  %shwdump%s        Enable 0xB0 dump on both pre/post-cutoff drives\n", HC_CMD, HC_RESET);
     printf("                  Dumps H8S/2600 kernel code to hwdump_b0.bin\n");
     printf("  %sflash%s         Flash firmware (all eras/families, auto-detects protocol)\n", HC_DANGER, HC_RESET);
@@ -9775,7 +9452,6 @@ static void print_help(void)
     printf("  %slivedump%s      Stream live H8S/2600 on-chip RAM via READ BUFFER\n", HC_CMD, HC_RESET);
     printf("                  --file <out.bin>  output filename (default: livedump_<kernID>.bin)\n");
     printf("  %se5test%s        Test Engineering Mode flag (READ BUFFER 0xE5)\n", HC_CMD, HC_RESET);
-    printf("  %skernellimbo%s   Enter kernel limbo mode via Engineering Mode sequence\n", HC_CMD, HC_RESET);
     printf("  %skernelmode%s    Enter/exit kernel mode (alias sequence)\n", HC_CMD, HC_RESET);
     printf("  %sfamily%s        Hardware family fingerprint from normal firmware envelope\n", HC_CMD, HC_RESET);
     printf("                  --file normal.bin [--file2 other_normal.bin]\n");
@@ -9786,7 +9462,6 @@ static void print_help(void)
     printf("  autoflash     %sDO NOT USE - no longer works, kept for reference. Use 'flash' instead%s\n", HC_WARN, HC_RESET);
     printf("  %sresetnormal%s   Attempt to exit kernel/service mode\n", HC_CMD, HC_RESET);
     printf("  %striggerkernel%s Trigger kernel mode via READ BUFFER 0xB0\n", HC_CMD, HC_RESET);
-    printf("  %sbrutekey%s      Try all known Pioneer unlock keys\n", HC_CMD, HC_RESET);
     printf("  %ssendcdb%s       Send raw SCSI CDB to drive\n\n", HC_CMD, HC_RESET);
     printf("%sOffline capture analysis (no drive letter required):%s\n", HC_HDR, HC_RESET);
     printf("  %s--pcapbrowse%s <capture.pcapng> [--opcode <hex>]\n", HC_CMD, HC_RESET);
@@ -9814,16 +9489,19 @@ static void print_help(void)
     printf("  %s--force%s             Skip compatibility checks; for rawdump, also skip the Descriptor-mode\n", HC_FLAG, HC_RESET);
     printf("                       capacity query and scan --maxsize bytes of Data-mode reads directly\n");
     printf("                       (needed for buffers that don't answer Descriptor mode, e.g. 0x77/0xE6)\n");
+    printf("  %s--chunksize 0x40%s    rawdump: override the 2KB-per-READ-BUFFER default transfer size.\n", HC_FLAG, HC_RESET);
+    printf("                       Use this when the Descriptor-mode capacity is bogus and the normal\n");
+    printf("                       2KB chunk fails (SK=05 ASC=24) while a smaller read succeeds, e.g. 0xD0\n");
     printf("  %s--enableversion%s     Bypass era mismatch guard (research only — expect 04/4C/02)\n", HC_FLAG, HC_RESET);
     printf("  %s--nounlock%s          Skip unlock step\n", HC_FLAG, HC_RESET);
     printf("  %s--key 0x5CF2E094%s    Override unlock key\n", HC_FLAG, HC_RESET);
     printf("  %s--patch%s             Apply generation marker patch (decryptkernel)\n\n", HC_FLAG, HC_RESET);
     printf("%sExamples:%s\n", HC_HDR, HC_RESET);
     printf("%s  drivekit info G%s\n", HC_DIM, HC_RESET);
-    printf("%s  drivekit unlock G%s\n", HC_DIM, HC_RESET);
     printf("%s  drivekit flash G --file S9330360.102 --file2 S9330361.101 --patch --nounlock%s\n", HC_DIM, HC_RESET);
     printf("%s  drivekit rawdump G --bufid 0xB0%s\n", HC_DIM, HC_RESET);
     printf("%s  drivekit rawdump G --bufid 0x77 --force --maxsize 0x30000%s\n", HC_DIM, HC_RESET);
+    printf("%s  drivekit rawdump G --bufid 0xD0 --chunksize 0x40%s\n", HC_DIM, HC_RESET);
     printf("%s  drivekit dumpfw G --file firmware_dump.bin%s\n", HC_DIM, HC_RESET);
     printf("%s  drivekit sendcdb G 3B 05 FF 00 00 00 00 01 00 00%s\n", HC_DIM, HC_RESET);
     printf("%s  drivekit --makeasm normal.bin --review-editor%s\n", HC_DIM, HC_RESET);
@@ -11799,6 +11477,13 @@ int main(int argc, char *argv[])
             g_unlock_mode = 0x01;  /* force post-cutoff mode */
         } else if (strncmp(argv[i], "--maxsize", 9) == 0 && argv[i+1]) {
             g_maxDumpSize = (DWORD)strtoul(argv[++i], NULL, 0);
+        } else if (strncmp(argv[i], "--chunksize", 11) == 0 && argv[i+1]) {
+            /* rawdump only: override the fixed 2KB-per-READ-BUFFER chunk
+               size, for probing a buffer's real max transfer length when
+               Descriptor mode (0x03) reports a capacity that turns out to
+               be bogus (e.g. 0xD0: claims ~16MB, fails a 2KB read at
+               offset 0 with SK=05 ASC=24, but a 64-byte read succeeds). */
+            g_chunkSize = (DWORD)strtoul(argv[++i], NULL, 0);
         } else if (strcmp(argv[i], "--drives") == 0) {
             g_list_drives = 1;
         } else if (strcmp(argv[i], "--scangap") == 0) {
@@ -12043,8 +11728,6 @@ int main(int argc, char *argv[])
         strcmp(cmd, "setspeed")    != 0 &&
         strcmp(cmd, "pureread")    != 0 &&
         strcmp(cmd, "setpureread") != 0 &&
-        strcmp(cmd, "unlock")      != 0 &&
-        strcmp(cmd, "brutekey")    != 0 &&
         strcmp(cmd, "powerstats")  != 0)
         print_drive_info(g_hDrive, g_drivePath);
 
@@ -12076,7 +11759,6 @@ int main(int argc, char *argv[])
     else if (strcmp(cmd, "probef0")     == 0) ret = cmd_probef0();
     else if (strcmp(cmd, "rawdump")     == 0) ret = cmd_rawdump();
     else if (strcmp(cmd, "dumpfw")      == 0) ret = cmd_dumpfw();
-    else if (strcmp(cmd, "unlock")      == 0) ret = cmd_unlock();
     else if (strcmp(cmd, "probevendor") == 0) ret = cmd_probevendor();
     else if (strcmp(cmd, "discinfo")    == 0) ret = cmd_discinfo();
     else if (strcmp(cmd, "querydriveinfo") == 0) ret = cmd_querydriveinfo();
@@ -12089,7 +11771,6 @@ int main(int argc, char *argv[])
     else if (strcmp(cmd, "livedump")    == 0) ret = cmd_livedump();
     else if (strcmp(cmd, "modelcheck")  == 0) ret = cmd_modelcheck();
     else if (strcmp(cmd, "keycheck")    == 0) ret = cmd_keycheck();
-    else if (strcmp(cmd, "brutekey")    == 0) ret = cmd_brutekey();
     else if (strcmp(cmd, "autoflash")  == 0) ret = cmd_autoflash();
     else if (strcmp(cmd, "flashfw")    == 0) ret = cmd_flashfw();
     else if (strcmp(cmd, "flash")        == 0) ret = cmd_crossflash();
@@ -12097,44 +11778,6 @@ int main(int argc, char *argv[])
     else if (strcmp(cmd, "crossflash")   == 0) ret = cmd_crossflash(); /* kept as alias */
     else if (strcmp(cmd, "xordiff")    == 0) ret = cmd_xordiff();
     else if (strcmp(cmd, "flashinfo")  == 0) ret = cmd_flashinfo();
-    else if (strcmp(cmd, "kernellimbo") == 0) {
-        /* Enter kernel limbo on post-cutoff drives
-           Unlocks drive, sends current firmware, fires XS06 trigger
-           Drive enters kernel limbo ready for --nounlock flash */
-        printf("=== KERNEL LIMBO MODE ===\n\n");
-        printf("  This will erase the normal firmware partition.\n");
-        printf("  Drive will enter kernel limbo (Firmware: 0000).\n");
-        printf("  Then flash new firmware with: drivekit flashfw E --file2 <fw> --nounlock\n\n");
-        printf("  Proceed? [y/N]: ");
-        char yn[4]={0}; fgets(yn, sizeof(yn), stdin);
-        if (yn[0] != 'y' && yn[0] != 'Y') { printf("Cancelled.\n"); ret = 0; }
-        else {
-            /* Step 1: Unlock */
-            printf("\n[1/3] Unlocking...\n");
-            ret = cmd_unlock();
-            if (ret == 0) {
-                /* Step 2: Send dummy firmware (just need to fill buffer) */
-                printf("\n[2/3] Sending kernel trigger firmware...\n");
-                Sleep(500);
-                /* Step 3: Fire commit trigger with correct model string from g_mdl_map */
-                printf("\n[3/3] Firing kernel limbo trigger...\n");
-                UCHAR sense[SENSE_SIZE]={0};
-                UCHAR xs06[0x100]={0};
-                int st=0;
-                build_pioneer_payload_auto(xs06);
-                UCHAR tcdb[10]={0x3B,0x05,0xFF,0,0,0,0,0x01,0x00,0};
-                send_scsi(g_hDrive, tcdb, 10, xs06, 0x100,
-                          SCSI_IOCTL_DATA_OUT, sense, &st);
-                printf("  Trigger: %s\n", (st==0||(sense[2]&0xF)==0)?"GOOD":"FAIL");
-                if (st==0||(sense[2]&0xF)==0) {
-                    Sleep(2000);
-                    printf("\n  *** Drive should now be in kernel limbo ***\n");
-                    printf("  Run: drivekit info E  (should show Firmware: 0000)\n");
-                    printf("  Then: drivekit flashfw E --file2 <firmware> --nounlock\n");
-                }
-            }
-        }
-    }
     else if (strcmp(cmd, "e5test")      == 0) ret = cmd_e5test();
     else if (strcmp(cmd, "hwdump")      == 0) ret = cmd_hwdump();
     else if (strcmp(cmd, "b0probe")     == 0) ret = cmd_b0probe();

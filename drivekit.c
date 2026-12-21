@@ -6185,6 +6185,56 @@ static void print_supported_drives(void) {
     printf("\n");
 }
 
+/* Turn an arbitrary disc title string (from keyDB, e.g.
+   "WESTWORLD_S1_D3 (Westworld Season 1: The Maze Disc 3)") into a
+   filesystem-safe base filename: strips characters invalid on Windows
+   (\ / : * ? " < > |) and other control characters, collapses runs of
+   whitespace/stripped characters into a single underscore, and trims a
+   trailing underscore. Used by --stream to name the output after the
+   disc's own title instead of its raw BDMV/STREAM clip filename
+   (e.g. "00152.m2ts"). out must be at least 1 byte; truncates to fit. */
+static void sanitize_filename(const char *title, char *out, size_t out_sz) {
+    size_t i, oi = 0;
+    int    last_was_sep = 1; /* starts true so we never lead with '_' */
+    if (out_sz == 0) return;
+    for (i = 0; title[i] && oi + 1 < out_sz; i++) {
+        unsigned char c = (unsigned char)title[i];
+        int bad = (c < 0x20) || (strchr("\\/:*?\"<>|()", (int)c) != NULL);
+        if (bad || c == ' ') {
+            if (!last_was_sep) {
+                out[oi++] = '_';
+                last_was_sep = 1;
+            }
+        } else {
+            out[oi++] = (char)c;
+            last_was_sep = 0;
+        }
+    }
+    while (oi > 0 && out[oi-1] == '_') oi--;
+    out[oi] = '\0';
+}
+
+/* keyDB titles often look like "LOGICAL_VOLUME_ID (Nice Title)" or
+ * "WESTWORLD_S1_D3 (Westworld Season 1: The Maze Disc 3)" -- the leading
+ * part is just the disc's raw UDF volume label and isn't meaningful (it's
+ * frequently a literal placeholder like "LOGICAL_VOLUME_ID"). When the
+ * title ends in a parenthesized part, that's the actual nice title --
+ * prefer it. Falls back to the full string if there's no trailing "(...)". */
+static void kdb_title_display(const char *title, char *out, size_t out_sz) {
+    size_t len = strlen(title);
+    const char *open = strchr(title, '(');
+    if (out_sz == 0) return;
+    if (open && len > 0 && title[len-1] == ')') {
+        size_t inner_len = (size_t)((title + len - 1) - (open + 1));
+        if (inner_len >= out_sz) inner_len = out_sz - 1;
+        memcpy(out, open + 1, inner_len);
+        out[inner_len] = '\0';
+    } else {
+        strncpy(out, title, out_sz - 1);
+        out[out_sz - 1] = '\0';
+    }
+}
+
 static int cmd_ripuhd(void) {
     uint32_t part_start=0, aacs_lba=0;
     size_t   inf_size=0;
@@ -6194,6 +6244,8 @@ static int cmd_ripuhd(void) {
     int      num_unit_keys=0;
     int      decrypt = 0;
     char     iso_path[260] = {0};
+    char     kdb_title[256] = {0}; /* disc title from keyDB, if found -- used to
+                                       build a nicer --stream default filename */
     int      i;
     int      st2=0;
 
@@ -6363,7 +6415,6 @@ static int cmd_ripuhd(void) {
             sha1_final(&sha, digest);
             for(i=0;i<20;i++) sprintf(hash_hex+i*2,"%02x",digest[i]);
             printf("[KEY] Disc hash : 0x%s\n", hash_hex);
-            { char kdb_title[256]={0};
             if (keydb_lookup(kdb, hash_hex, vuk, kdb_title)) {
                 if (kdb_title[0]) printf("[KEY] Title     : %s\n", kdb_title);
                 printf("[KEY] VUK found : ");
@@ -6375,7 +6426,6 @@ static int cmd_ripuhd(void) {
             } else {
                 printf("[KEY] Disc NOT found in keyDB — ripping raw (encrypted).\n");
             }
-            } /* kdb_title scope */
             free(inf_data); inf_data = NULL;
         } else {
             printf("[KEY] Could not read Unit_Key_RO.inf — ripping raw.\n");
@@ -6427,11 +6477,21 @@ static int cmd_ripuhd(void) {
                         total_sectors = m2ts_sects;
                         /* Use --out / auto-name based on title or filename */
                         if (!iso_path[0] || strstr(iso_path, "output.iso")) {
-                            /* Build default output name from m2ts filename, strip extension */
+                            /* Prefer the disc's own title (from keyDB) for a nicer
+                               default name; fall back to the raw m2ts clip filename
+                               (e.g. "00152.m2ts") when no title was found -- no
+                               keyDB, disc not in it, or ripping raw. */
                             char base[256] = {0};
-                            strncpy(base, m2ts_name, sizeof(base)-1);
-                            char *dot = strrchr(base, '.');
-                            if (dot) *dot = '\0';
+                            if (kdb_title[0]) {
+                                char disp_title[256];
+                                kdb_title_display(kdb_title, disp_title, sizeof(disp_title));
+                                sanitize_filename(disp_title, base, sizeof(base));
+                            }
+                            if (!base[0]) {
+                                strncpy(base, m2ts_name, sizeof(base)-1);
+                                char *dot = strrchr(base, '.');
+                                if (dot) *dot = '\0';
+                            }
                             snprintf(iso_path, sizeof(iso_path), "%s.m2ts", base[0] ? base : "stream");
                         } else {
                             /* Ensure .m2ts extension on whatever name was given */

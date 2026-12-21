@@ -51,6 +51,8 @@ static int cmd_ripbd(void) {
     int      num_unit_keys=0;
     int      decrypt = 0;
     char     iso_path[260] = {0};
+    char     kdb_title[256] = {0}; /* disc title from keyDB, if found -- used to
+                                       build a nicer --stream default filename */
     int      i;
     int      st2=0;
 
@@ -111,7 +113,6 @@ static int cmd_ripbd(void) {
             sha1_final(&sha, digest);
             for(i=0;i<20;i++) sprintf(hash_hex+i*2,"%02x",digest[i]);
             printf("[KEY] Disc hash : 0x%s\n", hash_hex);
-            { char kdb_title[256]={0};
             if (keydb_lookup(kdb, hash_hex, vuk, kdb_title)) {
                 if (kdb_title[0]) printf("[KEY] Title     : %s\n", kdb_title);
                 printf("[KEY] VUK found : ");
@@ -122,7 +123,6 @@ static int cmd_ripbd(void) {
                 decrypt = (num_unit_keys > 0);
             } else {
                 printf("[KEY] Disc NOT found in keyDB — ripping raw (encrypted).\n");
-            }
             }
             free(inf_data); inf_data = NULL;
         } else {
@@ -202,10 +202,19 @@ static int cmd_ripbd(void) {
                             rip_start     = segments[0].start_lba;
                             total_sectors = (uint32_t)(total_bytes / 2048);
                             if (!iso_path[0] || strstr(iso_path, "output.iso")) {
+                                /* Prefer the disc's own title (from keyDB) over the
+                                   playlist filename for a nicer default name. */
                                 char base[256] = {0};
-                                strncpy(base, playlist_name, sizeof(base)-1);
-                                char *dot = strrchr(base, '.');
-                                if (dot) *dot = '\0';
+                                if (kdb_title[0]) {
+                                    char disp_title[256];
+                                    kdb_title_display(kdb_title, disp_title, sizeof(disp_title));
+                                    sanitize_filename(disp_title, base, sizeof(base));
+                                }
+                                if (!base[0]) {
+                                    strncpy(base, playlist_name, sizeof(base)-1);
+                                    char *dot = strrchr(base, '.');
+                                    if (dot) *dot = '\0';
+                                }
                                 snprintf(iso_path, sizeof(iso_path), "%s.m2ts", base[0] ? base : "stream");
                             } else {
                                 size_t olen = strlen(iso_path);
@@ -236,10 +245,19 @@ static int cmd_ripbd(void) {
                             rip_start     = m2ts_start;
                             total_sectors = m2ts_sects;
                             if (!iso_path[0] || strstr(iso_path, "output.iso")) {
+                                /* Prefer the disc's own title (from keyDB) over the
+                                   raw clip filename for a nicer default name. */
                                 char base[256] = {0};
-                                strncpy(base, m2ts_name, sizeof(base)-1);
-                                char *dot = strrchr(base, '.');
-                                if (dot) *dot = '\0';
+                                if (kdb_title[0]) {
+                                    char disp_title[256];
+                                    kdb_title_display(kdb_title, disp_title, sizeof(disp_title));
+                                    sanitize_filename(disp_title, base, sizeof(base));
+                                }
+                                if (!base[0]) {
+                                    strncpy(base, m2ts_name, sizeof(base)-1);
+                                    char *dot = strrchr(base, '.');
+                                    if (dot) *dot = '\0';
+                                }
                                 snprintf(iso_path, sizeof(iso_path), "%s.m2ts", base[0] ? base : "stream");
                             } else {
                                 size_t olen = strlen(iso_path);

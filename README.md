@@ -478,7 +478,7 @@ Offline PCAP commands take a capture filename instead of a drive letter.
 | `--patch` | Apply generation marker patch (`decryptkernel`) |
 | `--safe` | `flash`: derive key+model live from `READ BUFFER 0xB0` (and from the target file for a post→pre downgrade) instead of the static key table; ~30-40s slower, prints a crosscheck against the table value |
 | `--keydb <path>` | Path to `keydb.cfg` for UHD/Blu-ray ripping (auto-discovered in cwd if omitted) |
-| `--out <file>` | Output ISO path for `ripuhd`/`ripbd` (default: `output.iso`); with `--stream`, output `.m2ts` path (default: derived from the disc's own playlist/stream filename) |
+| `--out <file>` | Output ISO path for `ripuhd`/`ripbd` (default: `output.iso`); with `--stream`, output `.m2ts` path (default: the disc's own title from keyDB, sanitized for the filesystem, falling back to its playlist/stream filename when no title is known) |
 | `--stream` | **Recommended** for `ripuhd`/`ripbd`: rip just the main feature instead of the whole disc as an ISO — same decryption, a fraction of the data, much faster. For `ripbd`, the main feature is resolved from the disc's own `BDMV/PLAYLIST` (the playlist with the longest total duration), ripping every clip it references in order, rather than guessing the largest single file under `BDMV/STREAM` |
 
 ### Commands
@@ -651,7 +651,7 @@ drivekit ripuhd E --stream
 drivekit ripuhd E --stream --out movie.m2ts
 ```
 
-**`--stream` (recommended over a full ISO rip):** instead of reading the entire disc, DriveKit walks `BDMV/STREAM` on the UDF filesystem, finds the largest `.m2ts` file (the main feature — menus, extras and other junk on the disc live in much smaller files), and narrows the rip to just that file's sector range. Same AACS decryption as a full rip, but on a typical UHD disc this means ripping something closer to the actual movie's size instead of the full ~100 GB image — substantially less data and much faster, with no quality or completeness trade-off for the movie itself. Output defaults to a name derived from the disc's own `.m2ts` filename, or pass `--out movie.m2ts` to set it explicitly (the `.m2ts` extension is enforced either way).
+**`--stream` (recommended over a full ISO rip):** instead of reading the entire disc, DriveKit walks `BDMV/STREAM` on the UDF filesystem, finds the largest `.m2ts` file (the main feature — menus, extras and other junk on the disc live in much smaller files), and narrows the rip to just that file's sector range. Same AACS decryption as a full rip, but on a typical UHD disc this means ripping something closer to the actual movie's size instead of the full ~100 GB image — substantially less data and much faster, with no quality or completeness trade-off for the movie itself. Output defaults to the disc's own title (from a keyDB match, sanitized into a filesystem-safe name — e.g. `WESTWORLD_S1_D3_(Westworld_Season_1_The_Maze_Disc_3).m2ts`), falling back to a name derived from the disc's own playlist/stream filename when no title is known (no keyDB, disc not in it, or `--raw`). Pass `--out movie.m2ts` to set the name explicitly instead (the `.m2ts` extension is enforced either way).
 
 **Pipeline:**
 

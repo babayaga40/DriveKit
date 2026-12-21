@@ -982,16 +982,21 @@ static int cmd_setpureread(const char *modeArg)
 static const char *ld_fw_8b30_69[] = { "1.11" };
 static const char *ld_fw_8801_58[] = { "1.53" };
 static const char *ld_fw_8d31_69[] = { "1.04", "1.06", "1.05" };
+/* 0x8D31/ID05: confirmed 2026-12-21 from the user's own MakeMKV capture
+   against this exact drive -- fw 1.04 only until another firmware is
+   captured and byte-diffed. */
+static const char *ld_fw_8d31_05[] = { "1.04" };
 static const struct {
     WORD         drive_id;
     const char  *kernel_id;
     const char  *model;
-    const char **fw_list;   /* NULL = no firmware gate (known gap, see --drives) */
+    const char **fw_list;   /* non-NULL with fw_count 0 = known platform, no
+                                firmware confirmed yet (see --drives) */
     size_t       fw_count;
 } ld_support_rows[] = {
     { 0x8B30, "ID69", "PIONEER BDR-XS06 (XD06U)", ld_fw_8b30_69, 1 },
     { 0x8801, "ID58", "PIONEER BDR-211  (211M)",  ld_fw_8801_58, 1 },
-    { 0x8D31, "ID05", "PIONEER BDR-BDS7 (XD07U)", NULL,          0 },
+    { 0x8D31, "ID05", "PIONEER BDR-BDS7 (XD07U)", ld_fw_8d31_05, 1 },
     { 0x8D31, "ID69", "PIONEER BDR-BDS7 (XD07U)", ld_fw_8d31_69, 3 },
 };
 
@@ -4872,10 +4877,13 @@ static int libredrive_activate(void) {
         }
 
         /* Step 3: MODE SELECT(10) with microcode blob.
-           ID05 (XD07U): CDB 55 10 00 00 00 00 00 07 20 00 — 0x720-byte blob (ms_id05_blob2).
+           ID05 (XD07U): CDB 55 10 00 00 00 00 00 04 E0 00 — 0x4E0-byte blob (ms_id05_blob1).
            ID69 (XD06U): CDB 55 10 00 00 00 00 00 04 E0 00 — 0x4E0-byte blob (ms_id69_blob).
-           New capture confirms XD07U sends the 0x720 blob for BOTH the first and second
-           MODE SELECT — both CDBs and payloads are identical.
+           CORRECTED 2026-12-21: an earlier pass here assumed XD07U sends the SAME 0x720
+           blob for both a first and second MODE SELECT. A real fw-1.04 capture confirms
+           that was wrong: the first stage is its own distinct 0x4E0-byte blob (ms_id05_blob1,
+           byte-diffed from the second stage's content beyond their shared ~208-byte plaintext
+           header). Only this first stage is currently sent — see the mmkv_ok block below.
            IMPORTANT: The drive ALWAYS rejects this with SK=05 ASC=26 on pre-cutoff builds.
            That is EXPECTED. MakeMKV's capture confirms it sends only PF=1, sees the error,
            and continues to the WB handler-patch unconditionally. The blob still triggers
@@ -4933,7 +4941,7 @@ static int libredrive_activate(void) {
                why activation kept failing on this drive even after the WB
                payload, handler ptrs, and full pre-MS command sequence were all
                confirmed to match the real capture exactly.
-               ID05 (XD07U): 0x720-byte blob (ms_id05_blob2), CDB param_len=0x0720.
+               ID05 (XD07U): 0x4E0-byte blob (ms_id05_blob1), CDB param_len=0x04E0 (fw 1.04).
                0x8B30/ID69: 0x4E0-byte blob (ms_id69_blob), CDB param_len=0x04E0.
                0x8801/ID58 ("211M"): its own 0x4E0-byte blob (ms_8801_id58_blob),
                  captured directly from this drive's own MakeMKV session.
@@ -4970,6 +4978,10 @@ static int libredrive_activate(void) {
                                                                  post-cutoff and goes through the
                                                                  separate knock+LOG SELECT path, not
                                                                  this MODE SELECT dispatch at all. */
+                /* 0x8D31/ID05: confirmed 2026-12-21 from the user's own MakeMKV
+                   capture against this exact drive -- fw 1.04 only until another
+                   firmware is captured and byte-diffed. */
+                static const char *fw_8d31_05[]  = { "1.04" };
                 int is_id05    = (strncmp(g_kernelID, "ID05", 4) == 0);
                 int is_8b30_69 = (g_driveID == 0x8B30 && strncmp(g_kernelID, "ID69", 4) == 0);
                 int is_8801_58 = (g_driveID == 0x8801 && strncmp(g_kernelID, "ID58", 4) == 0);
@@ -4980,21 +4992,16 @@ static int libredrive_activate(void) {
                                                       sizeof(fw_8801_58)/sizeof(fw_8801_58[0]));
                 int fw_ok_8d31_69 = fw_rev_confirmed(g_liveFwRev, fw_8d31_69,
                                                       sizeof(fw_8d31_69)/sizeof(fw_8d31_69[0]));
+                int fw_ok_8d31_05 = fw_rev_confirmed(g_liveFwRev, fw_8d31_05,
+                                                      sizeof(fw_8d31_05)/sizeof(fw_8d31_05[0]));
                 UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
                 const UCHAR *ms_blob;
                 size_t ms_blob_len;
                 const char *ms_variant_label;
-                if (is_id05) {
-                    /* No confirmed-firmware-list check here: unlike the other two
-                       entries, we don't have a solid recorded firmware version
-                       this blob was captured against, and it has been working via
-                       kernel-ID-only matching since before this safety mechanism
-                       existed. Adding an unverified version gate here risks
-                       breaking a currently-working path rather than protecting
-                       it -- left as a known gap rather than guessed at. */
-                    ms_cdb[7] = 0x07; ms_cdb[8] = 0x20;
-                    ms_blob = ms_id05_blob2; ms_blob_len = sizeof(ms_id05_blob2);
-                    ms_variant_label = "ID05 blob (0x720)";
+                if (is_id05 && fw_ok_8d31_05) {
+                    ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
+                    ms_blob = ms_id05_blob1; ms_blob_len = sizeof(ms_id05_blob1);
+                    ms_variant_label = "ID05 blob1 (0x4E0, drive's own capture, fw 1.04)";
                 } else if (is_8801_58 && fw_ok_8801_58) {
                     ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
                     ms_blob = ms_8801_id58_blob; ms_blob_len = sizeof(ms_8801_id58_blob);
@@ -5007,7 +5014,7 @@ static int libredrive_activate(void) {
                     ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
                     ms_blob = ms_8d31_id69_104_blob; ms_blob_len = sizeof(ms_8d31_id69_104_blob);
                     ms_variant_label = "0x8D31/ID69 @ fw 1.04 blob (0x4E0, drive's own capture)";
-                } else if (is_8801_58 || is_8b30_69 || is_8d31_69) {
+                } else if (is_id05 || is_8801_58 || is_8b30_69 || is_8d31_69) {
                     printf("[LD]   Platform 0x%04X/%s matches a known platform+kernelID, but firmware\n",
                            (unsigned)g_driveID, g_kernelID);
                     printf("[LD]   '%s' hasn't been confirmed for its blob -- refusing to assume it matches.\n",
@@ -5138,47 +5145,15 @@ static int libredrive_activate(void) {
                    rb77_buf[12],rb77_buf[13],rb77_buf[14],rb77_buf[15],
                    mmkv_ok ? "MMkv ✓ ACTIVE" : "UNEXPECTED");
             if (mmkv_ok) {
-                /* ID05 (XD07U) requires a second MODE SELECT (1824 = 0x720 bytes) to
-                   fully complete activation. This is not sent to ID69 (XD06U).
-                   Captured from MakeMKV XD07U USB traffic — commands [44] and [46]. */
-                if (strncmp(g_kernelID, "ID05", 4) == 0) {
-                    printf("[LD]   Kernel ID05 detected — sending second MODE SELECT (0x720 bytes)...\n");
-                    Sleep(50);
-                    int ms2_st = -1;
-                    UCHAR ms2_sense[SENSE_SIZE] = {0};
-                    {
-                        /* CDB: 55 10 00 00 00 00 00 07 20 00 (PF=1, param_list_length=0x0720) */
-                        UCHAR ms2_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x20, 0x00};
-                        memset(ms2_sense, 0, SENSE_SIZE); ms2_st = 0;
-                        send_scsi(g_hDrive, ms2_cdb, 10,
-                                  (UCHAR *)ms_id05_blob2, sizeof(ms_id05_blob2),
-                                  SCSI_IOCTL_DATA_OUT, ms2_sense, &ms2_st);
-                        printf("[LD]   MODE SELECT(10) PF=1 (0x720 bytes, ID05 2nd): %s",
-                               ms2_st == 0 ? "GOOD" : "FAIL");
-                        if (ms2_st) printf(" (SK=%02X ASC=%02X ASCQ=%02X)",
-                                          ms2_sense[2]&0x0F, ms2_sense[12], ms2_sense[13]);
-                        printf("\n");
-                    }
-                    Sleep(50);
-                    /* Step 6 (ID05 only): RB 0x77 — confirm fully active (aa 0b e0 ff) */
-                    {
-                        UCHAR rb77b_cdb[12] = {0x3C,0x02,0x77,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00,0x00};
-                        UCHAR rb77b_buf[0x20] = {0};
-                        UCHAR rb77b_sense[SENSE_SIZE] = {0};
-                        int   rb77b_st = 0;
-                        send_scsi(g_hDrive, rb77b_cdb, 12, rb77b_buf, 0x20,
-                                  SCSI_IOCTL_DATA_IN, rb77b_sense, &rb77b_st);
-                        int fully_active = (rb77b_st == 0 &&
-                                            rb77b_buf[0]==0xAA && rb77b_buf[1]==0x0B &&
-                                            rb77b_buf[2]==0xE0 && rb77b_buf[3]==0xFF);
-                        printf("[LD]   RB buf=0x77 final: %02X %02X %02X %02X → %s\n",
-                               rb77b_buf[0],rb77b_buf[1],rb77b_buf[2],rb77b_buf[3],
-                               fully_active ? "AA 0B E0 FF ✓ FULLY ACTIVE" : "unexpected");
-                    }
-                    printf("[LD] LibreDrive ACTIVE (Pioneer MODE SELECT microcode, pre-cutoff / ID05)\n\n");
-                } else {
-                    printf("[LD] LibreDrive ACTIVE (Pioneer MODE SELECT microcode, pre-cutoff / ID69)\n\n");
-                }
+                /* 2026-12-21: ID05's second MODE SELECT (the old ms_id05_blob2) is
+                   disabled for this test -- its content was never actually confirmed
+                   against real hardware (see the comment above ms_id05_blob2's
+                   definition), and the real fw-1.04 capture's first stage alone
+                   (blob1, above) already reaches this same "MMkv" verify marker that
+                   every other single-stage platform treats as fully active. Testing
+                   whether stage 1 alone is sufficient before reintroducing a second
+                   stage with a correctly-captured blob. */
+                printf("[LD] LibreDrive ACTIVE (Pioneer MODE SELECT microcode, pre-cutoff)\n\n");
                 return 0;
             }
             printf("[LD]   Microcode installed but verify marker not found.\n");
@@ -6280,7 +6255,7 @@ static void print_supported_drives(void) {
     } rows[] = {
         { "0x8B30", "ID69", "PIONEER BDR-XS06 (XD06U)", "pre-cutoff",  "1.11" },
         { "0x8801", "ID58", "PIONEER BDR-211  (211M)",  "pre-cutoff",  "1.53" },
-        { "0x8D31", "ID05", "PIONEER BDR-BDS7 (XD07U)", "pre-cutoff",  "(any -- no firmware gate, known gap)" },
+        { "0x8D31", "ID05", "PIONEER BDR-BDS7 (XD07U)", "pre-cutoff",  "1.04 (single-stage MODE SELECT, drive's own capture)" },
         { "0x8D31", "ID69", "PIONEER BDR-BDS7 (XD07U)", "pre-cutoff",  "1.04" },
         { "0x8D31", "ID69", "PIONEER BDR-BDS7 (XD07U)", "post-cutoff", "1.06, 1.05 (requires exact platform+fw-revision match)" },
     };
@@ -6301,8 +6276,9 @@ static void print_supported_drives(void) {
     printf("     you make (see --postcutoff to override for testing).\n");
     printf("   - Any platform/kernel-ID/firmware combination not listed above is REFUSED\n");
     printf("     outright by libredrive_activate() -- there is no generic fallback blob.\n");
-    printf("   - 0x8D31/ID05 has no firmware-revision gate (matched by kernel ID alone);\n");
-    printf("     this is a known gap, not a guarantee every firmware revision works.\n");
+    printf("   - 0x8D31/ID05 currently sends only its first-stage MODE SELECT (confirmed\n");
+    printf("     from a real fw 1.04 capture); a second stage was captured on a different,\n");
+    printf("     unconfirmed blob previously and is not sent until that's redone properly.\n");
     printf("\n");
 }
 
@@ -17189,6 +17165,9 @@ static int cmd_crossflash(void)
                 commit_key = tgt_key;
                 printf("      Downgrade (post→pre): commit key = target key 0x%08lX (kernelID=%s)\n",
                        commit_key, target_kern_id);
+                if (tgt_key != key_le)
+                    printf("      [diagnostic] target key 0x%08lX differs from unlock key 0x%08lX\n",
+                           tgt_key, key_le);
             } else {
                 printf("      Downgrade (post→pre): no key for kernelID=%s — falling back to unlock key 0x%08lX\n",
                        target_kern_id, commit_key);

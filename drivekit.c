@@ -179,6 +179,8 @@ static int   cmd_autoflash(void);
 static int   cmd_crossflash(void);   /* renamed to "flash" on CLI */
 static int   cmd_decodenormal(void);
 static int   cmd_scankey(void);
+static int   cmd_fwheader(void);
+static int   cmd_fwbrowse(void);
 static int   cmd_b0key(void);
 static int   cmd_b0probe(void);
 static int   cmd_b0scankey(void);
@@ -10021,6 +10023,12 @@ static void print_help(void)
     printf("                  Dumps LS1/LS2 binary + annotated H8S disassembly\n");
     printf("                  --file2 <dir>  output directory (default: current dir)\n");
     printf("  %sscankey%s       Extract unlock key from a decoded Normal firmware body\n", HC_CMD, HC_RESET);
+    printf("  %sfwheader%s      Print a firmware file's ASCII header (Hardware Version, date,\n", HC_CMD, HC_RESET);
+    printf("                  Kernel/Normal type, embedded filename) -- no drive needed\n");
+    printf("                  --file <firmware_file>\n");
+    printf("  %sfwbrowse%s      %sInteractive two-pane firmware browser%s -- walk a folder (right\n", HC_CMD, HC_RESET, HC_OK, HC_RESET);
+    printf("                  pane) with a live fwheader preview of the highlighted file (left\n");
+    printf("                  pane); for finding the right file in a large collection fast\n");
     printf("  %sb0probe%s       Quick 0xB0 access probe — tests pre/post-cutoff and address layout\n", HC_CMD, HC_RESET);
     printf("  %sb0key%s         Live key extractor — scans key-handler region from 0xB0 stream\n", HC_CMD, HC_RESET);
     printf("                  Auto-detects pre/post-cutoff; cross-checks key table\n");
@@ -12085,6 +12093,8 @@ int main(int argc, char *argv[])
     if (strcmp(cmd, "decodenormal")     == 0) return cmd_decodenormal();
     if (strcmp(cmd, "decodemicrocode")  == 0) return cmd_decodemicrocode();
     if (strcmp(cmd, "scankey")          == 0) return cmd_scankey();
+    if (strcmp(cmd, "fwheader")         == 0) return cmd_fwheader();
+    if (strcmp(cmd, "fwbrowse")         == 0) return cmd_fwbrowse();
     if (strcmp(cmd, "encryptkernel") == 0) return cmd_encryptkernel();
     if (strcmp(cmd, "family")        == 0) return cmd_family();
 
@@ -15065,6 +15075,290 @@ static int cmd_scankey(void)
         return 1;
     }
 }
+
+/* =========================================================
+   fwheader_build — shared parser behind `fwheader` and the
+   `fwbrowse` preview pane.
+
+   Reads up to 0x400 bytes of a firmware file and fills out_lines[]
+   with ready-to-print lines (color codes included), one per array
+   slot, no trailing newline. Returns the number of lines written,
+   or -1 on error (err_msg gets a one-line reason).
+
+   Reuses the exact same label/offset lookups DriveKit's own
+   flash/dump paths already go by (see "Hardware Version"/"Generated
+   Date" parsing in cmd_crossflash and the decoded-body model string
+   in cmd_scankey/b0scankey), so what's shown here matches what the
+   rest of DriveKit sees in the file. Works on either kind of file
+   this project deals with:
+     - a raw official update file (.100/.153/etc) — has a plaintext
+       "Hardware Version : ...", "Generated Date : ..." header block
+     - a decoded firmware body (output of decodenormal, or a
+       b0dumpfw/b0scankey _kernel.bin/_normal.bin) — starts with a
+       16-byte "PIONEER ..." ASCII model string at offset 0
+
+   Below the known-field summary, every run of 3+ printable ASCII
+   bytes found in the scanned header region (stopping right after
+   the embedded filename, if one was found — nothing past it but
+   cipher noise) is emitted as its own line.
+   ========================================================= */
+#define FWH_MAX_LINES 48
+#define FWH_LINE_LEN  160
+
+static int fwheader_build(const char *inpath, char out_lines[][FWH_LINE_LEN],
+                           int max_lines, char *err_msg, size_t err_sz)
+{
+    FILE *fp;
+    long  fsz;
+    DWORD scan;
+    UCHAR *buf;
+    int n = 0;
+    DWORD raw_scan_limit;
+
+    if (!inpath || !inpath[0]) {
+        if (err_msg) snprintf(err_msg, err_sz, "no file given");
+        return -1;
+    }
+    fp = fopen(inpath, "rb");
+    if (!fp) { if (err_msg) snprintf(err_msg, err_sz, "cannot open file"); return -1; }
+    fseek(fp, 0, SEEK_END);
+    fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsz <= 0) {
+        if (err_msg) snprintf(err_msg, err_sz, "empty or unreadable file");
+        fclose(fp); return -1;
+    }
+
+    scan = (fsz < 0x400) ? (DWORD)fsz : 0x400;
+    buf = (UCHAR*)malloc(scan);
+    if (!buf) { fclose(fp); if (err_msg) snprintf(err_msg, err_sz, "out of memory"); return -1; }
+    if (fread(buf, 1, scan, fp) != scan) {
+        if (err_msg) snprintf(err_msg, err_sz, "read error");
+        free(buf); fclose(fp); return -1;
+    }
+    fclose(fp);
+    raw_scan_limit = scan;
+
+#define FWH_EMIT(...) do { \
+        if (n < max_lines) snprintf(out_lines[n], FWH_LINE_LEN, __VA_ARGS__); \
+        n++; \
+    } while (0)
+
+    FWH_EMIT("%sfwheader%s: %s%s%s", HC_HDR, HC_RESET, HC_BOLD, inpath, HC_RESET);
+    FWH_EMIT("%s(%ld bytes = 0x%lX, scanning first 0x%lX)%s",
+              HC_DIM, fsz, (unsigned long)fsz, (unsigned long)scan, HC_RESET);
+    FWH_EMIT(" ");
+    FWH_EMIT("%s+--------------------------------------------+", HC_DIM);
+    FWH_EMIT("|  %sKNOWN FIELDS%s%s                                |", HC_HDR, HC_RESET, HC_DIM);
+    FWH_EMIT("+--------------------------------------------+%s", HC_RESET);
+    {
+        int found_any = 0;
+        if (scan >= 8 && memcmp(buf, "PIONEER ", 8) == 0) {
+            char model[17] = {0}; int k;
+            for (k = 0; k < 16 && k < (int)scan; k++) {
+                UCHAR c = buf[k];
+                model[k] = (c >= 0x20 && c < 0x7F) ? (char)c : '.';
+            }
+            FWH_EMIT("%sDecoded-body model%s: %s\"%s\"%s  %s(PIONEER magic @ 0x0)%s",
+                      HC_FLAG, HC_RESET, HC_OK, model, HC_RESET, HC_DIM, HC_RESET);
+            found_any = 1;
+        }
+        {
+            /* Official update files carry their own canonical filename as
+               plaintext inside the header, e.g. "S8800601.153", "S9331050.100",
+               "S8D31690.106" -- an 'S' + 7 alnum chars + '.' + 3 digits run.
+               Worth surfacing even if the file on disk has been renamed. */
+            DWORD i;
+            for (i = 0; i + 12 <= scan; i++) {
+                if (buf[i] != 'S') continue;
+                {
+                    int ok = 1, k;
+                    for (k = 1; k <= 7; k++) {
+                        UCHAR c = buf[i+k];
+                        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'))) { ok = 0; break; }
+                    }
+                    if (!ok) continue;
+                    if (buf[i+8] != '.') continue;
+                    for (k = 9; k <= 11; k++) {
+                        UCHAR c = buf[i+k];
+                        if (!(c >= '0' && c <= '9')) { ok = 0; break; }
+                    }
+                    if (!ok) continue;
+                    /* must not be glued onto more alnum on either side */
+                    if (i > 0) {
+                        UCHAR p = buf[i-1];
+                        if ((p >= '0' && p <= '9') || (p >= 'A' && p <= 'Z') || (p >= 'a' && p <= 'z')) continue;
+                    }
+                    if (i + 12 < scan) {
+                        UCHAR n2 = buf[i+12];
+                        if ((n2 >= '0' && n2 <= '9') || (n2 >= 'A' && n2 <= 'Z') || (n2 >= 'a' && n2 <= 'z')) continue;
+                    }
+                    {
+                        char fname[13] = {0};
+                        memcpy(fname, buf + i, 12);
+                        FWH_EMIT("%sEmbedded filename%s : %s%s%s%s  %s(canonical name)%s",
+                                  HC_FLAG, HC_RESET, HC_BOLD, HC_OK, fname, HC_RESET, HC_DIM, HC_RESET);
+                        found_any = 1;
+                        raw_scan_limit = i + 12;   /* nothing but cipher noise follows this in the raw dump */
+                    }
+                    break;
+                }
+            }
+        }
+        {
+            UCHAR *hw = (UCHAR*)memmem_win(buf, scan, "Hardware Version", 16);
+            if (hw) {
+                UCHAR *col = (UCHAR*)memchr(hw, ':', 32);
+                if (col) {
+                    char hwv[16] = {0}; int k;
+                    col += 2;
+                    for (k = 0; k < 15 && (DWORD)(col + k - buf) < scan &&
+                                col[k] >= 0x20 && col[k] != 0x0D; k++)
+                        hwv[k] = (char)col[k];
+                    for (k = (int)strlen(hwv) - 1; k >= 0 && hwv[k] == ' '; k--) hwv[k] = 0;
+                    if (hwv[0]) {
+                        FWH_EMIT("%sHardware Version%s  : %s%s%s", HC_FLAG, HC_RESET, HC_OK, hwv, HC_RESET);
+                        found_any = 1;
+                    }
+                }
+            }
+        }
+        {
+            UCHAR *gd = (UCHAR*)memmem_win(buf, scan, "Generated Date", 14);
+            if (gd) {
+                UCHAR *col = (UCHAR*)memchr(gd, ':', 32);
+                if (col) {
+                    char date[12] = {0}; int k;
+                    col += 2;
+                    for (k = 0; k < 10 && (DWORD)(col + k - buf) < scan &&
+                                col[k] >= 0x20 && col[k] != 0x0D; k++)
+                        date[k] = (char)col[k];
+                    for (k = (int)strlen(date) - 1; k >= 0 && date[k] == ' '; k--) date[k] = 0;
+                    if (date[0]) {
+                        int pre = (strcmp(date, "22/12/27") < 0);
+                        FWH_EMIT("%sGenerated Date%s    : %s%s%s  %s(%s)%s",
+                                  HC_FLAG, HC_RESET, HC_OK, date, HC_RESET,
+                                  HC_DIM, pre ? "pre-cutoff" : "post-cutoff", HC_RESET);
+                        found_any = 1;
+                    }
+                }
+            }
+        }
+        if (scan > 0x90 + 7) {
+            char ver[8] = {0}; int k;
+            for (k = 0; k < 7 && buf[0x90 + k] >= 0x20 && buf[0x90 + k] < 0x7F; k++)
+                ver[k] = (char)buf[0x90 + k];
+            if (ver[0]) {
+                FWH_EMIT("%sVersion (@0x90)%s   : %s%s%s", HC_FLAG, HC_RESET, HC_OK, ver, HC_RESET);
+                found_any = 1;
+            }
+        }
+        {
+            /* "File Type :" is the actual labeled field -- parse it the
+               same way as Hardware Version/Generated Date. A blind
+               "Kernel"/"Normal" substring search is NOT safe here: every
+               file (Normal and Kernel alike) also carries a "Kernel
+               Version : IDxx" field (the compatible platform generation,
+               not the file's own type), so a bare substring scan for
+               "Kernel" matches that field and misreports a Normal file
+               as a Kernel one. Only fall back to the loose substring
+               scan -- e.g. for a decoded body with no plaintext labels
+               left -- when the "File Type" label itself isn't found. */
+            UCHAR *ft = (UCHAR*)memmem_win(buf, scan, "File Type", 9);
+            int type_found = 0;
+            if (ft) {
+                UCHAR *col = (UCHAR*)memchr(ft, ':', 32);
+                if (col) {
+                    char tv[16] = {0}; int k;
+                    col += 2;
+                    for (k = 0; k < 15 && (DWORD)(col + k - buf) < scan &&
+                                col[k] >= 0x20 && col[k] != 0x0D; k++)
+                        tv[k] = (char)col[k];
+                    for (k = (int)strlen(tv) - 1; k >= 0 && tv[k] == ' '; k--) tv[k] = 0;
+                    if (tv[0]) {
+                        FWH_EMIT("%sType%s              : %s%s%s", HC_FLAG, HC_RESET, HC_OK, tv, HC_RESET);
+                        found_any = 1;
+                        type_found = 1;
+                    }
+                }
+            }
+            if (!type_found) {
+                if (memmem_win(buf, scan, "Kernel", 6)) {
+                    FWH_EMIT("%sType%s              : %sKernel%s", HC_FLAG, HC_RESET, HC_OK, HC_RESET);
+                    found_any = 1;
+                } else if (memmem_win(buf, scan, "Normal", 6)) {
+                    FWH_EMIT("%sType%s              : %sNormal%s", HC_FLAG, HC_RESET, HC_OK, HC_RESET);
+                    found_any = 1;
+                }
+            }
+        }
+        if (!found_any)
+            FWH_EMIT("%s(none of the known labels/offsets matched this file)%s", HC_DIM, HC_RESET);
+    }
+    FWH_EMIT(" ");
+
+    FWH_EMIT("%s+--------------------------------------------+", HC_DIM);
+    FWH_EMIT("|  %sRAW ASCII (header region)%s%s                   |", HC_HDR, HC_RESET, HC_DIM);
+    FWH_EMIT("+--------------------------------------------+%s", HC_RESET);
+    {
+        DWORD i = 0;
+        char line[256]; size_t lp = 0;
+        int any = 0;
+        while (i < raw_scan_limit) {
+            UCHAR c = buf[i];
+            if (c >= 0x20 && c < 0x7F) {
+                if (lp + 1 < sizeof(line)) line[lp++] = (char)c;
+                i++;
+            } else {
+                if (lp >= 3) {
+                    line[lp] = '\0';
+                    while (lp > 0 && line[lp-1] == ' ') line[--lp] = '\0';
+                    FWH_EMIT("%s%s%s", HC_DIM, line, HC_RESET);
+                    any = 1;
+                }
+                lp = 0;
+                i++;
+            }
+        }
+        if (lp >= 3) {
+            line[lp] = '\0';
+            while (lp > 0 && line[lp-1] == ' ') line[--lp] = '\0';
+            FWH_EMIT("%s%s%s", HC_DIM, line, HC_RESET);
+            any = 1;
+        }
+        if (!any) FWH_EMIT("%s(no printable ASCII runs of 3+ chars found)%s", HC_DIM, HC_RESET);
+    }
+#undef FWH_EMIT
+    free(buf);
+    return (n < max_lines) ? n : max_lines;
+}
+
+/* =========================================================
+   cmd_fwheader — print ascii firmware header (see fwheader_build
+   above for the parsing/formatting itself)
+
+   Usage:
+     drivekit fwheader --file <firmware_file>
+   ========================================================= */
+static int cmd_fwheader(void)
+{
+    char lines[FWH_MAX_LINES][FWH_LINE_LEN];
+    char err[128];
+    int n, i;
+
+    n = fwheader_build(g_outFile, lines, FWH_MAX_LINES, err, sizeof(err));
+    if (n < 0) {
+        if (!g_outFile[0])
+            fprintf(stderr, "Usage: drivekit fwheader --file <firmware_file>\n");
+        else
+            fprintf(stderr, "fwheader: %s\n", err);
+        return 1;
+    }
+    for (i = 0; i < n; i++) printf("  %s\n", lines[i]);
+    return 0;
+}
+
+#include "drivekit_fwbrowse.h"  /* fwbrowse command (interactive two-pane firmware browser) */
 
 /* =========================================================
    Re-encrypt a decoded (plaintext) Pioneer kernel body back

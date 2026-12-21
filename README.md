@@ -524,6 +524,8 @@ Offline PCAP commands take a capture filename instead of a drive letter.
 | `decryptkernel` | Decode KernelFront XOR/rotate cipher on a Pioneer H8S kernel file; outputs raw plaintext body for IDA analysis. `--patch` additionally flips the generation marker (`0xFF→0x01`) and recomputes the body checksum |
 | `decodenormal` | Decrypt normal firmware envelope; reports UHD capability |
 | **`scankey`** | **Scan a decoded Normal firmware body for its update-entry unlock key; cross-check the internal key table** |
+| **`fwheader`** | **Print the ASCII header of a firmware file (raw update file or decoded Kernel/Normal body): Hardware Version, Generated Date (+ pre/post-cutoff), version string, Kernel/Normal type, decoded-body model string, plus every other printable ASCII run found in the header region. Offline, no drive needed — for quickly identifying files in a large firmware collection without a hex editor** |
+| **`fwbrowse`** | **Interactive two-pane firmware browser: right pane is a folder listing you step in/out of, left pane is a live `fwheader`-style preview of whatever's highlighted. Up/Down/PageUp/PageDown to move, Enter/Right to open a folder or pick a file (prints its path on exit), Backspace/Left to go up a folder, Esc/q to quit. For sifting through a large collection without running `fwheader` file by file. Read-only, needs a real interactive console** |
 | **`--pcapbrowse`** | **Offline PCAP Explorer — dynamic SCSI command menu, transaction inspection and HEX workspaces** |
 | **`--pcapanalyze`** | **Offline PCAPNG transaction report with optional opcode filter and detailed CDB/payload preview** |
 
@@ -567,6 +569,62 @@ WARNING: extracted key 0x5CF2E094 differs from key-table entry 0x6123789A
 ```
 
 The scanner searches for a recognizable **update-entry handler pattern**, not an arbitrary four-byte match. The extracted value is distinct from the cipher key used to decode Normal firmware. **The example above was subsequently shown to be a false positive:** hardware testing rejected `0x5CF2E094` and accepted the known `0x6123789A` key on the tested SAT 8800/ID60 drive. A single pattern match is useful static evidence, **not proof of the correct operational unlock/commit key**. Do not flash using a newly extracted value without verifying the descriptor, protocol, and known-good captures. A missing key-table entry is different from a mismatch.
+
+### fwheader command
+
+Print a firmware file's plaintext ASCII header — for quickly identifying files in a large firmware collection (hardware version, firmware date/revision, kernel-vs-normal) without opening each one in a hex editor or IDA. Offline, read-only, no drive connection needed. Works on either a raw official update file or an already-decoded Kernel/Normal body (`decodenormal`/`b0dumpfw` output).
+
+```powershell
+.\drivekit fwheader --file S8801531.153
+.\drivekit fwheader --file pioneer_BDR-XD07U_ID05_8D31_1.06_normal.bin
+```
+
+```text
+fwheader: S8801531.153  (1844224 bytes = 0x1C2000, scanning first 0x400)
+
+  +--------------------------------------------+
+  |  KNOWN FIELDS                                |
+  +--------------------------------------------+
+  Hardware Version  : SAT 8801
+  Generated Date    : 24/10/09  (post-cutoff)
+  Version (@0x90)   : 1.53
+  Type              : Normal
+
+  +--------------------------------------------+
+  |  RAW ASCII (header region)                   |
+  +--------------------------------------------+
+  Hardware Version : SAT 8801
+  Generated Date : 24/10/09
+  Normal File
+  1.53
+```
+
+The "known fields" block uses the same label/offset lookups DriveKit's own flash/dump code already relies on, so what's printed matches what the rest of DriveKit sees in the file. Anything not covered by a named field still shows up in the raw ASCII dump underneath, since that's a plain scan for printable-character runs rather than a fixed set of fields.
+
+### fwbrowse command
+
+Interactive two-pane browser for finding the right file in a large firmware collection without running `fwheader` on each one by hand. Starts in the current folder.
+
+A real firmware archive built up over years rarely stays tidy — hundreds of update packages, many passed around and re-saved along the way, and it's astonishingly common to end up with nothing but a bare `131`, `132`, or similar on the filename to tell them apart. `fwbrowse` is built for exactly that moment: walk the archive with the real header of whatever's highlighted sitting right there next to it — hardware, revision, Kernel or Normal, pre- or post-cutoff — instead of opening file after file in IDA just to find the one you actually need.
+
+```powershell
+cd F:\firmware
+.\drivekit fwbrowse
+```
+
+![fwbrowse — identifying a Kernel file in a real archive](images/fwbrowse_kernel_example.png)
+
+![fwbrowse — the very next file over turns out to be the matching Normal](images/fwbrowse_normal_example.png)
+
+The right pane is a normal folder listing (directories first, then files, alphabetical); the left pane re-parses and redraws the highlighted entry's header on every move, using the same `fwheader` logic. Keys:
+
+- **Up / Down** — move the highlight one entry
+- **PageUp / PageDown** — jump a full screen at a time (for folders with hundreds of files)
+- **Enter / Right** — open the highlighted folder, or pick the highlighted file (prints its path and exits, ready to paste into `flash --file ...`)
+- **Backspace / Left** — go up one folder (works even above the folder you started in)
+- **Esc / q** — quit without picking anything
+
+Read-only: lists folders and reads files only far enough to preview their header, never writes anything, no drive connection. Needs a real interactive console (not piped output) — use `fwheader --file <path>` instead for scripted/non-interactive use.
 
 ### flash command (recommended)
 

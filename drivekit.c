@@ -86,6 +86,7 @@ static UCHAR   g_unlock_bufid = 0xFF;
 static int     g_force = 0;
 static DWORD   g_key_override = 0; /* 0 = use derived key */
 static int     g_patch_flag   = 0; /* --patch: apply generation marker patch */
+static int     g_safe_flag    = 0; /* --safe: derive key+model live from 0xB0/target file instead of tables */
 static int     g_fakedate     = 0; /* --fakedate: patch Generated Date to 22/12/27 in FW buffers */
 static int     g_enableversion = 0; /* --enableversion: bypass era mismatch guard */
 static int     g_skip_checks = 0; /* skip compat/ready checks when chaining */
@@ -5068,20 +5069,39 @@ fw106_logselect:
        load-bearing. */
 
     /* ---- Firmware version gate ----
-       Added 2026-12-19: the whole cold-unlock sequence below (the exact
-       1280B/1840B LOG SELECT blobs, the 0x00AA82 trigger address, the
-       0x120200 verify offset) was reverse-engineered against ONE specific
-       build: platform "SAT 8D31ID69", INQUIRY firmware date 24/10/09
-       (fw 1.06). We already have direct evidence it does NOT transfer to
-       a different build on the same drive family -- testing against an
-       fw 1.05 drive (date 23/01/06) sent the same blobs, got GOOD status
-       on every command, but RB 0x93/0xE3 behaved backwards from the known
-       sequence and RB 0x77 never went active. Separately, repeatedly
-       sending this sequence against hardware it doesn't match is exactly
-       what left a real drive unable to load UHD discs until it was
-       reflashed -- a power cycle did not fix it. So: refuse to send this
-       sequence at all unless the firmware date matches the confirmed
-       build, unless --force is given. */
+       Added 2026-12-19, extended 2026-12-21 to gate on live firmware
+       revision (g_liveFwRev) instead of only the INQUIRY date string --
+       the date check alone doesn't scale: we now have TWO confirmed
+       builds for this platform+kernelID (1.06 and 1.05), each needing
+       its own LOG SELECT blob pair, and relying solely on a hardcoded
+       date per revision "won't last forever" as more revisions get
+       confirmed. g_liveFwRev is the actual versioned build string
+       (e.g. "1.06", "1.05"), the same kind of identifier fw_rev_confirmed()
+       already uses elsewhere in this function for the pre-cutoff path.
+
+       The whole cold-unlock sequence (the exact LOG SELECT blobs, the
+       0x00AA82 trigger address, the 0x120200 verify offset) was
+       reverse-engineered against TWO specific builds so far, both
+       platform "SAT 8D31ID69": fw 1.06 (date 24/10/09) and fw 1.05
+       (date 23/01/06). We have direct evidence the LOG SELECT payloads
+       do NOT transfer across these builds even though the surrounding
+       protocol (unlock, trigger address, verify offset) is identical --
+       testing 1.06's blobs against a 1.05 drive sent the same blobs, got
+       GOOD status on every command, but RB 0x93/0xE3 behaved backwards
+       from the known sequence and RB 0x77 never went active. Repeatedly
+       sending blobs against hardware they don't match is exactly what
+       left a real drive unable to load UHD discs until it was reflashed
+       -- a power cycle did not fix it. So: refuse to send this sequence
+       at all unless the live firmware revision is one of the confirmed
+       entries below, unless --force is given. An unconfirmed revision of
+       this platform+kernelID still refuses rather than assuming either
+       blob pair will work -- same "don't guess a different generation's
+       sequence" philosophy as the pre-cutoff path above. */
+    static const char *fw_8d31_69_logselect[] = { "1.06", "1.05" };
+    const UCHAR *ld_ls1_blob = logsel_xd07u_1_06;
+    size_t       ld_ls1_len  = 0x500;
+    const UCHAR *ld_ls2_blob = logsel2_xd07u_1_06;
+    size_t       ld_ls2_len  = 0x730;
     {
         UCHAR f1gate_buf[48] = {0};
         UCHAR f1gate_sense[SENSE_SIZE] = {0};
@@ -5101,14 +5121,15 @@ fw106_logselect:
 
         int platform_ok = (f1gate_buf[16]=='S' && f1gate_buf[17]=='A' && f1gate_buf[18]=='T' &&
                            !memcmp(f1gate_buf+20, "8D31ID69", 8));
-        int date_ok = (!strcmp(gate_date, "24/10/09"));
+        int rev_ok = fw_rev_confirmed(g_liveFwRev, fw_8d31_69_logselect,
+                                       sizeof(fw_8d31_69_logselect)/sizeof(fw_8d31_69_logselect[0]));
 
-        printf("[LD]   Firmware gate: platform='%.8s' date='%s' (confirmed build: SAT 8D31ID69 / 24/10/09)\n",
-               f1gate_buf+20, gate_date);
+        printf("[LD]   Firmware gate: platform='%.8s' rev='%s' date='%s' (confirmed builds: SAT 8D31ID69 / 1.06, 1.05)\n",
+               f1gate_buf+20, g_liveFwRev, gate_date);
 
-        if (!platform_ok || !date_ok) {
+        if (!platform_ok || !rev_ok) {
             printf("[LD] REFUSING to send cold-unlock sequence: this firmware/platform does not\n");
-            printf("[LD] match the one this sequence was reverse-engineered against. Sending it\n");
+            printf("[LD] match a build this sequence has a confirmed blob pair for. Sending it\n");
             printf("[LD] anyway has already left a real drive unable to load UHD discs correctly\n");
             printf("[LD] until it was reflashed (a power cycle did NOT fix it).\n");
             if (!g_force) {
@@ -5116,7 +5137,15 @@ fw106_logselect:
                 printf("[LD] confirming this build's real sequence first).\n\n");
                 return 1;
             }
-            printf("[LD] --force specified, continuing anyway.\n\n");
+            printf("[LD] --force specified, continuing anyway (using fw 1.06's blobs as the default).\n\n");
+        }
+
+        if (platform_ok && !strcmp(g_liveFwRev, "1.05")) {
+            ld_ls1_blob = logsel_xd07u_1_05;
+            ld_ls2_blob = logsel2_xd07u_1_05;
+            printf("[LD]   Using fw 1.05 LOG SELECT blob pair.\n");
+        } else {
+            printf("[LD]   Using fw 1.06 LOG SELECT blob pair.\n");
         }
     }
 
@@ -5219,17 +5248,20 @@ fw106_logselect:
             rb_data(0xF1, 0x000000, f1_buf, 48, f1_sense);
         }
 
-        /* LOG SELECT stage-1: logsel_xd07u_1_06, 1280 bytes */
+        /* LOG SELECT stage-1: ld_ls1_blob (logsel_xd07u_1_06 or _1_05
+           depending on live firmware revision, picked above), 1280 bytes */
         UCHAR ls1_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
         UCHAR ls1_sense[SENSE_SIZE] = {0};
         int   ls1_st = 0;
         send_scsi(g_hDrive, ls1_cdb, 12,
-                  (UCHAR *)logsel_xd07u_1_06, 0x500,
+                  (UCHAR *)ld_ls1_blob, (DWORD)ld_ls1_len,
                   SCSI_IOCTL_DATA_OUT, ls1_sense, &ls1_st);
         printf("[LD]   LOG SELECT stage-1 (1280B): %s\n", ls1_st == 0 ? "GOOD" : "FAIL");
 
         /* WRITE BUFFER 0x93 @ 0x00AA82, 4-byte trigger = address 0x00A103E4
-           where stage-2 (logsel2_xd07u_1_06) will be loaded */
+           where stage-2 (ld_ls2_blob) will be loaded. Confirmed identical
+           trigger address for both 1.06 and 1.05 (verified directly from
+           the 1.05 capture's own WRITE BUFFER 0x93 transaction). */
         UCHAR trig_cdb[12] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
         UCHAR trig_payload[4] = {0x00,0xA1,0x03,0xE4};
         UCHAR trig_sense[SENSE_SIZE] = {0};
@@ -5303,13 +5335,13 @@ fw106_logselect:
         send_scsi(g_hDrive, rds_cdb2, 12, rds_buf2, 32,
                   SCSI_IOCTL_DATA_IN, rds_sense2, &rds_st2);
 
-        /* LOG SELECT stage-2: logsel2_xd07u_1_06, 1840 bytes (unchanged,
-           already verified correct before this session even started) */
+        /* LOG SELECT stage-2: ld_ls2_blob (logsel2_xd07u_1_06 or _1_05
+           depending on live firmware revision, picked above), 1840 bytes */
         UCHAR ls2_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x07,0x30,0x00,0x00,0x00};
         UCHAR ls2_sense[SENSE_SIZE] = {0};
         int   ls2_st = 0;
         send_scsi(g_hDrive, ls2_cdb, 12,
-                  (UCHAR *)logsel2_xd07u_1_06, 0x730,
+                  (UCHAR *)ld_ls2_blob, (DWORD)ld_ls2_len,
                   SCSI_IOCTL_DATA_OUT, ls2_sense, &ls2_st);
         printf("[LD]   LOG SELECT stage-2 (1840B): %s\n", ls2_st == 0 ? "GOOD" : "FAIL");
 
@@ -6015,7 +6047,7 @@ static void rip_drain_drive(void) {
    there is no generic fallback blob. Kept hand-in-sync with libredrive_activate();
    update this table in the same edit as any change to its platform/kernelID/firmware
    gates (is_id05/is_8b30_69/is_8801_58/is_8d31_69, fw_8b30_69[]/fw_8801_58[]/
-   fw_8d31_69[], and fw106_logselect's platform_ok/date_ok gate). */
+   fw_8d31_69[], and fw106_logselect's platform_ok/rev_ok gate). */
 static void print_supported_drives(void) {
     static const struct {
         const char *platform, *kernel, *model, *path, *firmware;
@@ -6024,7 +6056,7 @@ static void print_supported_drives(void) {
         { "0x8801", "ID58", "PIONEER BDR-211  (211M)",  "pre-cutoff",  "1.53" },
         { "0x8D31", "ID05", "PIONEER BDR-BDS7 (XD07U)", "pre-cutoff",  "(any -- no firmware gate, known gap)" },
         { "0x8D31", "ID69", "PIONEER BDR-BDS7 (XD07U)", "pre-cutoff",  "1.04" },
-        { "0x8D31", "ID69", "PIONEER BDR-BDS7 (XD07U)", "post-cutoff", "1.06 (requires exact platform+date match)" },
+        { "0x8D31", "ID69", "PIONEER BDR-BDS7 (XD07U)", "post-cutoff", "1.06, 1.05 (requires exact platform+fw-revision match)" },
     };
     size_t i;
     printf("=== Supported drives (LibreDrive activation) ===\n\n");
@@ -7362,6 +7394,13 @@ static void build_pioneer_payload(UCHAR *payload, DWORD key)
     }
 
     g_driveID = driveID;
+    /* Keep g_kernelID in sync too -- otherwise callers that read it after this
+       function returns (e.g. --safe's live crosscheck) see it still empty,
+       since only libredrive_activate() (UHD-only) sets it elsewhere. */
+    if (kernelID[0] && !g_kernelID[0]) {
+        strncpy(g_kernelID, kernelID, 4);
+        g_kernelID[4] = '\0';
+    }
 
     printf("  [DBG] Platform: %s DriveID: 0x%04X Kernel: %s\n",
            platform, driveID, kernelID[0] ? kernelID : "(none)");
@@ -7373,8 +7412,12 @@ static void build_pioneer_payload(UCHAR *payload, DWORD key)
             if (g_mdl_map[mi].did == driveID) {
                 memset(payload, 0x20, 16);
                 strncpy((char *)payload, g_mdl_map[mi].str, 16);
-                printf("  [DBG] Model from g_mdl_map[0x%04X]: %.16s\n",
-                       driveID, (char *)payload);
+                /* --safe overrides both of these with a live 0xB0 scan right after
+                   this function returns -- suppress the table debug print so it
+                   doesn't show a value that's about to be replaced. */
+                if (!g_safe_flag)
+                    printf("  [DBG] Model from g_mdl_map[0x%04X]: %.16s\n",
+                           driveID, (char *)payload);
                 break;
             }
         }
@@ -7382,8 +7425,9 @@ static void build_pioneer_payload(UCHAR *payload, DWORD key)
 
     if (payload[0] == 0) {
         memcpy(payload, "PIONEER BDR     ", 16);
-        printf("  [DBG] Drive 0x%04X not in g_mdl_map, using generic\n",
-               driveID);
+        if (!g_safe_flag)
+            printf("  [DBG] Drive 0x%04X not in g_mdl_map, using generic\n",
+                   driveID);
     }
 
     /* Single source of truth: platform ID + kernel ID -> key table. */
@@ -7395,8 +7439,9 @@ static void build_pioneer_payload(UCHAR *payload, DWORD key)
         payload[0x12] = (UCHAR)(dk >> 16);
         payload[0x13] = (UCHAR)(dk >> 24);
 
-        printf("  [DBG] Key: 0x%08lX (platform 0x%04X / kernel %s)\n",
-               dk, driveID, kernelID[0] ? kernelID : "(none)");
+        if (!g_safe_flag)
+            printf("  [DBG] Key: 0x%08lX (platform 0x%04X / kernel %s)\n",
+                   dk, driveID, kernelID[0] ? kernelID : "(none)");
     }
 }
 
@@ -9674,6 +9719,9 @@ static void print_help(void)
     printf("                  --file kernel.bin --file2 normal.bin [--key 0xKEY]\n");
     printf("                  [--nounlock]  skip unlock (drive already in kernel mode)\n");
     printf("                  [--patch]     patch kernel generation marker for post->pre cutoff downgrade\n");
+    printf("                  [--safe]      derive key+model live from 0xB0 (and target file for\n");
+    printf("                                downgrade) instead of the key table; slower (~30-40s), with\n");
+    printf("                                a crosscheck printed against the table value\n");
     printf("  %sflashinfo%s     Show flash-relevant drive info (model string, key, platform)\n", HC_CMD, HC_RESET);
     printf("  %sxordiff%s       XOR two encrypted firmware files to find version bytes\n", HC_CMD, HC_RESET);
     printf("                  --file fw_new.bin --file2 fw_old.bin\n");
@@ -11696,6 +11744,8 @@ int main(int argc, char *argv[])
             strncpy(g_report_out, argv[++i], sizeof(g_report_out)-1);
         } else if (strcmp(argv[i], "--patch") == 0) {
             g_patch_flag = 1;
+        } else if (strcmp(argv[i], "--safe") == 0) {
+            g_safe_flag = 1;
         } else if (strcmp(argv[i], "--fakedate") == 0) {
             g_fakedate = 1;
         } else if (strcmp(argv[i], "--enableversion") == 0) {
@@ -15460,6 +15510,251 @@ static void sha256_final(SHA256_CTX *ctx, UCHAR digest[32])
     }}
 }
 
+/* =========================================================
+   --safe helpers for cmd_crossflash (flash)
+   =========================================================
+   Both the unlock key and (for every path except post->pre
+   downgrade) the commit key come from pioneer_key_lookup(),
+   a static table keyed by live-detected platform+kernelID.
+   The platform+kernelID identification is already live (READ
+   BUFFER 0xF1), but the KEY VALUE is trusted from the table.
+
+   --safe replaces that trust with a live scan, using the exact
+   same sk_find_key() + pioneer_key_known() crosscheck that
+   scankey/b0scankey/b0key already use:
+
+     safe_live_scan()  — source-side.  Streams the CURRENTLY
+                         RUNNING firmware's Normal region from
+                         0xB0 (already plaintext, no decrypt
+                         needed) and scans it.  Used for every
+                         path except post->pre downgrade, since
+                         those reuse the source/unlock key for
+                         commit too.
+
+     safe_file_scan()  — target-side.  Only needed for post->pre
+                         downgrade: the commit key there belongs
+                         to firmware that isn't running on the
+                         drive yet, so there is nothing live to
+                         read.  Decrypts the --file2 target
+                         Normal firmware (same probe+decrypt as
+                         decodenormal) and scans that instead.
+
+   Both fill out_model[17] (internal model identifier, Normal
+   +0x000000) and *out_key, and print the same OK/MISMATCH/
+   CAUTION crosscheck lines as scankey, using whatever
+   platform_id/kernel_id the caller passes in for the table
+   lookup (current g_driveID/g_kernelID for the source scan,
+   target driveID/kernel ID for the downgrade file scan).
+   Returns 0 on success, 1 on failure (caller falls back to the
+   table value it already had).
+   ------------------------------------------------------- */
+#define SAFE_SCAN_B0_START   0x100000UL
+#define SAFE_SCAN_CHUNK      0x8000UL     /* 32 KB — matches b0scankey/b0key */
+#define SAFE_SCAN_NORMAL_OFF 0x310000UL   /* Normal body start in 0xB0 dump  */
+#define SAFE_SCAN_SIZE       0x0A0000UL   /* bytes of Normal body to scan    */
+
+static int safe_live_scan(char *out_model, size_t model_sz, DWORD *out_key)
+{
+    UCHAR  sense[SENSE_SIZE] = {0};
+    UCHAR  wbpayload[1] = {0};
+    int    is_pre = 0, wb_st = 0, f4st = 0, b0st = 0;
+    DWORD  total = 0, b0offset = SAFE_SCAN_B0_START;
+    UCHAR *normalbuf = NULL;
+    DWORD  norm_got;
+    SK_MATCH skm; size_t count = 0; int result;
+    DWORD  le, known;
+    UCHAR  wbcdb[12] = {0x3B,0x02,0x41, 0,0xAA,0xAA, 0,0,0,0,0,0};
+    UCHAR  f4buf[0xA4] = {0};
+    UCHAR  f4cdb[10]   = {0x3C,0x02,0xF4, 0x83,0x94,0xB4, 0,0,0xA4,0};
+    UCHAR  f4sense[SENSE_SIZE] = {0};
+    UCHAR  b0buf[SAFE_SCAN_CHUNK] = {0};
+    UCHAR  b0cdb[10] = {0x3C,0x02,0xB0,
+        (UCHAR)(SAFE_SCAN_B0_START>>16),(UCHAR)(SAFE_SCAN_B0_START>>8),(UCHAR)(SAFE_SCAN_B0_START),
+        0,(UCHAR)(SAFE_SCAN_CHUNK>>8),(UCHAR)(SAFE_SCAN_CHUNK),0};
+    UCHAR  b0sense[SENSE_SIZE] = {0};
+    FILE  *fp;
+
+    memset(&skm, 0, sizeof(skm));
+    printf("  --safe: reading current firmware's key live from 0xB0 (~30-40s)...\n");
+
+    /* Pre/post-cutoff from INQUIRY date (same check as b0scankey/b0key) */
+    {
+        UCHAR inq[64]={0}; UCHAR inqs[SENSE_SIZE]={0}; int inqst=0;
+        UCHAR inqcdb[6]={0x12,0,0,0,64,0};
+        send_scsi(g_hDrive,inqcdb,6,inq,64,SCSI_IOCTL_DATA_IN,inqs,&inqst);
+        if (inqst == 0 && inq[0x25] >= 0x20) {
+            char date[9]={0}; int di;
+            for(di=0;di<8&&inq[0x25+di]>=0x20&&inq[0x25+di]<=0x7E;di++)
+                date[di]=inq[0x25+di];
+            is_pre = (strcmp(date,"22/12/01") < 0);
+        }
+    }
+    wbcdb[3] = is_pre ? 0x00 : 0xA5;
+
+    /* GET EVENT STATUS x4, then WB -> F4 -> first B0 chunk back-to-back */
+    {
+        UCHAR masks[] = {0x5A, 0x58, 0x50, 0x40};
+        int m;
+        for (m = 0; m < 4; m++) {
+            UCHAR esbuf[8]={0}; UCHAR escdb[10]={0x4A,0x01,0,0,masks[m],0,0,0,0x08,0};
+            UCHAR essense[SENSE_SIZE]={0}; int esst=0;
+            send_scsi(g_hDrive,escdb,10,esbuf,8,SCSI_IOCTL_DATA_IN,essense,&esst);
+        }
+    }
+    send_scsi(g_hDrive, wbcdb, 12, wbpayload, 0, SCSI_IOCTL_DATA_OUT, sense, &wb_st);
+    send_scsi(g_hDrive, f4cdb, 10, f4buf, 0xA4, SCSI_IOCTL_DATA_IN, f4sense, &f4st);
+    send_scsi(g_hDrive, b0cdb, 10, b0buf, SAFE_SCAN_CHUNK, SCSI_IOCTL_DATA_IN, b0sense, &b0st);
+    if (wb_st != 0 || b0st != 0) {
+        printf("  --safe: 0xB0 window not open — falling back to key table.\n");
+        return 1;
+    }
+
+    fp = fopen("safe_scan_dump.bin", "wb");
+    if (fp) fwrite(b0buf, 1, SAFE_SCAN_CHUNK, fp);
+    total = SAFE_SCAN_CHUNK; b0offset += SAFE_SCAN_CHUNK;
+    while (total < SAFE_SCAN_NORMAL_OFF + SAFE_SCAN_SIZE) {
+        UCHAR chunk[SAFE_SCAN_CHUNK] = {0};
+        UCHAR csense[SENSE_SIZE] = {0}; int cst = 0;
+        UCHAR ccdb[10] = {0x3C,0x02,0xB0,
+            (UCHAR)(b0offset>>16),(UCHAR)(b0offset>>8),(UCHAR)(b0offset),
+            0,(UCHAR)(SAFE_SCAN_CHUNK>>8),(UCHAR)(SAFE_SCAN_CHUNK),0};
+        send_scsi(g_hDrive, ccdb, 10, chunk, SAFE_SCAN_CHUNK, SCSI_IOCTL_DATA_IN, csense, &cst);
+        if (cst != 0) break;
+        if (fp) fwrite(chunk, 1, SAFE_SCAN_CHUNK, fp);
+        total += SAFE_SCAN_CHUNK; b0offset += SAFE_SCAN_CHUNK;
+    }
+    if (fp) fclose(fp);
+
+    if (total < SAFE_SCAN_NORMAL_OFF + 0x10) {
+        printf("  --safe: 0xB0 stream too short — falling back to key table.\n");
+        return 1;
+    }
+
+    norm_got = (total - SAFE_SCAN_NORMAL_OFF < SAFE_SCAN_SIZE)
+             ? (total - SAFE_SCAN_NORMAL_OFF) : SAFE_SCAN_SIZE;
+    normalbuf = (UCHAR*)malloc(norm_got);
+    if (!normalbuf) return 1;
+    {
+        FILE *rf = fopen("safe_scan_dump.bin", "rb");
+        if (!rf) { free(normalbuf); return 1; }
+        fseek(rf, (long)SAFE_SCAN_NORMAL_OFF, SEEK_SET);
+        fread(normalbuf, 1, norm_got, rf);
+        fclose(rf);
+    }
+
+    /* Internal model identifier: first 16 bytes of the (already plaintext) Normal body */
+    memset(out_model, 0x20, model_sz > 16 ? 16 : model_sz);
+    { size_t mi; for (mi = 0; mi < 16 && mi < model_sz-1 && mi < norm_got; mi++) {
+        char c = (char)normalbuf[mi];
+        out_model[mi] = (c >= ' ' && c <= '~') ? c : ' ';
+    } out_model[16 < model_sz ? 16 : model_sz-1] = '\0'; }
+
+    result = sk_find_key(normalbuf, (size_t)norm_got, &skm, &count);
+    free(normalbuf);
+
+    if (result != 1) {
+        printf("  --safe: %s — falling back to key table.\n",
+               result == 0 ? "no keyed handler found" : "ambiguous key scan");
+        return 1;
+    }
+
+    le = (DWORD)skm.key[0] | ((DWORD)skm.key[1]<<8)
+       | ((DWORD)skm.key[2]<<16) | ((DWORD)skm.key[3]<<24);
+    known = pioneer_key_known(g_driveID, g_kernelID);
+    printf("  --safe: live key 0x%08lX  (model \"%.16s\")\n", (unsigned long)le, out_model);
+    if (le == 0x6123789A) {
+        printf("  --safe: CAUTION — matches acceptance-signature constant, not a real key.\n");
+        return 1;
+    }
+    if (known && known == le)
+        printf("  --safe: cross-check vs key table — OK (0x%08lX)\n", (unsigned long)known);
+    else if (known && known != le)
+        printf("  --safe: cross-check vs key table — MISMATCH (table had 0x%08lX)\n", (unsigned long)known);
+    else
+        printf("  --safe: cross-check vs key table — not in table, no comparison possible\n");
+
+    *out_key = le;
+    return 0;
+}
+
+static int safe_file_scan(const char *path, WORD platform_id, const char *kernel_id,
+                           char *out_model, size_t model_sz, DWORD *out_key)
+{
+    FILE  *fp;
+    long   fsize;
+    UCHAR *raw, *plain;
+    DWORD  key_start = 0, ct_start = 0, ct_dwords, di;
+    SK_MATCH skm; size_t count = 0; int result;
+    DWORD  le, known;
+
+    printf("  --safe: scanning target firmware file for its key...\n");
+    fp = fopen(path, "rb");
+    if (!fp) { printf("  --safe: cannot open %s — falling back to key table.\n", path); return 1; }
+    fseek(fp, 0, SEEK_END); fsize = ftell(fp); fseek(fp, 0, SEEK_SET);
+    if (fsize < (long)0x10204) { fclose(fp); return 1; }
+    raw = (UCHAR*)malloc((DWORD)fsize);
+    if (!raw) { fclose(fp); return 1; }
+    fread(raw, 1, (DWORD)fsize, fp);
+    fclose(fp);
+
+    if (!normal_fw_probe_layout(raw, (DWORD)fsize, &key_start, &ct_start)) {
+        printf("  --safe: unrecognized normal firmware layout — falling back to key table.\n");
+        free(raw); return 1;
+    }
+
+    ct_dwords = ((DWORD)fsize - ct_start) / 4;
+    plain = (UCHAR*)malloc(ct_dwords * 4);
+    if (!plain) { free(raw); return 1; }
+    {
+        const UCHAR *key_bytes = raw + key_start;
+        const UCHAR *ct_bytes  = raw + ct_start;
+        for (di = 0; di < ct_dwords; di++) {
+            DWORD ki = di % 16384;
+            DWORD k  = (DWORD)key_bytes[ki*4] | ((DWORD)key_bytes[ki*4+1]<<8)
+                     | ((DWORD)key_bytes[ki*4+2]<<16) | ((DWORD)key_bytes[ki*4+3]<<24);
+            DWORD ct = (DWORD)ct_bytes[di*4] | ((DWORD)ct_bytes[di*4+1]<<8)
+                     | ((DWORD)ct_bytes[di*4+2]<<16) | ((DWORD)ct_bytes[di*4+3]<<24);
+            DWORD pt = ror32(ct ^ k, (int)(k & 31));
+            plain[di*4]=(UCHAR)(pt); plain[di*4+1]=(UCHAR)(pt>>8);
+            plain[di*4+2]=(UCHAR)(pt>>16); plain[di*4+3]=(UCHAR)(pt>>24);
+        }
+    }
+    free(raw);
+
+    memset(out_model, 0x20, model_sz > 16 ? 16 : model_sz);
+    { size_t mi; for (mi = 0; mi < 16 && mi < model_sz-1 && mi < ct_dwords*4; mi++) {
+        char c = (char)plain[mi];
+        out_model[mi] = (c >= ' ' && c <= '~') ? c : ' ';
+    } out_model[16 < model_sz ? 16 : model_sz-1] = '\0'; }
+
+    result = sk_find_key(plain, (size_t)(ct_dwords*4), &skm, &count);
+    free(plain);
+
+    if (result != 1) {
+        printf("  --safe: %s in target file — falling back to key table.\n",
+               result == 0 ? "no keyed handler found" : "ambiguous key scan");
+        return 1;
+    }
+
+    le = (DWORD)skm.key[0] | ((DWORD)skm.key[1]<<8)
+       | ((DWORD)skm.key[2]<<16) | ((DWORD)skm.key[3]<<24);
+    known = pioneer_key_known(platform_id, kernel_id);
+    printf("  --safe: target key 0x%08lX  (model \"%.16s\")\n", (unsigned long)le, out_model);
+    if (le == 0x6123789A) {
+        printf("  --safe: CAUTION — matches acceptance-signature constant, not a real key.\n");
+        return 1;
+    }
+    if (known && known == le)
+        printf("  --safe: cross-check vs key table — OK (0x%08lX)\n", (unsigned long)known);
+    else if (known && known != le)
+        printf("  --safe: cross-check vs key table — MISMATCH (table had 0x%08lX)\n", (unsigned long)known);
+    else
+        printf("  --safe: cross-check vs key table — not in table, no comparison possible\n");
+
+    *out_key = le;
+    return 0;
+}
+
 static int cmd_crossflash(void)
 {
     UCHAR  trigger[256];
@@ -15496,6 +15791,16 @@ static int cmd_crossflash(void)
                    ((DWORD)auto_payload[0x12] << 16) |
                    ((DWORD)auto_payload[0x13] << 24);
     if (key_le == 0) key_le = 0x6123789A; /* universal fallback only if lookup missed */
+
+    /* --safe: replace the table-derived key+model with a live 0xB0 scan of the
+       CURRENTLY RUNNING firmware. Covers every path except post->pre downgrade's
+       commit key, which is handled separately below (target era isn't live yet). */
+    if (g_safe_flag) {
+        DWORD safe_key = 0;
+        if (safe_live_scan(model_str, sizeof(model_str), &safe_key) == 0)
+            key_le = safe_key;
+    }
+
     if (g_key_override) key_le = g_key_override;
 
     /* TODO: --model override via new global g_model_str if needed */
@@ -16286,6 +16591,17 @@ static int cmd_crossflash(void)
             /* post→pre downgrade: use target (pre-cutoff) kernel key for commit.
                The drive finalizes with the key matching the newly-written firmware era. */
             DWORD tgt_key = pioneer_key_lookup(g_driveID, target_kern_id);
+            if (g_safe_flag) {
+                /* --safe: the target era isn't running on the drive yet, so there's
+                   nothing live to read -- scan the decoded target file instead. Its
+                   embedded key IS the key that era adopts once flashed (the same
+                   key needed right now to commit it). */
+                char   safe_model[17] = {0};
+                DWORD  safe_tgt_key   = 0;
+                if (safe_file_scan(g_outFile2, g_driveID, target_kern_id,
+                                    safe_model, sizeof(safe_model), &safe_tgt_key) == 0)
+                    tgt_key = safe_tgt_key;
+            }
             if (tgt_key) {
                 commit_key = tgt_key;
                 printf("      Downgrade (post→pre): commit key = target key 0x%08lX (kernelID=%s)\n",

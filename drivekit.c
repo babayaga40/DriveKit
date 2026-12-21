@@ -198,8 +198,6 @@ static int   cmd_uhdinfo(void);
 static int   cmd_ripuhd(void);
 static int   cmd_decodemicrocode(void);
 static int   cmd_diagdump(void);
-static int   cmd_rbprobe(void);
-static int   cmd_setprobe(void);
 static int   cmd_livedump(void);
 
 /* =========================================================
@@ -6898,245 +6896,6 @@ static int cmd_diagdump(void) {
 }
 
 /* =========================================================
-   CMD_RBPROBE
-   Probe READ BUFFER mode=0x02 buffer IDs 0xE0..0xFF to find
-   the freemkv SET command interface (the CDB that arms the
-   firmware trampoline).
-
-   On a Renesas/Pioneer drive that has pioneer_optical support,
-   the SET command is a READ BUFFER (0x3C) with a specific
-   buffer_id and address field encoding Feature+State.
-   A successful SET returns 64 zero bytes; we look for that.
-
-   Usage:
-     drivekit rbprobe E
-   ========================================================= */
-static int cmd_rbprobe(void) {
-    printf("=== READ BUFFER 0x02 PROBE (buffer_id 0x00..0xFF) ===\n\n");
-    printf("  Probing READ BUFFER mode=0x02 (descriptor) with all buffer_ids.\n");
-    printf("  Looking for the SET command interface (returns 64 zero bytes).\n\n");
-
-    /* First check the drive is accessible */
-    {
-        UCHAR probe_cdb[10] = {0x3C, 0x02, 0xF1, 0,0,0, 0,0, 0x30, 0};
-        UCHAR probe_buf[0x30]={0}; UCHAR probe_sense[SENSE_SIZE]={0}; int pst=0;
-        send_scsi(g_hDrive, probe_cdb, 10, probe_buf, 0x30, SCSI_IOCTL_DATA_IN, probe_sense, &pst);
-        if (pst || probe_buf[16]!='S' || probe_buf[17]!='A' || probe_buf[18]!='T') {
-            printf("  Renesas probe FAILED — not a Renesas/Pioneer drive.\n\n");
-            return 1;
-        }
-        printf("  Renesas probe OK\n\n");
-    }
-
-    printf("  buf_id | status | bytes[0..7]                      | notes\n");
-    printf("  -------+--------+---------------------------------+------------------------\n");
-    int bid;
-    for (bid = 0; bid <= 0xFF; bid++) {
-        UCHAR cdb[10] = {0x3C, 0x02, (UCHAR)bid, 0,0,0, 0,0, 0x40, 0}; /* alloc=64 */
-        UCHAR buf[64]={0}; UCHAR sense[SENSE_SIZE]={0}; int st=0;
-        int rc = send_scsi(g_hDrive, cdb, 10, buf, 64, SCSI_IOCTL_DATA_IN, sense, &st);
-        if (rc || st) {
-            /* Failed — only print for interesting range */
-            if (bid >= 0x70 && bid <= 0xFF) {
-                printf("  0x%02X   | FAIL   | SK=%02X ASC=%02X%s\n",
-                       bid, sense[2]&0x0F, sense[12],
-                       (sense[2]&0x0F)==5&&sense[12]==0x20?" (ILLEGAL_CMD)":
-                       (sense[2]&0x0F)==5&&sense[12]==0x24?" (ILLEGAL_FIELD)":"");
-            }
-            continue;
-        }
-        /* Succeeded — print all successful reads */
-        int allz=1, allf=1, j;
-        for(j=0;j<64;j++){if(buf[j]!=0)allz=0; if(buf[j]!=0xFF)allf=0;}
-        printf("  0x%02X   | OK     | %02X%02X%02X%02X %02X%02X%02X%02X | %s\n",
-               bid,
-               buf[0],buf[1],buf[2],buf[3],buf[4],buf[5],buf[6],buf[7],
-               allz?"ALL ZERO — may be SET interface":
-               allf?"ALL 0xFF":
-               (buf[0]==0xAA&&buf[1]==0x0B&&buf[2]==0xE0&&buf[3]==0xFF)?"LibreDrive marker!":
-               "non-zero data");
-    }
-    printf("\n");
-
-    /* Also try mode=0x03 (echo buffer descriptor) for the same range */
-    printf("  Also probing mode=0x03 (echo buffer) for 0xE0..0xFF:\n");
-    for (bid = 0xE0; bid <= 0xFF; bid++) {
-        UCHAR cdb[10] = {0x3C, 0x03, (UCHAR)bid, 0,0,0, 0,0, 0x40, 0};
-        UCHAR buf[64]={0}; UCHAR sense[SENSE_SIZE]={0}; int st=0;
-        int rc = send_scsi(g_hDrive, cdb, 10, buf, 64, SCSI_IOCTL_DATA_IN, sense, &st);
-        if (!rc && !st) {
-            int allz=1, j;
-            for(j=0;j<64;j++){if(buf[j]!=0)allz=0;}
-            printf("  mode=03 0x%02X | OK | %02X%02X%02X%02X%s\n",
-                   bid, buf[0],buf[1],buf[2],buf[3], allz?" ALL ZERO":"");
-        }
-    }
-
-    printf("\nDone. Successful mode=0x02 reads with all-zero 64-byte response\n");
-    printf("are candidates for the freemkv SET command interface.\n\n");
-    return 0;
-}
-
-/* =========================================================
-   setprobe — probe buffer_id 0xA5 (and optionally others)
-   with varying addr field bytes to find the SET CDB format.
-
-   Freemkv SET uses READ BUFFER (0x3C) mode=0x02 with a
-   specific buffer_id and Feature+State encoded in CDB bytes
-   3-5 (the addr field). This command sweeps addr values to
-   find which encoding produces a response different from the
-   default all-zero 64-byte reply.
-
-   Also tries WRITE BUFFER (0x3B) mode=0x02 on buffer_ids
-   that returned SK=00 ASC=00 on rbprobe (possible write-
-   direction SET commands: 0xE6, 0xE9, 0xEB, 0xEC).
-
-   Usage:
-     drivekit setprobe E
-   ========================================================= */
-static int cmd_setprobe(void) {
-    printf("=== SET COMMAND PROBE (PHASE 2) ===\n\n");
-    printf("  Phase 2: RB 0x77 changed state (SK=00 instead of ILLEGAL_FIELD).\n");
-    printf("  One of WB 0xE6/0xEB/0xEC toggled drive state. Investigating.\n\n");
-
-    /* Renesas probe */
-    {
-        UCHAR probe_cdb[10] = {0x3C, 0x02, 0xF1, 0,0,0, 0,0, 0x30, 0};
-        UCHAR probe_buf[0x30]={0}; UCHAR probe_sense[SENSE_SIZE]={0}; int pst=0;
-        send_scsi(g_hDrive, probe_cdb, 10, probe_buf, 0x30, SCSI_IOCTL_DATA_IN, probe_sense, &pst);
-        if (pst || probe_buf[16]!='S' || probe_buf[17]!='A' || probe_buf[18]!='T') {
-            printf("  Renesas probe FAILED.\n\n"); return 1;
-        }
-        printf("  Renesas probe OK\n\n");
-    }
-
-    /* Step 1: read RB 0x77 with both mode=0x02 (descriptor) and mode=0x04 (data) */
-    printf("[1] RB 0x77 — read with mode=0x02 and mode=0x04...\n");
-    {
-        int mode;
-        for (mode = 2; mode <= 4; mode += 2) {
-            UCHAR cdb[10] = {0x3C, (UCHAR)mode, 0x77, 0,0,0, 0,0, 0x40, 0};
-            UCHAR buf[64]={0}; UCHAR s[SENSE_SIZE]={0}; int st=0;
-            int rc = send_scsi(g_hDrive, cdb, 10, buf, 64, SCSI_IOCTL_DATA_IN, s, &st);
-            if (!rc && !st) {
-                int allz=1, j; for(j=0;j<64;j++) if(buf[j]) allz=0;
-                printf("    mode=0x%02X: OK — %02X %02X %02X %02X | %02X %02X %02X %02X | %s\n",
-                       mode, buf[0],buf[1],buf[2],buf[3],buf[4],buf[5],buf[6],buf[7],
-                       (buf[0]==0xAA&&buf[1]==0x0B&&buf[2]==0xE0&&buf[3]==0xFF)?"LibreDrive ACTIVE!":
-                       allz?"all-zero":"non-zero (see above)");
-                if (!allz) {
-                    int k;
-                    printf("    Full 64 bytes:\n    ");
-                    for(k=0;k<64;k++){printf("%02X ",buf[k]);if((k&15)==15)printf("\n    ");}
-                    printf("\n");
-                }
-            } else {
-                printf("    mode=0x%02X: FAIL SK=%02X ASC=%02X\n", mode, s[2]&0x0F, s[12]);
-            }
-        }
-    }
-
-    /* Step 2: read diag state register to see if loaded/checked/result changed */
-    printf("\n[2] Diag state @ 0x0d3c (loaded/checked/result flags)...\n");
-    {
-        UCHAR sbuf[4]={0};
-        if (!diag_read(0x92, 0x0d3c, sbuf, 4))
-            printf("    State: %02X %02X %02X %02X  (loaded=%d checked=%d result=%d)\n",
-                   sbuf[0],sbuf[1],sbuf[2],sbuf[3],
-                   sbuf[0]&1,(sbuf[0]>>1)&1,(sbuf[0]>>2)&1);
-        else
-            printf("    Diag read FAILED.\n");
-    }
-
-    /* Step 3: re-run WB commands one at a time, reading RB 0x77 after each to find which one changes state */
-    printf("\n[3] Isolating which WB command changed RB 0x77 (send each, then read RB 0x77)...\n");
-    {
-        static const UCHAR wb_ids[] = {0xE6, 0xEB, 0xEC};
-        int wi;
-        for (wi = 0; wi < 3; wi++) {
-            UCHAR bid = wb_ids[wi];
-            /* Send WB */
-            UCHAR wbuf[64]={0};
-            UCHAR wcdb[10] = {0x3B, 0x02, bid, 0,0,0, 0,0, 0x40, 0};
-            UCHAR wsense[SENSE_SIZE]={0}; int wst=0;
-            int wrc = send_scsi(g_hDrive, wcdb, 10, wbuf, 64, SCSI_IOCTL_DATA_OUT, wsense, &wst);
-            printf("    WB 0x%02X: %s (SK=%02X ASC=%02X) → ", bid,
-                   (!wrc&&!wst)?"OK":"FAIL", wsense[2]&0x0F, wsense[12]);
-            /* Immediately read RB 0x77 */
-            UCHAR cdb77[10]={0x3C,0x02,0x77,0,0,0,0,0,0x40,0};
-            UCHAR buf77[64]={0}; UCHAR s77[SENSE_SIZE]={0}; int st77=0;
-            int rc77=send_scsi(g_hDrive,cdb77,10,buf77,64,SCSI_IOCTL_DATA_IN,s77,&st77);
-            if(!rc77&&!st77)
-                printf("RB 0x77 = %02X %02X %02X %02X (%s)\n",
-                       buf77[0],buf77[1],buf77[2],buf77[3],
-                       (buf77[0]==0xAA&&buf77[1]==0x0B&&buf77[2]==0xE0&&buf77[3]==0xFF)?
-                       "ACTIVE!":"not active");
-            else
-                printf("RB 0x77 FAIL SK=%02X ASC=%02X\n",s77[2]&0x0F,s77[12]);
-        }
-    }
-
-    /* Step 4: try RB 0xA5 with addr=0,4,0 (Encryption=4, State=0=OFF) now that hook may be partial */
-    printf("\n[4] RB 0xA5 addr=0,04,00 (Encryption=4 State=OFF=0) — retry after WB state change...\n");
-    {
-        UCHAR cdb[10]={0x3C,0x02,0xA5, 0,4,0, 0,0,0x40,0};
-        UCHAR buf[64]={0}; UCHAR s[SENSE_SIZE]={0}; int st=0;
-        int rc=send_scsi(g_hDrive,cdb,10,buf,64,SCSI_IOCTL_DATA_IN,s,&st);
-        if(!rc&&!st){
-            int allz=1,j;for(j=0;j<64;j++)if(buf[j])allz=0;
-            printf("    OK! Response: %02X%02X%02X%02X %02X%02X%02X%02X (%s)\n",
-                   buf[0],buf[1],buf[2],buf[3],buf[4],buf[5],buf[6],buf[7],
-                   allz?"all-zero (validate_set_reply would PASS)":"non-zero");
-        } else {
-            printf("    FAIL SK=%02X ASC=%02X\n",s[2]&0x0F,s[12]);
-        }
-    }
-
-    /* Step 5: also try broader addr sweep now — single byte values 0x00..0xFF in addr[0] only */
-    printf("\n[5] Wide addr[0] sweep of RB 0xA5 (addr[2]=0 addr[1]=0 addr[0]=0x00..0xFF)...\n");
-    printf("    Showing only OK results and SK!=03/51 failures:\n");
-    {
-        int a;
-        for (a = 0; a <= 0xFF; a++) {
-            UCHAR cdb[10]={0x3C,0x02,0xA5, 0,0,(UCHAR)a, 0,0,0x40,0};
-            UCHAR buf[64]={0}; UCHAR s[SENSE_SIZE]={0}; int st=0;
-            int rc=send_scsi(g_hDrive,cdb,10,buf,64,SCSI_IOCTL_DATA_IN,s,&st);
-            if(!rc&&!st){
-                int allz=1,j;for(j=0;j<64;j++)if(buf[j])allz=0;
-                printf("    a0=0x%02X: OK %02X%02X%02X%02X%s\n",a,
-                       buf[0],buf[1],buf[2],buf[3],allz?" (all-zero)":" NON-ZERO!");
-            } else if(!((s[2]&0x0F)==3&&s[12]==0x51)){
-                /* print unexpected failures */
-                printf("    a0=0x%02X: FAIL SK=%02X ASC=%02X (unexpected)\n",a,s[2]&0x0F,s[12]);
-            }
-        }
-    }
-
-    /* Step 6: final RB 0x77 and diag state */
-    printf("\n[6] Final state check...\n");
-    {
-        UCHAR cdb77[10]={0x3C,0x02,0x77,0,0,0,0,0,0x40,0};
-        UCHAR buf77[64]={0}; UCHAR s77[SENSE_SIZE]={0}; int st77=0;
-        int rc77=send_scsi(g_hDrive,cdb77,10,buf77,64,SCSI_IOCTL_DATA_IN,s77,&st77);
-        if(!rc77&&!st77)
-            printf("    RB 0x77 = %02X %02X %02X %02X (%s)\n",
-                   buf77[0],buf77[1],buf77[2],buf77[3],
-                   (buf77[0]==0xAA&&buf77[1]==0x0B&&buf77[2]==0xE0&&buf77[3]==0xFF)?
-                   "LibreDrive ACTIVE!":"not active");
-        else
-            printf("    RB 0x77: FAIL SK=%02X ASC=%02X\n",s77[2]&0x0F,s77[12]);
-
-        UCHAR sbuf[4]={0};
-        if(!diag_read(0x92,0x0d3c,sbuf,4))
-            printf("    Diag state: %02X %02X %02X %02X  (loaded=%d checked=%d result=%d)\n",
-                   sbuf[0],sbuf[1],sbuf[2],sbuf[3],
-                   sbuf[0]&1,(sbuf[0]>>1)&1,(sbuf[0]>>2)&1);
-    }
-    printf("\nDone.\n\n");
-    return 0;
-}
-
-/* =========================================================
    Reads and decodes READ BUFFER 0xB0 - the RS8801
    capability/LibreDrive data buffer discovered by
    capturing MakeMKV's SCSI traffic via Wireshark.
@@ -10015,8 +9774,6 @@ static void print_help(void)
     printf("                  --key N  start address (hex); useful for LibreDrive state inspection\n");
     printf("  %slivedump%s      Stream live H8S/2600 on-chip RAM via READ BUFFER\n", HC_CMD, HC_RESET);
     printf("                  --file <out.bin>  output filename (default: livedump_<kernID>.bin)\n");
-    printf("  %srbprobe%s       Probe READ BUFFER IDs and report accessible windows\n", HC_CMD, HC_RESET);
-    printf("  %ssetprobe%s      Probe SET commands for accessible drive state registers\n", HC_CMD, HC_RESET);
     printf("  %se5test%s        Test Engineering Mode flag (READ BUFFER 0xE5)\n", HC_CMD, HC_RESET);
     printf("  %skernellimbo%s   Enter kernel limbo mode via Engineering Mode sequence\n", HC_CMD, HC_RESET);
     printf("  %skernelmode%s    Enter/exit kernel mode (alias sequence)\n", HC_CMD, HC_RESET);
@@ -12328,8 +12085,6 @@ int main(int argc, char *argv[])
     else if (strcmp(cmd, "ripuhd")     == 0) ret = cmd_ripuhd();
     else if (strcmp(cmd, "ripbd")      == 0) ret = cmd_ripbd();
     else if (strcmp(cmd, "diagdump")   == 0) ret = cmd_diagdump();
-    else if (strcmp(cmd, "rbprobe")    == 0) ret = cmd_rbprobe();
-    else if (strcmp(cmd, "setprobe")   == 0) ret = cmd_setprobe();
     else if (strcmp(cmd, "probeb0")     == 0) ret = cmd_probeb0();
     else if (strcmp(cmd, "livedump")    == 0) ret = cmd_livedump();
     else if (strcmp(cmd, "modelcheck")  == 0) ret = cmd_modelcheck();

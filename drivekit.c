@@ -5062,6 +5062,23 @@ fw106_logselect:
                 3C 02 77 12 02 00 00 00 04 00 00 00 (transaction #51) ->
                 AA 0B E0 FF.
 
+       ---- Already-active path (added 2026-12-21, confirmed from a real
+       MakeMKV capture against a drive already activated by a prior run) ----
+       The unlock knock (step 1) and RB 0xB0 post-unlock verify still run
+       unconditionally. Right after, RB 0x93 @ 0x3C4EEC is read -- cold, it
+       comes back garbage; already active, it comes back "MMkv" (4D 4D 6B 76)
+       on BOTH of two back-to-back reads. When that happens, MakeMKV skips
+       steps 2 and 3 above (stage-1 LOG SELECT, WB 0x93 trigger) entirely,
+       but still unconditionally resends step 4 (stage-2 LOG SELECT), and
+       verifies at RB 0x77 @ 0x120100 instead of 0x120200. This replaces an
+       earlier, ungrounded pre-sequence blind RB 0x77 @ 0x120200 "skip if
+       active" check that had no basis in any real capture and was
+       structurally identical to the blind reads already proven to hang
+       this platform twice elsewhere in this function (see the
+       "Already-active RB 0x77 shortcuts" comment above) -- a fresh cold
+       capture confirmed MakeMKV sends zero RB 0x77 reads before LOG SELECT
+       on a genuine cold run, so that check was never real to begin with.
+
        SET CD SPEED and READ DISC STRUCTURE appear in the real capture
        around this sequence but are generic housekeeping (confirmed
        earlier this session, boilerplate MMC calls any disc app sends) --
@@ -5149,26 +5166,18 @@ fw106_logselect:
         }
     }
 
-    /* ---- Skip straight to success if already active ----
-       Added 2026-12-19: repeated unlock + two-stage LOG SELECT runs in a
-       single session (e.g. re-running libredrive_activate() without a
-       power cycle in between, as happened a lot during development) were
-       observed to leave the drive in a bad state -- UHD discs stopped
-       loading / produced read errors on real hardware, and a power cycle
-       did NOT clear it (only a full firmware reflash did). We don't know
-       exactly which part of the cold-unlock sequence causes this, but the
-       safe fix is simple: don't re-send it at all if the drive is already
-       active. Cheap check, same marker/offset as the real verify below. */
-    {
-        UCHAR already_buf[4] = {0};
-        UCHAR already_sense[SENSE_SIZE] = {0};
-        rb_data(0x77, 0x120200, already_buf, 4, already_sense);
-        if (already_buf[0]==0xAA && already_buf[1]==0x0B &&
-            already_buf[2]==0xE0 && already_buf[3]==0xFF) {
-            printf("[LD] RB 0x77 @ 0x120200 already AA 0B E0 FF -- LibreDrive already active, skipping unlock/LOG SELECT.\n\n");
-            return 0;
-        }
-    }
+    /* Removed 2026-12-21: the old pre-sequence "skip straight to success"
+       check here did a blind RB 0x77 @ 0x120200 read with zero precursor --
+       structurally identical to the two blind RB 0x77 reads already proven
+       to hang this exact platform (0x8D31) at offsets 0x120100 and 0, which
+       is why those were restricted to confirmed-safe platforms only (see
+       the "Already-active RB 0x77 shortcuts" comment above). This one was
+       never given that same restriction, and a fresh MakeMKV capture
+       confirms it isn't grounded in anything real anyway: a genuine cold
+       run shows ZERO RB 0x77 reads anywhere before LOG SELECT runs. The
+       real already-active check -- and what MakeMKV itself actually does --
+       is the RB 0x93 check below, captured directly from a real MakeMKV
+       run against an already-active drive. */
 
     printf("[LD] Activating via cold unlock + two-stage LOG SELECT...\n");
     fflush(stdout);
@@ -5220,78 +5229,101 @@ fw106_logselect:
                    b0_buf[0], b0_buf[1], b0_buf[2], b0_buf[3]);
         }
 
-        /* RB 0x93 @ 0x3C4EEC, 4 bytes -- a status/signature slot. Real
-           capture reads garbage here (CC C4 EC CC) before the trigger
-           below; after the trigger it reads back "MMkv" (4D 4D 6B 76),
-           confirming the loaded microcode identified itself. Diagnostic
-           only, sent for fidelity/comparison. */
+        /* ---- Real already-active check: RB 0x93 @ 0x3C4EEC ----
+           Confirmed 2026-12-21 from a real MakeMKV capture against an
+           already-active drive (same platform): a cold/inactive drive
+           reads garbage here (e.g. 9C C4 C4 CC); an already-active drive
+           reads "MMkv" (4D 4D 6B 76) on BOTH of two back-to-back reads at
+           this same offset. When that happens, MakeMKV does NOT resend
+           stage-1 LOG SELECT or the WB 0x93 trigger at all -- it skips
+           straight to the shared "stage-2 half" below (RB 0xF4 onward),
+           still resends stage-2 LOG SELECT unconditionally, and verifies
+           at RB 0x77 @ 0x120100 (not 0x120200 -- that offset is specific
+           to the full first-time activation's verify, confirmed
+           separately below). This replaces the old pre-sequence blind
+           RB 0x77 shortcut removed above -- this check is what the real
+           tool actually does, confirmed byte-for-byte from capture. */
+        int ld_already_active = 0;
         {
             UCHAR s93_buf[4] = {0};
             UCHAR s93_sense[SENSE_SIZE] = {0};
             rb_data(0x93, 0x3C4EEC, s93_buf, 4, s93_sense);
             printf("[LD]   RD_BUF 0x93 @ 0x3C4EEC (pre-trigger): %02X %02X %02X %02X\n",
                    s93_buf[0], s93_buf[1], s93_buf[2], s93_buf[3]);
+            if (s93_buf[0]==0x4D && s93_buf[1]==0x4D &&
+                s93_buf[2]==0x6B && s93_buf[3]==0x76) {
+                rb_data(0x93, 0x3C4EEC, s93_buf, 4, s93_sense);
+                printf("[LD]   RD_BUF 0x93 @ 0x3C4EEC (confirm): %02X %02X %02X %02X\n",
+                       s93_buf[0], s93_buf[1], s93_buf[2], s93_buf[3]);
+                if (s93_buf[0]==0x4D && s93_buf[1]==0x4D &&
+                    s93_buf[2]==0x6B && s93_buf[3]==0x76) {
+                    ld_already_active = 1;
+                    printf("[LD]   \"MMkv\" on both reads -- already active, skipping stage-1/trigger.\n");
+                }
+            }
         }
 
-        /* INQUIRY + RB 0xF1 re-probe -- generic housekeeping the real
-           capture does here, included for fidelity. */
-        {
-            UCHAR inq_cdb[6] = {0x12,0x00,0x00,0x00,0x60,0x00};
-            UCHAR inq_buf[96] = {0};
-            UCHAR inq_sense[SENSE_SIZE] = {0};
-            int   inq_st = 0;
-            send_scsi(g_hDrive, inq_cdb, 6, inq_buf, 96,
-                      SCSI_IOCTL_DATA_IN, inq_sense, &inq_st);
+        if (!ld_already_active) {
+            /* INQUIRY + RB 0xF1 re-probe -- generic housekeeping the real
+               capture does here, included for fidelity. */
+            {
+                UCHAR inq_cdb[6] = {0x12,0x00,0x00,0x00,0x60,0x00};
+                UCHAR inq_buf[96] = {0};
+                UCHAR inq_sense[SENSE_SIZE] = {0};
+                int   inq_st = 0;
+                send_scsi(g_hDrive, inq_cdb, 6, inq_buf, 96,
+                          SCSI_IOCTL_DATA_IN, inq_sense, &inq_st);
 
-            UCHAR f1_buf[48] = {0};
-            UCHAR f1_sense[SENSE_SIZE] = {0};
-            rb_data(0xF1, 0x000000, f1_buf, 48, f1_sense);
-        }
+                UCHAR f1_buf[48] = {0};
+                UCHAR f1_sense[SENSE_SIZE] = {0};
+                rb_data(0xF1, 0x000000, f1_buf, 48, f1_sense);
+            }
 
-        /* LOG SELECT stage-1: ld_ls1_blob (logsel_xd07u_1_06 or _1_05
-           depending on live firmware revision, picked above), 1280 bytes */
-        UCHAR ls1_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
-        UCHAR ls1_sense[SENSE_SIZE] = {0};
-        int   ls1_st = 0;
-        send_scsi(g_hDrive, ls1_cdb, 12,
-                  (UCHAR *)ld_ls1_blob, (DWORD)ld_ls1_len,
-                  SCSI_IOCTL_DATA_OUT, ls1_sense, &ls1_st);
-        printf("[LD]   LOG SELECT stage-1 (1280B): %s\n", ls1_st == 0 ? "GOOD" : "FAIL");
+            /* LOG SELECT stage-1: ld_ls1_blob (logsel_xd07u_1_06 or _1_05
+               depending on live firmware revision, picked above), 1280 bytes */
+            UCHAR ls1_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
+            UCHAR ls1_sense[SENSE_SIZE] = {0};
+            int   ls1_st = 0;
+            send_scsi(g_hDrive, ls1_cdb, 12,
+                      (UCHAR *)ld_ls1_blob, (DWORD)ld_ls1_len,
+                      SCSI_IOCTL_DATA_OUT, ls1_sense, &ls1_st);
+            printf("[LD]   LOG SELECT stage-1 (1280B): %s\n", ls1_st == 0 ? "GOOD" : "FAIL");
 
-        /* WRITE BUFFER 0x93 @ 0x00AA82, 4-byte trigger = address 0x00A103E4
-           where stage-2 (ld_ls2_blob) will be loaded. Confirmed identical
-           trigger address for both 1.06 and 1.05 (verified directly from
-           the 1.05 capture's own WRITE BUFFER 0x93 transaction). */
-        UCHAR trig_cdb[12] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
-        UCHAR trig_payload[4] = {0x00,0xA1,0x03,0xE4};
-        UCHAR trig_sense[SENSE_SIZE] = {0};
-        int   trig_st = 0;
-        send_scsi(g_hDrive, trig_cdb, 12, trig_payload, 4,
-                  SCSI_IOCTL_DATA_OUT, trig_sense, &trig_st);
-        printf("[LD]   WRITE BUFFER 0x93 @ 0x00AA82 (trigger): %s\n",
-               trig_st == 0 ? "GOOD" : "FAIL");
+            /* WRITE BUFFER 0x93 @ 0x00AA82, 4-byte trigger = address 0x00A103E4
+               where stage-2 (ld_ls2_blob) will be loaded. Confirmed identical
+               trigger address for both 1.06 and 1.05 (verified directly from
+               the 1.05 capture's own WRITE BUFFER 0x93 transaction). */
+            UCHAR trig_cdb[12] = {0x3B,0x02,0x93,0x00,0xAA,0x82,0x00,0x00,0x04,0x00,0x00,0x00};
+            UCHAR trig_payload[4] = {0x00,0xA1,0x03,0xE4};
+            UCHAR trig_sense[SENSE_SIZE] = {0};
+            int   trig_st = 0;
+            send_scsi(g_hDrive, trig_cdb, 12, trig_payload, 4,
+                      SCSI_IOCTL_DATA_OUT, trig_sense, &trig_st);
+            printf("[LD]   WRITE BUFFER 0x93 @ 0x00AA82 (trigger): %s\n",
+                   trig_st == 0 ? "GOOD" : "FAIL");
 
-        /* RB 0xE3 @ 0x000000, 32 bytes -- post-trigger status/signature
-           read. Real capture's payload contains "MMkv" and "LbDr" ASCII
-           (MakeMKV / LibreDrive), confirming the engine identified itself
-           right after the trigger. Not previously implemented at all. */
-        {
-            UCHAR e3_buf[32] = {0};
-            UCHAR e3_sense[SENSE_SIZE] = {0};
-            rb_data(0xE3, 0x000000, e3_buf, 32, e3_sense);
-            printf("[LD]   RD_BUF 0xE3 @ 0x000000: %02X %02X %02X %02X ... \"%.4s\"\n",
-                   e3_buf[0], e3_buf[1], e3_buf[2], e3_buf[3], &e3_buf[12]);
-        }
+            /* RB 0xE3 @ 0x000000, 32 bytes -- post-trigger status/signature
+               read. Real capture's payload contains "MMkv" and "LbDr" ASCII
+               (MakeMKV / LibreDrive), confirming the engine identified itself
+               right after the trigger. Not previously implemented at all. */
+            {
+                UCHAR e3_buf[32] = {0};
+                UCHAR e3_sense[SENSE_SIZE] = {0};
+                rb_data(0xE3, 0x000000, e3_buf, 32, e3_sense);
+                printf("[LD]   RD_BUF 0xE3 @ 0x000000: %02X %02X %02X %02X ... \"%.4s\"\n",
+                       e3_buf[0], e3_buf[1], e3_buf[2], e3_buf[3], &e3_buf[12]);
+            }
 
-        /* RB 0x93 @ 0x3C4EEC again, x2 -- real capture reads "MMkv" here
-           now that the trigger has landed. */
-        {
-            UCHAR s93b_buf[4] = {0};
-            UCHAR s93b_sense[SENSE_SIZE] = {0};
-            rb_data(0x93, 0x3C4EEC, s93b_buf, 4, s93b_sense);
-            rb_data(0x93, 0x3C4EEC, s93b_buf, 4, s93b_sense);
-            printf("[LD]   RD_BUF 0x93 @ 0x3C4EEC (post-trigger): %02X %02X %02X %02X \"%.4s\"\n",
-                   s93b_buf[0], s93b_buf[1], s93b_buf[2], s93b_buf[3], s93b_buf);
+            /* RB 0x93 @ 0x3C4EEC again, x2 -- real capture reads "MMkv" here
+               now that the trigger has landed. */
+            {
+                UCHAR s93b_buf[4] = {0};
+                UCHAR s93b_sense[SENSE_SIZE] = {0};
+                rb_data(0x93, 0x3C4EEC, s93b_buf, 4, s93b_sense);
+                rb_data(0x93, 0x3C4EEC, s93b_buf, 4, s93b_sense);
+                printf("[LD]   RD_BUF 0x93 @ 0x3C4EEC (post-trigger): %02X %02X %02X %02X \"%.4s\"\n",
+                       s93b_buf[0], s93b_buf[1], s93b_buf[2], s93b_buf[3], s93b_buf);
+            }
         }
 
         /* RB 0xF4 @ 0x000000, 256 bytes -- speed/pure-read status, generic
@@ -5345,17 +5377,23 @@ fw106_logselect:
                   SCSI_IOCTL_DATA_OUT, ls2_sense, &ls2_st);
         printf("[LD]   LOG SELECT stage-2 (1840B): %s\n", ls2_st == 0 ? "GOOD" : "FAIL");
 
-        /* RB 0x77 @ 0x120200 -- NOTE: different offset than the warm-path
-           check above (0x120100). Both are real, confirmed from separate
-           captures. */
-        memset(buf77, 0, 4);
-        rb_data(0x77, 0x120200, buf77, 4, s77);
-        printf("[LD]   RB 0x77 @ 0x120200: %02X %02X %02X %02X\n",
-               buf77[0], buf77[1], buf77[2], buf77[3]);
-        if (buf77[0]==0xAA && buf77[1]==0x0B &&
-            buf77[2]==0xE0 && buf77[3]==0xFF) {
-            printf("[LD] LibreDrive ACTIVE (AA 0B E0 FF) -- cold unlock path\n\n");
-            return 0;
+        /* RB 0x77 verify -- offset depends on which path was taken, both
+           confirmed from separate real captures: 0x120200 after a full
+           first-time stage-1+trigger+stage-2 activation; 0x120100 after
+           an already-active run that skipped stage-1+trigger and only
+           resent stage-2 (see ld_already_active above). */
+        {
+            DWORD verify_off = ld_already_active ? 0x120100 : 0x120200;
+            memset(buf77, 0, 4);
+            rb_data(0x77, verify_off, buf77, 4, s77);
+            printf("[LD]   RB 0x77 @ 0x%06lX: %02X %02X %02X %02X\n",
+                   (unsigned long)verify_off, buf77[0], buf77[1], buf77[2], buf77[3]);
+            if (buf77[0]==0xAA && buf77[1]==0x0B &&
+                buf77[2]==0xE0 && buf77[3]==0xFF) {
+                printf("[LD] LibreDrive ACTIVE (AA 0B E0 FF) -- %s path\n\n",
+                       ld_already_active ? "already-active resend" : "cold unlock");
+                return 0;
+            }
         }
     }
 

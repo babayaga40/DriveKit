@@ -83,8 +83,18 @@ The **pre-cutoff** MODE SELECT + WB activation path (see the milestones above) i
 What **is** still a real, confirmed risk:
 
 - **Unverified platforms are refused, not guessed at.** The WB handler-patch write is sent unconditionally regardless of whether MODE SELECT's blob was correct for the platform (MODE SELECT's SCSI status can't tell the difference — see milestones above). Earlier in this project's history, sending this WB write under the wrong conditions caused a real drive's LED to cut out and the drive to go completely unresponsive until a power cycle (recovered cleanly, no permanent damage, but a real hang). DriveKit now refuses outright for any platform/kernelID combination it doesn't have a captured blob for, rather than falling back to a guess — if you hit this refusal, the fix is a real MakeMKV capture of that platform's own MODE SELECT blob, not `--force`.
-- **The post-cutoff knock + LOG SELECT path** is a separate, older code path not touched or re-verified by this session's work; treat it with the same caution as before until it gets the same level of real-capture scrutiny the pre-cutoff path has now had.
+- **The post-cutoff knock + LOG SELECT path** now has a second confirmed firmware revision (see table below) and was re-verified end-to-end on real hardware in December 2026 (flash via `--safe`, activation, UHD rip, confirmed playback) — but it's gated on an explicit confirmed-revision list, not a generic "this platform works" assumption; an unconfirmed firmware revision on an otherwise-recognized platform still refuses rather than guessing.
 - As with any tool talking to the drive at the raw SCSI level: keep a firmware backup handy, and if a drive ever goes unresponsive, a power cycle has so far been sufficient to recover it in every case observed — but that isn't a guarantee for untested hardware.
+
+**Drives with a real, hardware-confirmed activation sequence** (from `drivekit ripuhd --drives` — this is the authoritative list; anything not here is refused outright, no generic fallback):
+
+| Platform | Kernel | Model | Path | Confirmed firmware |
+|---|---|---|---|---|
+| `0x8B30` | `ID69` | PIONEER BDR-XS06 (XD06U) | pre-cutoff | 1.11 |
+| `0x8801` | `ID58` | PIONEER BDR-211 (211M) | pre-cutoff | 1.53 |
+| `0x8D31` | `ID05` | PIONEER BDR-BDS7 (XD07U) | pre-cutoff | (any — no firmware gate, known gap) |
+| `0x8D31` | `ID69` | PIONEER BDR-BDS7 (XD07U) | pre-cutoff | 1.04 |
+| `0x8D31` | `ID69` | PIONEER BDR-BDS7 (XD07U) | post-cutoff | 1.06, 1.05 (requires exact platform+fw-revision match) |
 
 ---
 
@@ -466,6 +476,7 @@ Offline PCAP commands take a capture filename instead of a drive letter.
 | `--key 0x6123789A` | Override unlock key |
 | `--bufid 0xF4` | Buffer ID for rawdump |
 | `--patch` | Apply generation marker patch (`decryptkernel`) |
+| `--safe` | `flash`: derive key+model live from `READ BUFFER 0xB0` (and from the target file for a post→pre downgrade) instead of the static key table; ~30-40s slower, prints a crosscheck against the table value |
 | `--keydb <path>` | Path to `keydb.cfg` for UHD/Blu-ray ripping (auto-discovered in cwd if omitted) |
 | `--out <file>` | Output ISO path for `ripuhd`/`ripbd` (default: `output.iso`); with `--stream`, output `.m2ts` path (default: derived from the disc's own playlist/stream filename) |
 | `--stream` | **Recommended** for `ripuhd`/`ripbd`: rip just the main feature instead of the whole disc as an ISO — same decryption, a fraction of the data, much faster. For `ripbd`, the main feature is resolved from the disc's own `BDMV/PLAYLIST` (the playlist with the longest total duration), ripping every clip it references in order, rather than guessing the largest single file under `BDMV/STREAM` |
@@ -567,6 +578,8 @@ Uses drive identification, `READ BUFFER 0xB0` behavior, and target firmware date
 
 Model string auto-detected from `READ BUFFER 0xA0` / `g_mdl_map` table.
 Unlock/commit keys are selected for the detected drive and protocol. For the verified SAT 8D31 / ID05 downgrade, the on-wire key is `B1 27 8A FF` (`0xFF8A27B1` as a LE DWORD).
+
+**`--safe`**: instead of trusting the static key/model tables, reads the drive identifier and key live — from `READ BUFFER 0xB0` for the source/current firmware (used for the unlock key, and for the commit key on every path except a post→pre downgrade), or from the target `--file2` for a post→pre downgrade's commit key (since that firmware isn't running yet, so nothing live reflects it — the file is decrypted and scanned the same way `scankey` does offline). Either way, a crosscheck is printed against what the static table would have given, so a mismatch is visible even on a drive the tables already cover correctly. Costs roughly 30-40 seconds for the live 0xB0 scan. Confirmed on real hardware: downgraded a BDR-XD07U (SAT 8D31/ID69) from fw 1.06 to 1.05 with `--safe`.
 
 ### flash_legacy command
 

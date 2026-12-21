@@ -629,8 +629,14 @@ Read-only: lists folders and reads files only far enough to preview their header
 ### flash command (recommended)
 
 ```
-drivekit flash E --file kernel.bin --file2 normal.bin
+drivekit flash E --file kernel.bin --file2 normal.bin [--key 0xKEY]
 ```
+
+- `--file kernel.bin --file2 normal.bin` — the two firmware files to flash (required)
+- `--key 0xKEY` — override the unlock/commit key instead of using the internal key table
+- `--nounlock` — skip the unlock step (drive is already in kernel mode)
+- `--patch` — patch the kernel generation marker, for a post-cutoff → pre-cutoff downgrade
+- `--safe` — derive the key/model live from `0xB0` instead of the static table (see below)
 
 Uses drive identification, `READ BUFFER 0xB0` behavior, and target firmware date to select a crossflash sequence (subject to firmware/platform compatibility checks):
 - **Post-cutoff target firmware** (`target_is_postcut=1`) → new layout (normal prefix → flat 4-xfer kernel → full normal → commit). Covers PRE→POST upgrade and POST→POST same-era flash.

@@ -962,6 +962,73 @@ static int cmd_setpureread(const char *modeArg)
     return 0;
 }
 
+/* Platform+kernelID+firmware combinations libredrive_activate() has a real,
+   hardware-confirmed activation sequence for. This is a *capability* check
+   only ("does DriveKit know how to activate this drive"), not a live-state
+   probe -- there is no buffer read that reports whether LibreDrive is
+   currently active on a drive, so "Enabled" here means the same thing
+   MakeMKV's own drive list means: this platform/kernelID/firmware is on
+   the known-compatible list. Firmware revisions are deliberately pooled
+   across generation (pre-cutoff MODE SELECT vs post-cutoff knock+LOG
+   SELECT) for 0x8D31/ID69 since the two generations' confirmed revisions
+   never overlap (1.04 vs 1.06/1.05) -- no need to also determine
+   pre/post-cutoff generation here just to tell them apart.
+   Kept hand-in-sync with print_supported_drives() and the real gates in
+   libredrive_activate() (is_id05/is_8b30_69/is_8801_58/is_8d31_69,
+   fw_8b30_69[]/fw_8801_58[]/fw_8d31_69[], fw_8d31_69_logselect[]) --
+   update all of these together when a new drive/firmware is confirmed. */
+static const char *ld_fw_8b30_69[] = { "1.11" };
+static const char *ld_fw_8801_58[] = { "1.53" };
+static const char *ld_fw_8d31_69[] = { "1.04", "1.06", "1.05" };
+static const struct {
+    WORD         drive_id;
+    const char  *kernel_id;
+    const char  *model;
+    const char **fw_list;   /* NULL = no firmware gate (known gap, see --drives) */
+    size_t       fw_count;
+} ld_support_rows[] = {
+    { 0x8B30, "ID69", "PIONEER BDR-XS06 (XD06U)", ld_fw_8b30_69, 1 },
+    { 0x8801, "ID58", "PIONEER BDR-211  (211M)",  ld_fw_8801_58, 1 },
+    { 0x8D31, "ID05", "PIONEER BDR-BDS7 (XD07U)", NULL,          0 },
+    { 0x8D31, "ID69", "PIONEER BDR-BDS7 (XD07U)", ld_fw_8d31_69, 3 },
+};
+
+/* Returns 1 = supported, 0 = not (yet) confirmed supported, -1 = unknown
+   (platform/kernelID matched a row that gates on firmware, but the live
+   firmware revision couldn't be read). model_out may be NULL; when non-NULL
+   and the result is 1, it's set to the matching row's model string.
+   platform_matched_out may be NULL; when non-NULL, it's set to 1 if
+   driveID+kernelID matched some row at all (even if the firmware didn't),
+   0 if the platform/kernelID itself isn't in the table -- lets the caller
+   distinguish "this exact drive, wrong/unconfirmed firmware" from "this
+   drive isn't on the list at all" for a less overconfident "not supported"
+   message (a drive not yet on the list may well still be activatable --
+   we just don't have a confirmed sequence for it, not proof it can't). */
+static int libredrive_supported(WORD driveID, const char *kernelID,
+                                 const char *fwRev, const char **model_out,
+                                 int *platform_matched_out) {
+    size_t i, j;
+    if (platform_matched_out) *platform_matched_out = 0;
+    for (i = 0; i < sizeof(ld_support_rows)/sizeof(ld_support_rows[0]); i++) {
+        if (driveID != ld_support_rows[i].drive_id) continue;
+        if (strncmp(kernelID, ld_support_rows[i].kernel_id, 4) != 0) continue;
+        if (platform_matched_out) *platform_matched_out = 1;
+        if (ld_support_rows[i].fw_list == NULL) {
+            if (model_out) *model_out = ld_support_rows[i].model;
+            return 1;
+        }
+        if (!fwRev || !fwRev[0]) return -1;
+        for (j = 0; j < ld_support_rows[i].fw_count; j++) {
+            if (strcmp(fwRev, ld_support_rows[i].fw_list[j]) == 0) {
+                if (model_out) *model_out = ld_support_rows[i].model;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
 /* =========================================================
    COMMAND: inquiry
    ========================================================= */
@@ -996,6 +1063,58 @@ static int cmd_inquiry(void)
     printf("  Type     : %s\n",
            (buf[0]&0x1F)==0x05 ? "CD/DVD/BD optical" : "other");
     printf("  Removable: %s\n", (buf[1]&0x80)?"Yes":"No");
+
+    /* LibreDrive Enabled: a capability check against DriveKit's own confirmed
+       activation-sequence table (see libredrive_supported()), NOT a live probe
+       of the drive's actual activation state -- there is no buffer read that
+       reports that; same thing MakeMKV's drive list means by it. Read RB 0xF1
+       for platform ID + kernel ID (read-only, no activation risk). */
+    {
+        WORD        platID = g_driveID;
+        char        kernID[5];
+        const char *model = NULL;
+        int         platform_matched = 0;
+        int         supported;
+        strncpy(kernID, g_kernelID, 4); kernID[4] = '\0';
+
+        if (platID == 0 || !kernID[0]) {
+            UCHAR f1buf[0x30] = {0}; UCHAR f1sense[SENSE_SIZE] = {0};
+            if (rb_data(0xF1, 0, f1buf, 0x30, f1sense) == 0) {
+                char plat[16] = {0}; int k;
+                for (k = 0; k < 12 && f1buf[0x10+k] >= 0x20 && f1buf[0x10+k] < 0x7F; k++)
+                    plat[k] = (char)f1buf[0x10+k];
+                for (k = 0; k < 4 && f1buf[0x18+k] >= 0x20 && f1buf[0x18+k] < 0x7F; k++)
+                    kernID[k] = (char)f1buf[0x18+k];
+                kernID[4] = '\0';
+                if (platID == 0) {
+                    const char *p = plat;
+                    while (*p && (*p < '0' || *p > '9')) p++;
+                    if (*p) platID = (WORD)strtol(p, NULL, 16);
+                }
+                if (!g_driveID) g_driveID = platID;
+                if (!g_kernelID[0]) strncpy(g_kernelID, kernID, 4);
+            }
+        }
+
+        if (platID == 0 || !kernID[0]) {
+            printf("  LibreDrive Enabled: Unknown (could not read platform/kernel ID)\n");
+        } else {
+            supported = libredrive_supported(platID, kernID, rev, &model, &platform_matched);
+            if (supported == 1) {
+                printf("  LibreDrive Enabled: Yes (%s, SAT %04X/%s @ fw %s)\n",
+                       model, (unsigned)platID, kernID, rev);
+            } else if (supported == -1) {
+                printf("  LibreDrive Enabled: Unknown (platform SAT %04X/%s matches, but firmware\n", (unsigned)platID, kernID);
+                printf("                      revision couldn't be read)\n");
+            } else if (platform_matched) {
+                printf("  LibreDrive Enabled: Possible, not yet enabled (SAT %04X/%s is a known\n", (unsigned)platID, kernID);
+                printf("                      drive, but firmware '%s' isn't confirmed yet -- see --drives)\n", rev[0] ? rev : "(unreadable)");
+            } else {
+                printf("  LibreDrive Enabled: Possible, not yet enabled (SAT %04X/%s isn't in\n", (unsigned)platID, kernID);
+                printf("                      DriveKit's confirmed-drive list yet -- see --drives)\n");
+            }
+        }
+    }
     return 0;
 }
 

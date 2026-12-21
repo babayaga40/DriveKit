@@ -96,6 +96,8 @@ What **is** still a real, confirmed risk:
 | `0x8D31` | `ID69` | PIONEER BDR-BDS7 (XD07U) | pre-cutoff | 1.04 |
 | `0x8D31` | `ID69` | PIONEER BDR-BDS7 (XD07U) | post-cutoff | 1.06, 1.05 (requires exact platform+fw-revision match) |
 
+`drivekit info` (or `inquiry`) checks the attached drive's platform/kernel ID/firmware against this same table and prints a `LibreDrive Enabled` line — `Yes` on a confirmed match, `Possible, not yet enabled` when the platform just isn't on the list (or is, but this firmware revision isn't confirmed yet), `Unknown` if the platform/kernel ID or firmware couldn't be read. This is a capability check only, the same thing MakeMKV's own drive list means by it — there's no buffer read that reports whether LibreDrive is *currently* active on a drive, so it can't tell you that, only whether DriveKit has a confirmed sequence for this exact drive.
+
 ---
 
 ## Hardware Research
@@ -485,7 +487,7 @@ Offline PCAP commands take a capture filename instead of a drive letter.
 
 | Command | Description |
 |---|---|
-| `info` / `inquiry` | Full drive information with serial decode |
+| `info` / `inquiry` | Full drive information with serial decode, plus a `LibreDrive Enabled` line (capability check against DriveKit's own confirmed-drive table — see below — not a live probe of the drive's actual activation state) |
 | **`flash`** | **Firmware flash — recommended (was `crossflash`)** |
 | `crossflash` | Alias for `flash` (kept for compatibility) |
 | `flash_legacy` | Legacy auto-detect wrapper (old `flash` command) |

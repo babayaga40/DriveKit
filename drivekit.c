@@ -985,6 +985,10 @@ static const char *ld_fw_8d31_69[] = { "1.04", "1.06", "1.05" };
    against this exact drive -- fw 1.04 only until another firmware is
    captured and byte-diffed. */
 static const char *ld_fw_8d31_05[] = { "1.04" };
+/* 0x8F01/ID43: confirmed 2026-12-23 from a friend's MakeMKV strace capture
+   against this exact drive -- fw 1.02 only until another firmware is
+   captured and byte-diffed. */
+static const char *ld_fw_8f01_43[] = { "1.02" };
 static const struct {
     WORD         drive_id;
     const char  *kernel_id;
@@ -997,6 +1001,7 @@ static const struct {
     { 0x8801, "ID58", "PIONEER BDR-211  (211M)",  ld_fw_8801_58, 1 },
     { 0x8D31, "ID05", "PIONEER BDR-BDS7 (XD07U)", ld_fw_8d31_05, 1 },
     { 0x8D31, "ID69", "PIONEER BDR-BDS7 (XD07U)", ld_fw_8d31_69, 3 },
+    { 0x8F01, "ID43", "PIONEER BDR-212T (S12U)",  ld_fw_8f01_43, 1 },
 };
 
 /* Returns 1 = supported, 0 = not (yet) confirmed supported, -1 = unknown
@@ -4802,10 +4807,19 @@ static int libredrive_activate(void) {
                    capture against this exact drive -- fw 1.04 only until another
                    firmware is captured and byte-diffed. */
                 static const char *fw_8d31_05[]  = { "1.04" };
+                /* 0x8F01/ID43: confirmed 2026-12-23 from a friend's real MakeMKV
+                   strace capture (untruncated this time -- full blob recovered).
+                   Only blob1 (the first MODE SELECT) is wired in below; the capture's
+                   second MODE SELECT (blob2, kept in drivekit_libredrive_blobs.h) is
+                   being held back until real hardware confirms blob1 alone is enough,
+                   same as the ID05 precedent -- MakeMKV sends a second MODE SELECT
+                   whether or not the drive needs it beyond the first. */
+                static const char *fw_8f01_43[]  = { "1.02" };
                 int is_id05    = (strncmp(g_kernelID, "ID05", 4) == 0);
                 int is_8b30_69 = (g_driveID == 0x8B30 && strncmp(g_kernelID, "ID69", 4) == 0);
                 int is_8801_58 = (g_driveID == 0x8801 && strncmp(g_kernelID, "ID58", 4) == 0);
                 int is_8d31_69 = (g_driveID == 0x8D31 && strncmp(g_kernelID, "ID69", 4) == 0);
+                int is_8f01_43 = (g_driveID == 0x8F01 && strncmp(g_kernelID, "ID43", 4) == 0);
                 int fw_ok_8b30_69 = fw_rev_confirmed(g_liveFwRev, fw_8b30_69,
                                                       sizeof(fw_8b30_69)/sizeof(fw_8b30_69[0]));
                 int fw_ok_8801_58 = fw_rev_confirmed(g_liveFwRev, fw_8801_58,
@@ -4814,6 +4828,8 @@ static int libredrive_activate(void) {
                                                       sizeof(fw_8d31_69)/sizeof(fw_8d31_69[0]));
                 int fw_ok_8d31_05 = fw_rev_confirmed(g_liveFwRev, fw_8d31_05,
                                                       sizeof(fw_8d31_05)/sizeof(fw_8d31_05[0]));
+                int fw_ok_8f01_43 = fw_rev_confirmed(g_liveFwRev, fw_8f01_43,
+                                                      sizeof(fw_8f01_43)/sizeof(fw_8f01_43[0]));
                 UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
                 const UCHAR *ms_blob;
                 size_t ms_blob_len;
@@ -4822,6 +4838,10 @@ static int libredrive_activate(void) {
                     ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
                     ms_blob = ms_id05_blob1; ms_blob_len = sizeof(ms_id05_blob1);
                     ms_variant_label = "ID05 blob1 (0x4E0, drive's own capture, fw 1.04)";
+                } else if (is_8f01_43 && fw_ok_8f01_43) {
+                    ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
+                    ms_blob = ms_8f01_43_blob1; ms_blob_len = sizeof(ms_8f01_43_blob1);
+                    ms_variant_label = "0x8F01/ID43 blob1 (0x4E0, drive's own capture, fw 1.02)";
                 } else if (is_8801_58 && fw_ok_8801_58) {
                     ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
                     ms_blob = ms_8801_id58_blob; ms_blob_len = sizeof(ms_8801_id58_blob);
@@ -4834,7 +4854,7 @@ static int libredrive_activate(void) {
                     ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
                     ms_blob = ms_8d31_id69_104_blob; ms_blob_len = sizeof(ms_8d31_id69_104_blob);
                     ms_variant_label = "0x8D31/ID69 @ fw 1.04 blob (0x4E0, drive's own capture)";
-                } else if (is_id05 || is_8801_58 || is_8b30_69 || is_8d31_69) {
+                } else if (is_id05 || is_8801_58 || is_8b30_69 || is_8d31_69 || is_8f01_43) {
                     printf("[LD]   Platform 0x%04X/%s matches a known platform+kernelID, but firmware\n",
                            (unsigned)g_driveID, g_kernelID);
                     printf("[LD]   '%s' hasn't been confirmed for its blob -- refusing to assume it matches.\n",
@@ -6078,6 +6098,7 @@ static void print_supported_drives(void) {
         { "0x8D31", "ID05", "PIONEER BDR-BDS7 (XD07U)", "pre-cutoff",  "1.04 (single-stage MODE SELECT, drive's own capture)" },
         { "0x8D31", "ID69", "PIONEER BDR-BDS7 (XD07U)", "pre-cutoff",  "1.04" },
         { "0x8D31", "ID69", "PIONEER BDR-BDS7 (XD07U)", "post-cutoff", "1.06, 1.05 (requires exact platform+fw-revision match)" },
+        { "0x8F01", "ID43", "PIONEER BDR-212T (S12U)",  "pre-cutoff",  "1.02 (single-stage MODE SELECT, drive's own capture)" },
     };
     size_t i;
     printf("=== Supported drives (LibreDrive activation) ===\n\n");

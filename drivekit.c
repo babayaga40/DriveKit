@@ -56,6 +56,7 @@
 #include <process.h>
 #include <stdint.h>
 #include "drivekit_pcap.h"
+#include "drivekit_tracelog.h"     /* traceanalyze/tracebrowse: offline viewer for traceprogram's dktrace_capture.log */
 #include "drivekit_disasm.h"       /* madler/zlib — compile zlib/*.c alongside drivekit.c */
 
 /* =========================================================
@@ -4810,10 +4811,13 @@ static int libredrive_activate(void) {
                 /* 0x8F01/ID43: confirmed 2026-12-23 from a friend's real MakeMKV
                    strace capture (untruncated this time -- full blob recovered).
                    Only blob1 (the first MODE SELECT) is wired in below; the capture's
-                   second MODE SELECT (blob2, kept in drivekit_libredrive_blobs.h) is
-                   being held back until real hardware confirms blob1 alone is enough,
-                   same as the ID05 precedent -- MakeMKV sends a second MODE SELECT
-                   whether or not the drive needs it beyond the first. */
+                   second MODE SELECT (blob2, kept in drivekit_libredrive_blobs.h) was
+                   held back pending real-hardware confirmation that blob1 alone is
+                   enough, same as the ID05 precedent -- MakeMKV sends a second MODE
+                   SELECT whether or not the drive needs it beyond the first.
+                   2026-12-28: confirmed on real hardware (via ripuhd --stream on
+                   Linux) -- blob1 alone activated the drive and produced a correctly
+                   decrypted UHD rip. blob2 remains unused. */
                 static const char *fw_8f01_43[]  = { "1.02" };
                 int is_id05    = (strncmp(g_kernelID, "ID05", 4) == 0);
                 int is_8b30_69 = (g_driveID == 0x8B30 && strncmp(g_kernelID, "ID69", 4) == 0);
@@ -9519,6 +9523,10 @@ static void print_help(void)
     printf("  %s--pcapbrowse%s <capture.pcapng> [--opcode <hex>]\n", HC_CMD, HC_RESET);
     printf("  %s--pcapanalyze%s <capture.pcapng> [--opcode <hex>] [--detail]\n", HC_CMD, HC_RESET);
     printf("       --help   Show capture analysis options\n\n");
+    printf("  %s--tracebrowse%s <dktrace_capture.log>  Simple REPL: list/detail/extract blocks\n", HC_CMD, HC_RESET);
+    printf("  %s--traceanalyze%s <dktrace_capture.log> [--opcode <hex>] [--detail N]\n", HC_CMD, HC_RESET);
+    printf("                  [--extract N --out <file> [--which cdb|out|in]]\n");
+    printf("       --help   Show traceprogram-log analysis options\n\n");
     printf("%sLive IOCTL capture (Windows only, no drive letter required):%s\n", HC_HDR, HC_RESET);
     printf("  %straceprogram%s <processname-or-pid> [dllpath]\n", HC_CMD, HC_RESET);
     printf("                  Injects dktrace.dll into another process (e.g. MakeMKV's\n");
@@ -9531,7 +9539,11 @@ static void print_help(void)
     printf("                  process isn't running yet -- polls for it to start (1ms\n");
     printf("                  resolution) and injects the instant it appears. Start this\n");
     printf("                  BEFORE launching MakeMKV. Default timeout 120000ms (2 min).\n");
-    printf("                  Log file: C:\\dktrace_capture.log (appended, not overwritten)\n\n");
+    printf("                  Each injected process writes its OWN log file, named\n");
+    printf("                  dktrace_<PID>_<timestamp>.log, to whichever of these is\n");
+    printf("                  writable (tried in order): dktrace.dll's own folder, Desktop,\n");
+    printf("                  %%TEMP%%, then the current directory. Review with --traceanalyze\n");
+    printf("                  or --tracebrowse below.\n\n");
     printf("%sOffline firmware analysis (no drive letter required):%s\n", HC_HDR, HC_RESET);
     printf("  %s--makeasm%s <firmware.bin> [options]  Export strict ASM and review reports\n", HC_CMD, HC_RESET);
     printf("       --out <file.asm>   Strict ASM output (default FUNCTIONS_LABELED.asm)\n");
@@ -11485,6 +11497,13 @@ int main(int argc, char *argv[])
     }
     if (!strcmp(cmd,"--pcapanalyze") || !strcmp(cmd,"pcapanalyze") || !strcmp(cmd,"--pcapbrowse"))
         return dk_pcap_command(argc,argv);
+    if (!strcmp(cmd,"--traceanalyze") || !strcmp(cmd,"--tracebrowse")) {
+        if (argc < 3 || !strcmp(argv[2],"--help") || !strcmp(argv[2],"-h")) {
+            dk_tracelog_help(); return (argc < 3) ? 2 : 0;
+        }
+        if (!strcmp(cmd,"--tracebrowse")) return dk_tracelog_browse(argv[2]);
+        return dk_tracelog_analyze(argv[2], argc, argv, 3);
+    }
     if (!strcmp(cmd,"--makeasm")) return dk_makeasm_command(argc,argv);
     if (!strcmp(cmd,"--editor")) return dk_editor_command(argc,argv);
     if (!strcmp(cmd,"disasm")) return dk_disasm_command(argc,argv);

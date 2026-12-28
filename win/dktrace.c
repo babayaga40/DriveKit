@@ -40,13 +40,19 @@
  *      /I minhook\include /Fe:dktrace.dll
  * (handled automatically by buildx64.bat)
  *
- * Output: appends to <TEMP>\dktrace_capture.log, where <TEMP> is resolved
- * at runtime via GetTempPathA() - i.e. the TARGET process's own %TEMP%
- * (e.g. makemkvcon64.exe's), not drivekit.exe's. This matters because the
- * DLL runs with the target process's own permissions, not the injector's:
- * an un-elevated target can't write to C:\ root at all, which is why an
- * earlier hardcoded "C:\dktrace_capture.log" silently produced nothing.
- * %TEMP% is always writable by whatever user account owns the process.
+ * Output: writes to "dktrace_<PID>_<timestamp>.log" - one fresh, uniquely
+ * named file per injected process rather than one shared file that grows
+ * forever across every test session. OpenLogFile() (see below) tries, in
+ * order: the DLL's own folder, the user's Desktop, %TEMP%, then the
+ * current directory - stopping at the first one that's actually writable.
+ * This matters because the DLL runs with the TARGET process's own
+ * permissions, not the injector's: an un-elevated target can't write to
+ * C:\ root (an earlier hardcoded "C:\dktrace_capture.log" silently
+ * produced nothing) or to Program Files (a natural place to put the DLL
+ * alongside the target .exe, but the same restriction applies there for
+ * a non-elevated, UAC-aware process even though the DLL file itself was
+ * copied there successfully beforehand) - hence trying several candidates
+ * rather than assuming any one of them will work.
  * Safe to leave running for an entire MakeMKV session - the hook adds
  * negligible overhead to unrelated I/O since the opcode check is the very
  * first thing it does.
@@ -55,9 +61,11 @@
 #include <windows.h>
 #include <winternl.h>
 #include <ntddscsi.h>
+#include <shlobj.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include "minhook/include/MinHook.h"
+#pragma comment(lib, "shell32.lib")
 
 /* NtDeviceIoControlFile is an undocumented native API - deliberately
    omitted from winternl.h and every other public header - but its ABI
@@ -89,16 +97,80 @@ static CRITICAL_SECTION g_LogLock;
 static HANDLE g_LogFile = INVALID_HANDLE_VALUE;
 static char g_LogPath[MAX_PATH];
 
-static void ResolveLogPath(void) {
-    char tempPath[MAX_PATH];
-    DWORD len = GetTempPathA(sizeof(tempPath), tempPath);
-    if (len == 0 || len >= sizeof(tempPath)) {
-        /* GetTempPathA failing at all would be unusual, but fall back to
-           the current directory rather than silently logging nothing. */
-        strcpy(g_LogPath, "dktrace_capture.log");
-        return;
+/* Builds "<dir>\dktrace_<PID>_<YYYYMMDD_HHMMSS>.log" - unique per injected
+   process rather than one shared, ever-growing file. Each test/capture
+   session naturally gets its own clean file this way: no single log file
+   accumulates noise across weeks of testing, and a tester can just send
+   back whichever dktrace_*.log is newest. */
+static void BuildLogFileName(char *out, size_t outSize, const char *dir) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    snprintf(out, outSize, "%s\\dktrace_%lu_%04d%02d%02d_%02d%02d%02d.log",
+        dir, (unsigned long)GetCurrentProcessId(),
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+}
+
+/* Tries to create the log file in a candidate directory. On success,
+   records the full path in g_LogPath and returns the open handle;
+   on failure, returns INVALID_HANDLE_VALUE and leaves g_LogPath untouched. */
+static HANDLE TryOpenLogInDir(const char *dir) {
+    char path[MAX_PATH];
+    HANDLE h;
+    if (!dir || !*dir) return INVALID_HANDLE_VALUE;
+    BuildLogFileName(path, sizeof(path), dir);
+    h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        strncpy(g_LogPath, path, sizeof(g_LogPath) - 1);
     }
-    snprintf(g_LogPath, sizeof(g_LogPath), "%sdktrace_capture.log", tempPath);
+    return h;
+}
+
+/* Picks where the log file goes and opens it, trying candidates in order
+   until one is actually writable - rather than computing a single path
+   and hoping. This matters because the DLL runs with the TARGET process's
+   own permissions, not the injector's, and which locations are writable
+   depends on where the DLL happens to be placed: an earlier hardcoded
+   C:\ path silently produced nothing for an un-elevated target, and
+   Program Files (a natural place to put the DLL alongside the target
+   .exe) has the same problem for a non-elevated, UAC-aware process even
+   though the DLL file itself was copied there successfully beforehand.
+   Order: (1) the DLL's own folder - most natural/expected location, and
+   fine as long as it's somewhere ordinarily writable; (2) the user's
+   Desktop - still fully writable, and far more discoverable for a
+   non-technical tester than %TEMP%; (3) %TEMP% - always writable by the
+   current user; (4) the current directory, as a last resort. */
+static HANDLE OpenLogFile(HINSTANCE hinstDLL) {
+    char dllDir[MAX_PATH];
+    char desktopDir[MAX_PATH];
+    char tempDir[MAX_PATH];
+    HANDLE h;
+    DWORD len;
+    HRESULT hr;
+
+    if (GetModuleFileNameA(hinstDLL, dllDir, sizeof(dllDir))) {
+        char *lastSlash = strrchr(dllDir, '\\');
+        if (lastSlash) {
+            *lastSlash = '\0';
+            h = TryOpenLogInDir(dllDir);
+            if (h != INVALID_HANDLE_VALUE) return h;
+        }
+    }
+
+    hr = SHGetFolderPathA(NULL, CSIDL_DESKTOPDIRECTORY, NULL, SHGFP_TYPE_CURRENT, desktopDir);
+    if (SUCCEEDED(hr)) {
+        h = TryOpenLogInDir(desktopDir);
+        if (h != INVALID_HANDLE_VALUE) return h;
+    }
+
+    len = GetTempPathA(sizeof(tempDir), tempDir);
+    if (len > 0 && len < sizeof(tempDir)) {
+        if (tempDir[len - 1] == '\\') tempDir[len - 1] = '\0'; /* BuildLogFileName adds its own separator */
+        h = TryOpenLogInDir(tempDir);
+        if (h != INVALID_HANDLE_VALUE) return h;
+    }
+
+    return TryOpenLogInDir(".");
 }
 
 /* ---- logging helpers ---- */
@@ -283,14 +355,12 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
     case DLL_PROCESS_ATTACH:
         DisableThreadLibraryCalls(hinstDLL);
         InitializeCriticalSection(&g_LogLock);
-        ResolveLogPath();
-        g_LogFile = CreateFileA(g_LogPath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
-            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (g_LogFile != INVALID_HANDLE_VALUE)
-            SetFilePointer(g_LogFile, 0, NULL, FILE_END);
+        g_LogFile = OpenLogFile(hinstDLL);
 
-        LogLine("dktrace attached to PID %lu, installing inline hook on NtDeviceIoControlFile...\n",
-            (unsigned long)GetCurrentProcessId());
+        LogLine("dktrace attached to PID %lu, log file: %s\n",
+            (unsigned long)GetCurrentProcessId(),
+            g_LogFile != INVALID_HANDLE_VALUE ? g_LogPath : "(FAILED TO OPEN ANY CANDIDATE - no logging possible)");
+        LogLine("dktrace: installing inline hook on NtDeviceIoControlFile...\n");
         {
             BOOL ok = InstallHook();
             LogLine("dktrace: hook %s\n", ok ? "installed" : "FAILED - see error above");

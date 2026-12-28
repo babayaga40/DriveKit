@@ -4,9 +4,11 @@
  * Finds the target process (by image name, e.g. makemkvcon64.exe, or by
  * numeric PID), then injects dktrace.dll into it via the classic
  * LoadLibraryA + CreateRemoteThread technique. Once loaded, dktrace.dll
- * hooks DeviceIoControl inside the target and logs to C:\dktrace_capture.log
- * for as long as the target process lives - this injector's job is done
- * once the DLL is loaded, so it exits immediately after confirming success.
+ * hooks NtDeviceIoControlFile inside the target and writes its own
+ * dktrace_<PID>_<timestamp>.log (see win/dktrace.c's OpenLogFile() for
+ * exactly where) for as long as the target process lives - this
+ * injector's job is done once the DLL is loaded, so it exits immediately
+ * after confirming success.
  *
  * NOTE: this technique (CreateRemoteThread + LoadLibrary into another
  * process) is the single most commonly flagged pattern by AV/EDR products,
@@ -279,15 +281,15 @@ int cmd_traceprogram(int argc, char **argv)
             return 1;
         }
 
-        char tempPath[MAX_PATH];
-        DWORD len = GetTempPathA(sizeof(tempPath), tempPath);
         printf("traceprogram: done watching. Injected into %d instance(s) total.\n", injectedCount);
-        if (len > 0 && len < sizeof(tempPath)) {
-            printf("traceprogram: log file is %sdktrace_capture.log (all instances share this\n", tempPath);
-            printf("              one log file, appended - look for the one with CDB entries)\n");
-        } else {
-            printf("traceprogram: log file is <target process's %%TEMP%%>\\dktrace_capture.log\n");
-        }
+        printf("traceprogram: each instance writes its OWN log file (not a shared one), named\n");
+        printf("              dktrace_<PID>_<timestamp>.log, to whichever of these is writable,\n");
+        printf("              tried in order: the folder dktrace.dll is in, Desktop, %%TEMP%%,\n");
+        printf("              then the current directory. Check dktrace.dll's own folder first.\n");
+        printf("              With %d instance(s) injected, look for %d such file(s) and check\n",
+            injectedCount, injectedCount);
+        printf("              each for CDB entries (the one from the real rip, not a short-lived\n");
+        printf("              auxiliary process, is usually the one worth looking at).\n");
         return 0;
     }
 
@@ -312,21 +314,12 @@ int cmd_traceprogram(int argc, char **argv)
         return 1;
     }
 
-    {
-        char tempPath[MAX_PATH];
-        DWORD len = GetTempPathA(sizeof(tempPath), tempPath);
-        printf("traceprogram: injected successfully. Capture is now active in that process.\n");
-        if (len > 0 && len < sizeof(tempPath)) {
-            printf("traceprogram: log file is %sdktrace_capture.log\n", tempPath);
-            printf("              (this is YOUR %%TEMP%%, which matches the target process's\n");
-            printf("              own %%TEMP%% since both run under the same user account)\n");
-        } else {
-            printf("traceprogram: log file is <target process's %%TEMP%%>\\dktrace_capture.log\n");
-        }
-        printf("traceprogram: it will grow for as long as the target process keeps running\n");
-        printf("              and issuing passthrough IOCTLs.\n");
-        printf("traceprogram: this command has nothing further to do and is exiting; the hook\n");
-        printf("              remains active inside the target process until it exits.\n");
-    }
+    printf("traceprogram: injected successfully. Capture is now active in that process.\n");
+    printf("traceprogram: it writes its own log file, named dktrace_<PID>_<timestamp>.log,\n");
+    printf("              to whichever of these is writable, tried in order: the folder\n");
+    printf("              dktrace.dll is in, Desktop, %%TEMP%%, then the current directory.\n");
+    printf("              Check dktrace.dll's own folder first.\n");
+    printf("traceprogram: this command has nothing further to do and is exiting; the hook\n");
+    printf("              remains active inside the target process until it exits.\n");
     return 0;
 }

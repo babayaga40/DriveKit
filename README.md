@@ -4,6 +4,8 @@
 
 Combined optical drive & storage research toolkit for Windows and Linux (the Linux port is experimental, see [Linux](#linux-experimental)), targeting Pioneer BD-R/BD-RE optical drives. All functionality is bundled into a single binary, with the operation selected via a command-line subcommand.
 
+None of this came from a shortcut. Every command below exists because of countless hours reading raw Wireshark/USBPcap captures byte by byte, probing buffer IDs blind to see what came back, debugging Pioneer and other tools in assembly to see exactly what was going on, and slowly working out how these Pioneer drives actually behave at the protocol level — long before any of it could be automated, decoded, or turned into a tool. What's here is the result of that process, not a workaround of it.
+
 ---
 
 ## 📖 User Guide
@@ -502,9 +504,7 @@ Offline PCAP commands take a capture filename instead of a drive letter.
 | `crossflash` | Alias for `flash` (kept for compatibility) |
 | `flash_legacy` | Legacy auto-detect wrapper (old `flash` command) |
 | `flashfw` | Legacy flash command (pre/post-cutoff, complex sweep logic) |
-| `unlock` | Service mode unlock |
 | `e5test` | Test Engineering Mode flag |
-| `kernellimbo` | Enter kernel limbo mode |
 | `probevendor` | Probe vendor commands 0xC0-0xFF |
 | `rawdump` | Raw READ BUFFER dump |
 | `checkcompat` | Check crossflash compatibility |

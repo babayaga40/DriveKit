@@ -8,40 +8,98 @@
  * drops CDBs entirely; Classpnp uses private WPP format files we don't have
  * and tracerpt can't decode its event payloads at all) can see this data.
  *
- * Mechanism: on DLL_PROCESS_ATTACH, patches the target's own Import
- * Address Table entry for kernel32.dll!DeviceIoControl to point at
- * HookedDeviceIoControl() below. Only recognized passthrough IOCTLs are
- * inspected; everything else is passed straight through to the real
- * DeviceIoControl with no added overhead.
+ * Mechanism: on DLL_PROCESS_ATTACH, installs an INLINE hook (via the
+ * vendored MinHook library, win/minhook/) directly on the real
+ * ntdll.dll!NtDeviceIoControlFile function - the undocumented native API
+ * that kernel32.dll!DeviceIoControl itself calls into internally to reach
+ * the kernel. Patches the function's own machine code with a jump to
+ * HookedNtDeviceIoControlFile() below, preserving the overwritten original
+ * bytes in a generated trampoline so the real function can still be
+ * called afterward.
  *
- * This only catches calls resolved through the target's statically linked
- * import table, which is the normal case for an API this ubiquitous.
+ * Why ntdll, not kernel32: two earlier approaches were tried and both
+ * failed for this specific target (MakeMKV). (1) Import Address Table
+ * (IAT) patching found no static import of DeviceIoControl anywhere in
+ * any loaded module except an unrelated internal ADVAPI32.dll usage -
+ * MakeMKV must resolve the function dynamically via GetProcAddress,
+ * bypassing any import table entirely. (2) An inline hook directly on
+ * kernel32.dll!DeviceIoControl - which should catch a caller regardless of
+ * how it obtained the function pointer - STILL caught nothing: zero IOCTL
+ * log entries across multiple real MakeMKV runs that definitely did disc
+ * I/O. That means MakeMKV bypasses kernel32 entirely and calls the native
+ * ntdll API directly. Since kernel32!DeviceIoControl's own implementation
+ * also goes through this same ntdll function, hooking here catches BOTH
+ * a caller that uses the documented Win32 API and one that calls the
+ * native API directly - it's the lowest common point short of a raw
+ * syscall instruction, which would be a far more unusual thing for an
+ * application (rather than security/anti-cheat software) to do.
  *
  * Build (from an "x64 Native Tools Command Prompt for VS"):
- *   cl /LD /O2 /W3 dktrace.c /Fe:dktrace.dll
+ *   cl /LD /O2 /W3 dktrace.c minhook\src\buffer.c minhook\src\hook.c ^
+ *      minhook\src\trampoline.c minhook\src\hde\hde64.c ^
+ *      /I minhook\include /Fe:dktrace.dll
+ * (handled automatically by buildx64.bat)
  *
- * Output: appends to C:\dktrace_capture.log (hardcoded; change LOG_PATH
- * below if you want it elsewhere). Safe to leave running for an entire
- * MakeMKV session - the hook adds negligible overhead to unrelated I/O
- * since the opcode check is the very first thing it does.
+ * Output: appends to <TEMP>\dktrace_capture.log, where <TEMP> is resolved
+ * at runtime via GetTempPathA() - i.e. the TARGET process's own %TEMP%
+ * (e.g. makemkvcon64.exe's), not drivekit.exe's. This matters because the
+ * DLL runs with the target process's own permissions, not the injector's:
+ * an un-elevated target can't write to C:\ root at all, which is why an
+ * earlier hardcoded "C:\dktrace_capture.log" silently produced nothing.
+ * %TEMP% is always writable by whatever user account owns the process.
+ * Safe to leave running for an entire MakeMKV session - the hook adds
+ * negligible overhead to unrelated I/O since the opcode check is the very
+ * first thing it does.
  */
 
 #include <windows.h>
+#include <winternl.h>
 #include <ntddscsi.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include "minhook/include/MinHook.h"
 
-typedef BOOL(WINAPI *DeviceIoControl_t)(
-    HANDLE hDevice, DWORD dwIoControlCode,
-    LPVOID lpInBuffer, DWORD nInBufferSize,
-    LPVOID lpOutBuffer, DWORD nOutBufferSize,
-    LPDWORD lpBytesReturned, LPOVERLAPPED lpOverlapped);
+/* NtDeviceIoControlFile is an undocumented native API - deliberately
+   omitted from winternl.h and every other public header - but its ABI
+   has been stable since Windows XP and it's commonly hooked by security
+   and diagnostic tools for exactly this reason. We declare the prototype
+   ourselves. IO_STATUS_BLOCK and PIO_APC_ROUTINE do come from winternl.h. */
+typedef NTSTATUS (NTAPI *NtDeviceIoControlFile_t)(
+    HANDLE FileHandle,
+    HANDLE Event,
+    PIO_APC_ROUTINE ApcRoutine,
+    PVOID ApcContext,
+    PIO_STATUS_BLOCK IoStatusBlock,
+    ULONG IoControlCode,
+    PVOID InputBuffer,
+    ULONG InputBufferLength,
+    PVOID OutputBuffer,
+    ULONG OutputBufferLength);
 
-static DeviceIoControl_t g_OrigDeviceIoControl = NULL;
+#ifndef NT_SUCCESS
+/* Avoid pulling in ntstatus.h just for this one macro - it conflicts with
+   winternl.h's own (narrower) NTSTATUS-related definitions if both are
+   included together. */
+#define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
+#endif
+#define STATUS_PENDING_LOCAL ((NTSTATUS)0x00000103L)
+
+static NtDeviceIoControlFile_t g_OrigNtDeviceIoControlFile = NULL;
 static CRITICAL_SECTION g_LogLock;
 static HANDLE g_LogFile = INVALID_HANDLE_VALUE;
+static char g_LogPath[MAX_PATH];
 
-#define LOG_PATH "C:\\dktrace_capture.log"
+static void ResolveLogPath(void) {
+    char tempPath[MAX_PATH];
+    DWORD len = GetTempPathA(sizeof(tempPath), tempPath);
+    if (len == 0 || len >= sizeof(tempPath)) {
+        /* GetTempPathA failing at all would be unusual, but fall back to
+           the current directory rather than silently logging nothing. */
+        strcpy(g_LogPath, "dktrace_capture.log");
+        return;
+    }
+    snprintf(g_LogPath, sizeof(g_LogPath), "%sdktrace_capture.log", tempPath);
+}
 
 /* ---- logging helpers ---- */
 
@@ -84,47 +142,53 @@ static void LogHexBlock(const char *label, const unsigned char *data, DWORD len)
 
 /* ---- the hook ---- */
 
-static BOOL WINAPI HookedDeviceIoControl(
-    HANDLE hDevice, DWORD dwIoControlCode,
-    LPVOID lpInBuffer, DWORD nInBufferSize,
-    LPVOID lpOutBuffer, DWORD nOutBufferSize,
-    LPDWORD lpBytesReturned, LPOVERLAPPED lpOverlapped)
+static NTSTATUS NTAPI HookedNtDeviceIoControlFile(
+    HANDLE FileHandle,
+    HANDLE Event,
+    PIO_APC_ROUTINE ApcRoutine,
+    PVOID ApcContext,
+    PIO_STATUS_BLOCK IoStatusBlock,
+    ULONG IoControlCode,
+    PVOID InputBuffer,
+    ULONG InputBufferLength,
+    PVOID OutputBuffer,
+    ULONG OutputBufferLength)
 {
-    BOOL isScsiPT  = (dwIoControlCode == IOCTL_SCSI_PASS_THROUGH);
-    BOOL isScsiPTD = (dwIoControlCode == IOCTL_SCSI_PASS_THROUGH_DIRECT);
-    BOOL isAtaPTD  = (dwIoControlCode == IOCTL_ATA_PASS_THROUGH_DIRECT);
-    BOOL isAtaPT   = (dwIoControlCode == IOCTL_ATA_PASS_THROUGH);
+    BOOL isScsiPT  = (IoControlCode == IOCTL_SCSI_PASS_THROUGH);
+    BOOL isScsiPTD = (IoControlCode == IOCTL_SCSI_PASS_THROUGH_DIRECT);
+    BOOL isAtaPTD  = (IoControlCode == IOCTL_ATA_PASS_THROUGH_DIRECT);
+    BOOL isAtaPT   = (IoControlCode == IOCTL_ATA_PASS_THROUGH);
 
     if (!(isScsiPT || isScsiPTD || isAtaPT || isAtaPTD)) {
-        return g_OrigDeviceIoControl(hDevice, dwIoControlCode,
-            lpInBuffer, nInBufferSize, lpOutBuffer, nOutBufferSize,
-            lpBytesReturned, lpOverlapped);
+        return g_OrigNtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext,
+            IoStatusBlock, IoControlCode, InputBuffer, InputBufferLength,
+            OutputBuffer, OutputBufferLength);
     }
 
     SYSTEMTIME st;
     GetLocalTime(&st);
     LogLine("==== IOCTL 0x%08lx at %02d:%02d:%02d.%03d (handle=%p) ====\n",
-        (unsigned long)dwIoControlCode, st.wHour, st.wMinute, st.wSecond,
-        st.wMilliseconds, hDevice);
+        (unsigned long)IoControlCode, st.wHour, st.wMinute, st.wSecond,
+        st.wMilliseconds, FileHandle);
 
-    if (isScsiPTD && lpInBuffer && nInBufferSize >= sizeof(SCSI_PASS_THROUGH_DIRECT)) {
-        PSCSI_PASS_THROUGH_DIRECT p = (PSCSI_PASS_THROUGH_DIRECT)lpInBuffer;
+    if (isScsiPTD && InputBuffer && InputBufferLength >= sizeof(SCSI_PASS_THROUGH_DIRECT)) {
+        PSCSI_PASS_THROUGH_DIRECT p = (PSCSI_PASS_THROUGH_DIRECT)InputBuffer;
         LogLine("  Mode: SCSI_PASS_THROUGH_DIRECT, DataIn=%u, DataTransferLength=%lu\n",
             p->DataIn, (unsigned long)p->DataTransferLength);
         LogHexBlock("CDB", p->Cdb, p->CdbLength);
         if (p->DataIn == SCSI_IOCTL_DATA_OUT && p->DataTransferLength)
             LogHexBlock("OUT payload (request)", (unsigned char *)p->DataBuffer, p->DataTransferLength);
-    } else if (isScsiPT && lpInBuffer && nInBufferSize >= sizeof(SCSI_PASS_THROUGH)) {
-        PSCSI_PASS_THROUGH p = (PSCSI_PASS_THROUGH)lpInBuffer;
+    } else if (isScsiPT && InputBuffer && InputBufferLength >= sizeof(SCSI_PASS_THROUGH)) {
+        PSCSI_PASS_THROUGH p = (PSCSI_PASS_THROUGH)InputBuffer;
         LogLine("  Mode: SCSI_PASS_THROUGH, DataIn=%u, DataTransferLength=%lu, DataBufferOffset=%lu\n",
             p->DataIn, (unsigned long)p->DataTransferLength, (unsigned long)p->DataBufferOffset);
         LogHexBlock("CDB", p->Cdb, p->CdbLength);
         if (p->DataIn == SCSI_IOCTL_DATA_OUT && p->DataTransferLength &&
-            p->DataBufferOffset && (p->DataBufferOffset + p->DataTransferLength) <= nInBufferSize)
+            p->DataBufferOffset && (p->DataBufferOffset + p->DataTransferLength) <= InputBufferLength)
             LogHexBlock("OUT payload (request)",
-                (unsigned char *)lpInBuffer + p->DataBufferOffset, p->DataTransferLength);
-    } else if (isAtaPTD && lpInBuffer && nInBufferSize >= sizeof(ATA_PASS_THROUGH_DIRECT)) {
-        PATA_PASS_THROUGH_DIRECT p = (PATA_PASS_THROUGH_DIRECT)lpInBuffer;
+                (unsigned char *)InputBuffer + p->DataBufferOffset, p->DataTransferLength);
+    } else if (isAtaPTD && InputBuffer && InputBufferLength >= sizeof(ATA_PASS_THROUGH_DIRECT)) {
+        PATA_PASS_THROUGH_DIRECT p = (PATA_PASS_THROUGH_DIRECT)InputBuffer;
         LogLine("  Mode: ATA_PASS_THROUGH_DIRECT, DataTransferLength=%lu, AtaFlags=0x%x\n",
             (unsigned long)p->DataTransferLength, p->AtaFlags);
         LogHexBlock("TASKFILE", (unsigned char *)&p->CurrentTaskFile, sizeof(p->CurrentTaskFile));
@@ -132,74 +196,84 @@ static BOOL WINAPI HookedDeviceIoControl(
             LogHexBlock("OUT payload (request)", (unsigned char *)p->DataBuffer, p->DataTransferLength);
     } else if (isAtaPT) {
         LogLine("  Mode: ATA_PASS_THROUGH (non-direct) - raw input dump follows\n");
-        LogHexBlock("Raw input buffer", (unsigned char *)lpInBuffer, nInBufferSize);
+        LogHexBlock("Raw input buffer", (unsigned char *)InputBuffer, InputBufferLength);
     }
 
-    BOOL ok = g_OrigDeviceIoControl(hDevice, dwIoControlCode,
-        lpInBuffer, nInBufferSize, lpOutBuffer, nOutBufferSize,
-        lpBytesReturned, lpOverlapped);
+    NTSTATUS status = g_OrigNtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext,
+        IoStatusBlock, IoControlCode, InputBuffer, InputBufferLength,
+        OutputBuffer, OutputBufferLength);
 
-    DWORD bytesRet = lpBytesReturned ? *lpBytesReturned : 0;
-    LogLine("  Result: %s, BytesReturned=%lu\n", ok ? "OK" : "FAILED", (unsigned long)bytesRet);
+    /* STATUS_PENDING means the I/O completes asynchronously later (the
+       caller - kernel32's own DeviceIoControl, or MakeMKV directly - will
+       wait on Event/ApcRoutine for that itself); IoStatusBlock isn't
+       guaranteed valid yet in that case, so skip logging the result/
+       response for this call rather than risk reading stale data. The
+       overwhelming common case for a synchronous device handle (as used
+       for simple SCSI passthrough) returns the real final status directly. */
+    if (status == STATUS_PENDING_LOCAL) {
+        LogLine("  Result: STATUS_PENDING (async - result logged elsewhere or not at all)\n====\n\n");
+        return status;
+    }
 
-    if (ok && lpOutBuffer) {
-        if (isScsiPTD && nOutBufferSize >= sizeof(SCSI_PASS_THROUGH_DIRECT)) {
-            PSCSI_PASS_THROUGH_DIRECT p = (PSCSI_PASS_THROUGH_DIRECT)lpOutBuffer;
+    BOOL ok = NT_SUCCESS(status);
+    ULONG_PTR bytesRet = IoStatusBlock ? IoStatusBlock->Information : 0;
+    LogLine("  Result: %s (0x%08lx), BytesReturned=%lu\n",
+        ok ? "OK" : "FAILED", (unsigned long)status, (unsigned long)bytesRet);
+
+    if (ok && OutputBuffer) {
+        if (isScsiPTD && OutputBufferLength >= sizeof(SCSI_PASS_THROUGH_DIRECT)) {
+            PSCSI_PASS_THROUGH_DIRECT p = (PSCSI_PASS_THROUGH_DIRECT)OutputBuffer;
             if (p->DataIn == SCSI_IOCTL_DATA_IN && p->DataTransferLength)
                 LogHexBlock("IN payload (response)", (unsigned char *)p->DataBuffer, p->DataTransferLength);
-        } else if (isScsiPT && nOutBufferSize >= sizeof(SCSI_PASS_THROUGH)) {
-            PSCSI_PASS_THROUGH p = (PSCSI_PASS_THROUGH)lpOutBuffer;
+        } else if (isScsiPT && OutputBufferLength >= sizeof(SCSI_PASS_THROUGH)) {
+            PSCSI_PASS_THROUGH p = (PSCSI_PASS_THROUGH)OutputBuffer;
             if (p->DataIn == SCSI_IOCTL_DATA_IN && p->DataTransferLength &&
-                p->DataBufferOffset && (p->DataBufferOffset + p->DataTransferLength) <= nOutBufferSize)
+                p->DataBufferOffset && (p->DataBufferOffset + p->DataTransferLength) <= OutputBufferLength)
                 LogHexBlock("IN payload (response)",
-                    (unsigned char *)lpOutBuffer + p->DataBufferOffset, p->DataTransferLength);
-        } else if (isAtaPTD && nOutBufferSize >= sizeof(ATA_PASS_THROUGH_DIRECT)) {
-            PATA_PASS_THROUGH_DIRECT p = (PATA_PASS_THROUGH_DIRECT)lpOutBuffer;
+                    (unsigned char *)OutputBuffer + p->DataBufferOffset, p->DataTransferLength);
+        } else if (isAtaPTD && OutputBufferLength >= sizeof(ATA_PASS_THROUGH_DIRECT)) {
+            PATA_PASS_THROUGH_DIRECT p = (PATA_PASS_THROUGH_DIRECT)OutputBuffer;
             if (!(p->AtaFlags & ATA_FLAGS_DATA_OUT) && p->DataTransferLength)
                 LogHexBlock("IN payload (response)", (unsigned char *)p->DataBuffer, p->DataTransferLength);
         }
     }
 
     LogLine("====\n\n");
-    return ok;
+    return status;
 }
 
-/* ---- IAT patch ---- */
+/* ---- inline hook install (MinHook) ---- */
 
-static BOOL PatchImport(HMODULE hModule, const char *dllName, const char *funcName,
-                         void *newFunc, void **origFunc)
+static BOOL InstallHook(void)
 {
-    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)hModule;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
-    PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((BYTE *)hModule + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return FALSE;
-
-    PIMAGE_IMPORT_DESCRIPTOR imp = (PIMAGE_IMPORT_DESCRIPTOR)((BYTE *)hModule +
-        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
-
-    for (; imp->Name; imp++) {
-        const char *modName = (const char *)((BYTE *)hModule + imp->Name);
-        if (_stricmp(modName, dllName) != 0) continue;
-
-        PIMAGE_THUNK_DATA thunk = (PIMAGE_THUNK_DATA)((BYTE *)hModule + imp->FirstThunk);
-        PIMAGE_THUNK_DATA origThunk = (PIMAGE_THUNK_DATA)((BYTE *)hModule +
-            (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
-
-        for (; origThunk->u1.AddressOfData; thunk++, origThunk++) {
-            if (IMAGE_SNAP_BY_ORDINAL(origThunk->u1.Ordinal)) continue;
-            PIMAGE_IMPORT_BY_NAME byName = (PIMAGE_IMPORT_BY_NAME)((BYTE *)hModule + origThunk->u1.AddressOfData);
-            if (strcmp((char *)byName->Name, funcName) != 0) continue;
-
-            DWORD oldProtect;
-            if (!VirtualProtect(&thunk->u1.Function, sizeof(ULONG_PTR), PAGE_READWRITE, &oldProtect))
-                return FALSE;
-            *origFunc = (void *)thunk->u1.Function;
-            thunk->u1.Function = (ULONG_PTR)newFunc;
-            VirtualProtect(&thunk->u1.Function, sizeof(ULONG_PTR), oldProtect, &oldProtect);
-            return TRUE;
-        }
+    MH_STATUS st = MH_Initialize();
+    if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) {
+        LogLine("dktrace: MH_Initialize failed: %s\n", MH_StatusToString(st));
+        return FALSE;
     }
-    return FALSE;
+
+    /* MH_CreateHookApi resolves ntdll.dll!NtDeviceIoControlFile itself and
+       creates the hook on its real address directly. Hooking here - rather
+       than kernel32.dll!DeviceIoControl - catches a caller that uses the
+       documented Win32 wrapper AND one that calls the native API directly
+       (confirmed to be what MakeMKV does: a prior kernel32-level inline
+       hook, which should have caught every caller regardless of how it
+       resolved the function pointer, still logged zero calls across
+       multiple real runs that definitely did disc I/O). */
+    st = MH_CreateHookApi(L"ntdll.dll", "NtDeviceIoControlFile",
+        (LPVOID)HookedNtDeviceIoControlFile, (LPVOID *)&g_OrigNtDeviceIoControlFile);
+    if (st != MH_OK) {
+        LogLine("dktrace: MH_CreateHookApi failed: %s\n", MH_StatusToString(st));
+        return FALSE;
+    }
+
+    st = MH_EnableHook(MH_ALL_HOOKS);
+    if (st != MH_OK) {
+        LogLine("dktrace: MH_EnableHook failed: %s\n", MH_StatusToString(st));
+        return FALSE;
+    }
+
+    return TRUE;
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
@@ -209,22 +283,23 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
     case DLL_PROCESS_ATTACH:
         DisableThreadLibraryCalls(hinstDLL);
         InitializeCriticalSection(&g_LogLock);
-        g_LogFile = CreateFileA(LOG_PATH, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+        ResolveLogPath();
+        g_LogFile = CreateFileA(g_LogPath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (g_LogFile != INVALID_HANDLE_VALUE)
             SetFilePointer(g_LogFile, 0, NULL, FILE_END);
 
+        LogLine("dktrace attached to PID %lu, installing inline hook on NtDeviceIoControlFile...\n",
+            (unsigned long)GetCurrentProcessId());
         {
-            HMODULE hMain = GetModuleHandle(NULL);
-            BOOL patched = PatchImport(hMain, "kernel32.dll", "DeviceIoControl",
-                (void *)HookedDeviceIoControl, (void **)&g_OrigDeviceIoControl);
-            LogLine("dktrace attached to PID %lu, hook %s\n",
-                (unsigned long)GetCurrentProcessId(),
-                patched ? "installed" : "FAILED (static import not found in main module)");
+            BOOL ok = InstallHook();
+            LogLine("dktrace: hook %s\n", ok ? "installed" : "FAILED - see error above");
         }
         break;
     case DLL_PROCESS_DETACH:
         LogLine("dktrace detaching from PID %lu\n", (unsigned long)GetCurrentProcessId());
+        MH_DisableHook(MH_ALL_HOOKS);
+        MH_Uninitialize();
         if (g_LogFile != INVALID_HANDLE_VALUE) CloseHandle(g_LogFile);
         DeleteCriticalSection(&g_LogLock);
         break;

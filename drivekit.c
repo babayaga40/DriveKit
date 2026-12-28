@@ -6331,6 +6331,37 @@ static int cmd_ripuhd(void) {
     printf("  Sectors   : %lu  (%.2f GB)\n",
            total_sectors, (double)total_sectors*2048.0/1000000000.0);
 
+    /* AACS version check (GET CONFIGURATION 0x010D) -- refuse AACS 2.2+ discs.
+       DriveKit relies entirely on keydb.cfg for key material; it does not
+       implement AACS 2.2's derivation path and there's no reason to attempt
+       it blind. The AACS feature's version byte is the same nibble-encoded
+       field uhdcheck already reads at gc_buf[0x0C] (high nibble = major,
+       low nibble = minor: 0x10=1.0, 0x20=2.0, 0x21=2.1, 0x22=2.2). This is
+       a clean, early refusal -- not a real crack of 2.2, which DriveKit
+       doesn't need since it never attempted its own AACS decryption logic
+       for that generation to begin with. */
+    {
+        UCHAR av_cdb[10] = {0x46,0x00,0x01,0x0D,0,0,0,0,0x1C,0};
+        UCHAR av_buf[32] = {0};
+        UCHAR av_sense[SENSE_SIZE] = {0};
+        int   av_st = 0;
+        if (send_scsi(g_hDrive, av_cdb, 10, av_buf, 28,
+                      SCSI_IOCTL_DATA_IN, av_sense, &av_st) == 0 && av_st == 0) {
+            UCHAR aacs_ver = av_buf[0x0C];
+            printf("  AACS ver  : 0x%02X\n", aacs_ver);
+            if (aacs_ver >= 0x22) {
+                fprintf(stderr,
+                    "\n  AACS 2.2+ detected (0x%02X) -- DriveKit does not "
+                    "support this generation and isn't attempting it.\n"
+                    "  Refusing to rip.\n\n", aacs_ver);
+                return 1;
+            }
+        }
+        /* GET CONFIGURATION failing here isn't fatal on its own -- fall
+           through and let the keyDB lookup below report its own result,
+           same as before this check existed. */
+    }
+
     /* keyDB lookup for decryption */
     {
         /* keydb search order: --keydb flag → "keydb.cfg" in cwd → skip */
@@ -9488,6 +9519,19 @@ static void print_help(void)
     printf("  %s--pcapbrowse%s <capture.pcapng> [--opcode <hex>]\n", HC_CMD, HC_RESET);
     printf("  %s--pcapanalyze%s <capture.pcapng> [--opcode <hex>] [--detail]\n", HC_CMD, HC_RESET);
     printf("       --help   Show capture analysis options\n\n");
+    printf("%sLive IOCTL capture (Windows only, no drive letter required):%s\n", HC_HDR, HC_RESET);
+    printf("  %straceprogram%s <processname-or-pid> [dllpath]\n", HC_CMD, HC_RESET);
+    printf("                  Injects dktrace.dll into another process (e.g. MakeMKV's\n");
+    printf("                  makemkvcon64.exe) and logs every real CDB + payload byte it\n");
+    printf("                  sends via DeviceIoControl for SCSI/ATA passthrough IOCTLs --\n");
+    printf("                  for capturing LibreDrive activation blobs for drives DriveKit\n");
+    printf("                  doesn't already have stored payloads for.\n");
+    printf("                  dllpath defaults to dktrace.dll next to drivekit.exe\n");
+    printf("                  %s--watch%s <processname> [dllpath] [timeout_ms]\n", HC_FLAG, HC_RESET);
+    printf("                  process isn't running yet -- polls for it to start (1ms\n");
+    printf("                  resolution) and injects the instant it appears. Start this\n");
+    printf("                  BEFORE launching MakeMKV. Default timeout 120000ms (2 min).\n");
+    printf("                  Log file: C:\\dktrace_capture.log (appended, not overwritten)\n\n");
     printf("%sOffline firmware analysis (no drive letter required):%s\n", HC_HDR, HC_RESET);
     printf("  %s--makeasm%s <firmware.bin> [options]  Export strict ASM and review reports\n", HC_CMD, HC_RESET);
     printf("       --out <file.asm>   Strict ASM output (default FUNCTIONS_LABELED.asm)\n");
@@ -11395,6 +11439,9 @@ static int dk_pcap_command(int argc, char **argv)
 #include "drivekit_f4.h"       /* f4scan command (read-only 0xF4 survey / offline analysis) */
 #include "drivekit_powerstats.h" /* powerstats command (read-only power/life counters) */
 #include "drivekit_ripbd.h"      /* ripbd command (regular, non-UHD Blu-ray rip) */
+#ifdef _WIN32
+#include "win/drivekit_traceprogram.h" /* traceprogram command (Windows-only, captures another process's passthrough IOCTLs) */
+#endif
 
 /* Turn on ANSI escape-code interpretation for --help's colours.
    Linux terminals already do this; on Windows it has to be requested
@@ -11441,6 +11488,14 @@ int main(int argc, char *argv[])
     if (!strcmp(cmd,"--makeasm")) return dk_makeasm_command(argc,argv);
     if (!strcmp(cmd,"--editor")) return dk_editor_command(argc,argv);
     if (!strcmp(cmd,"disasm")) return dk_disasm_command(argc,argv);
+    if (!strcmp(cmd,"traceprogram")) {
+#ifdef _WIN32
+        return cmd_traceprogram(argc-2, argv+2);
+#else
+        fprintf(stderr, "traceprogram is Windows-only (DLL injection into another process).\n");
+        return 2;
+#endif
+    }
 
 
     /* Parse arguments */

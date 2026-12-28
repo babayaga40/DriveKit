@@ -18,14 +18,37 @@
  *   drivekit traceprogram makemkvcon64.exe
  *   drivekit traceprogram 12345
  *   drivekit traceprogram makemkvcon64.exe C:\path\to\dktrace.dll
+ *   drivekit traceprogram --watch makemkvcon64.exe [dllpath] [idle_timeout_ms]
+ *
+ * --watch mode: the named process isn't running yet. Polls for it to
+ * appear (1ms-resolution loop via timeBeginPeriod) and injects the instant
+ * it's seen, to minimize - though not eliminate - the race between process
+ * start and the target opening/talking to the drive. This is NOT the same
+ * guarantee as attaching a debugger before the loader runs (zero race,
+ * but needs launching the target ourselves with its exact command line);
+ * --watch is the pragmatic middle ground: start "drivekit traceprogram
+ * --watch ..." FIRST, then start MakeMKV normally through its own GUI.
+ *
+ * --watch is CONTINUOUS: MakeMKV's GUI was observed spawning several
+ * short-lived makemkvcon64.exe instances in a row (disc detection/info
+ * queries) before the actual ripping backend process ever starts, so
+ * injecting into only the first instance seen catches the wrong,
+ * uninteresting process. --watch instead keeps running, injects into
+ * EVERY new instance of the named process as it appears (skipping ones
+ * already injected, by PID), and only stops once idle_timeout_ms passes
+ * with no NEW instance appearing (default 120000ms, reset every time a new
+ * instance is seen) - or you Ctrl+C it once you've seen the real one.
  *
  * If no DLL path is given, defaults to dktrace.dll next to drivekit.exe.
  */
 
 #include <windows.h>
 #include <tlhelp32.h>
+#include <mmsystem.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#pragma comment(lib, "winmm.lib")
 
 static DWORD FindPidByName(const char *imageName)
 {
@@ -110,19 +133,121 @@ static BOOL InjectDll(DWORD pid, const char *dllPath)
     return TRUE;
 }
 
+/* Finds ALL currently-running processes named imageName (there can be more
+   than one alive at once, briefly, during handover between instances) and
+   appends any PID not already in seenPids[] to it. Returns how many new
+   ones were appended. */
+static int FindNewPids(const char *imageName, DWORD *seenPids, int *seenCount, int maxSeen)
+{
+    int added = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+
+    PROCESSENTRY32 pe;
+    pe.dwSize = sizeof(pe);
+    if (Process32First(snap, &pe)) {
+        do {
+            if (_stricmp(pe.szExeFile, imageName) != 0) continue;
+            int alreadySeen = 0;
+            for (int i = 0; i < *seenCount; i++) {
+                if (seenPids[i] == pe.th32ProcessID) { alreadySeen = 1; break; }
+            }
+            if (!alreadySeen && *seenCount < maxSeen) {
+                seenPids[(*seenCount)++] = pe.th32ProcessID;
+                added++;
+            }
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return added;
+}
+
+/* Continuously polls for imageName at 1ms resolution (via timeBeginPeriod)
+   and injects dllPath into EVERY new instance seen, for as long as new
+   instances keep appearing within idleTimeoutMs of the last one (or of
+   start, if none seen yet). Returns the count of instances successfully
+   injected. Ctrl+C stops it outright (no cleanup needed - the hooks already
+   installed stay installed in whichever processes are still running).
+   This tightens, but does not eliminate, the race between a process
+   starting and it opening/talking to the drive - see the --watch doc
+   comment at the top of this file for why a true zero-race solution needs
+   a debugger-based launcher instead. */
+static int WatchAndInjectAll(const char *imageName, const char *dllPath, DWORD idleTimeoutMs)
+{
+    #define MAX_TRACKED_PIDS 256
+    static DWORD seenPids[MAX_TRACKED_PIDS];
+    int seenCount = 0;
+    int injectedCount = 0;
+
+    MMRESULT gotHighResTimer = timeBeginPeriod(1); /* best-effort; Sleep(1)
+        still works without this, just with worse (~15.6ms default) granularity */
+
+    ULONGLONG lastNewInstance = GetTickCount64();
+    ULONGLONG lastHeartbeat = lastNewInstance;
+    printf("traceprogram: watching for '%s' (continuous - injects into every new\n", imageName);
+    printf("              instance; stops after %lu ms with no new one, or Ctrl+C)...\n",
+        (unsigned long)idleTimeoutMs);
+
+    for (;;) {
+        int newOnes = FindNewPids(imageName, seenPids, &seenCount, MAX_TRACKED_PIDS);
+        if (newOnes > 0) {
+            for (int i = seenCount - newOnes; i < seenCount; i++) {
+                DWORD pid = seenPids[i];
+                printf("traceprogram: '%s' appeared as PID %lu, injecting immediately...\n",
+                    imageName, (unsigned long)pid);
+                if (InjectDll(pid, dllPath)) {
+                    injectedCount++;
+                    printf("traceprogram: injected successfully into PID %lu.\n", (unsigned long)pid);
+                } else {
+                    fprintf(stderr, "traceprogram: injection into PID %lu failed (see above); continuing to watch.\n",
+                        (unsigned long)pid);
+                }
+            }
+            lastNewInstance = GetTickCount64();
+        }
+
+        ULONGLONG now = GetTickCount64();
+        if (now - lastNewInstance >= idleTimeoutMs) break;
+        if (now - lastHeartbeat >= 5000) { /* heartbeat every 5s so it's clear this isn't hung */
+            printf("traceprogram: still watching... (%d instance(s) injected so far, %lu ms since last new one)\n",
+                injectedCount, (unsigned long)(now - lastNewInstance));
+            lastHeartbeat = now;
+        }
+        Sleep(1);
+    }
+
+    if (gotHighResTimer == TIMERR_NOERROR) timeEndPeriod(1);
+    return injectedCount;
+    #undef MAX_TRACKED_PIDS
+}
+
 int cmd_traceprogram(int argc, char **argv)
 {
     if (argc < 1) {
         fprintf(stderr, "usage: drivekit traceprogram <processname-or-pid> [dllpath]\n");
+        fprintf(stderr, "       drivekit traceprogram --watch <processname> [dllpath] [timeout_ms]\n");
         fprintf(stderr, "example: drivekit traceprogram makemkvcon64.exe\n");
+        fprintf(stderr, "example: drivekit traceprogram --watch makemkvcon64.exe\n");
         return 1;
     }
 
-    const char *target = argv[0];
-    char dllPath[MAX_PATH];
+    int watchMode = 0;
+    int argIdx = 0;
+    if (!strcmp(argv[0], "--watch")) {
+        watchMode = 1;
+        argIdx = 1;
+        if (argc < 2) {
+            fprintf(stderr, "usage: drivekit traceprogram --watch <processname> [dllpath] [timeout_ms]\n");
+            return 1;
+        }
+    }
 
-    if (argc >= 2) {
-        strncpy(dllPath, argv[1], sizeof(dllPath) - 1);
+    const char *target = argv[argIdx];
+    char dllPath[MAX_PATH];
+    DWORD watchTimeoutMs = 120000; /* 2 minutes default */
+
+    if (argc > argIdx + 1) {
+        strncpy(dllPath, argv[argIdx + 1], sizeof(dllPath) - 1);
         dllPath[sizeof(dllPath) - 1] = 0;
     } else {
         /* default: dktrace.dll next to our own exe */
@@ -135,14 +260,39 @@ int cmd_traceprogram(int argc, char **argv)
         }
     }
 
+    if (watchMode && argc > argIdx + 2) {
+        watchTimeoutMs = (DWORD)strtoul(argv[argIdx + 2], NULL, 10);
+        if (watchTimeoutMs == 0) watchTimeoutMs = 120000;
+    }
+
     DWORD fileAttr = GetFileAttributesA(dllPath);
     if (fileAttr == INVALID_FILE_ATTRIBUTES) {
         fprintf(stderr, "traceprogram: dll not found at '%s'\n", dllPath);
         return 1;
     }
 
+    if (watchMode) {
+        int injectedCount = WatchAndInjectAll(target, dllPath, watchTimeoutMs);
+        if (injectedCount == 0) {
+            fprintf(stderr, "traceprogram: no instance of '%s' ever appeared (timed out after %lu ms idle).\n",
+                target, (unsigned long)watchTimeoutMs);
+            return 1;
+        }
+
+        char tempPath[MAX_PATH];
+        DWORD len = GetTempPathA(sizeof(tempPath), tempPath);
+        printf("traceprogram: done watching. Injected into %d instance(s) total.\n", injectedCount);
+        if (len > 0 && len < sizeof(tempPath)) {
+            printf("traceprogram: log file is %sdktrace_capture.log (all instances share this\n", tempPath);
+            printf("              one log file, appended - look for the one with CDB entries)\n");
+        } else {
+            printf("traceprogram: log file is <target process's %%TEMP%%>\\dktrace_capture.log\n");
+        }
+        return 0;
+    }
+
+    /* single-shot mode: target is already running right now */
     DWORD pid = 0;
-    /* numeric argument -> treat as PID; otherwise treat as an image name */
     char *endp = NULL;
     unsigned long maybePid = strtoul(target, &endp, 10);
     if (endp && *endp == '\0' && maybePid != 0) {
@@ -151,10 +301,10 @@ int cmd_traceprogram(int argc, char **argv)
         pid = FindPidByName(target);
         if (pid == 0) {
             fprintf(stderr, "traceprogram: no running process found named '%s'\n", target);
+            fprintf(stderr, "  (if it hasn't started yet, use: drivekit traceprogram --watch %s)\n", target);
             return 1;
         }
     }
-
     printf("traceprogram: injecting '%s' into PID %lu...\n", dllPath, (unsigned long)pid);
 
     if (!InjectDll(pid, dllPath)) {
@@ -162,10 +312,21 @@ int cmd_traceprogram(int argc, char **argv)
         return 1;
     }
 
-    printf("traceprogram: injected successfully. Capture is now active in that process.\n");
-    printf("traceprogram: log file is C:\\dktrace_capture.log - it will grow for as long as\n");
-    printf("              the target process keeps running and issuing passthrough IOCTLs.\n");
-    printf("traceprogram: this command has nothing further to do and is exiting; the hook\n");
-    printf("              remains active inside the target process until it exits.\n");
+    {
+        char tempPath[MAX_PATH];
+        DWORD len = GetTempPathA(sizeof(tempPath), tempPath);
+        printf("traceprogram: injected successfully. Capture is now active in that process.\n");
+        if (len > 0 && len < sizeof(tempPath)) {
+            printf("traceprogram: log file is %sdktrace_capture.log\n", tempPath);
+            printf("              (this is YOUR %%TEMP%%, which matches the target process's\n");
+            printf("              own %%TEMP%% since both run under the same user account)\n");
+        } else {
+            printf("traceprogram: log file is <target process's %%TEMP%%>\\dktrace_capture.log\n");
+        }
+        printf("traceprogram: it will grow for as long as the target process keeps running\n");
+        printf("              and issuing passthrough IOCTLs.\n");
+        printf("traceprogram: this command has nothing further to do and is exiting; the hook\n");
+        printf("              remains active inside the target process until it exits.\n");
+    }
     return 0;
 }

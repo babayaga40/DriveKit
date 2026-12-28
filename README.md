@@ -1328,6 +1328,10 @@ Decoded fields currently include READ/WRITE BUFFER, READ/WRITE(10), READ(12), GE
 - Pass 013 inline disassembler (`I` key) confirmed working on decrypted kernel payloads. Register-indirect branch targets (`JMP @ERn`) are not statically resolved — label tracking covers only `Bcc`, `BSR`, `JMP @aa:24`, and `JSR @aa:24`.
 A line-oriented browser is also available for redirected input and non-Windows parser builds. The native keyboard interface is Windows-specific.
 
+### `traceprogram` (Windows-only)
+
+Captures real CDB + payload bytes for SCSI/ATA passthrough IOCTLs issued by another running process, via an inline hook on `ntdll.dll!NtDeviceIoControlFile`. Intended for recovering LibreDrive activation data for drive/firmware combinations DriveKit doesn't already have stored blobs for. See `drivekit traceprogram --help`.
+
 ---
 
 ## Pending Research

@@ -27,6 +27,25 @@
 #include <string.h>
 #include <ctype.h>
 
+/* ---- color (same palette as the PCAP Explorer - drivekit_pcap.h) ----
+   Guarded so this header stays standalone-includable; when built as part
+   of drivekit.c, drivekit_pcap.h is included first and these are simply
+   reused rather than redefined. */
+#ifndef C_RESET
+#define C_RESET     "\x1b[0m"
+#define C_BOLD      "\x1b[1m"
+#define C_DIM       "\x1b[2m"
+#define C_RED       "\x1b[31m"
+#define C_GREEN     "\x1b[32m"
+#define C_YELLOW    "\x1b[33m"
+#define C_CYAN      "\x1b[36m"
+#define C_BRED      "\x1b[1;31m"
+#define C_BGREEN    "\x1b[1;32m"
+#define C_BYELLOW   "\x1b[1;33m"
+#define C_BCYAN     "\x1b[1;36m"
+#define C_HDR       "\x1b[1;36m"
+#endif
+
 /* ---- data model ---- */
 
 #define TL_MAX_BLOCKS_PER_IOCTL 4   /* CDB/TASKFILE/RawInput, OUT payload, IN payload - 3 is the real max, 4 for headroom */
@@ -283,6 +302,15 @@ static int tl_parse_log(const char *path, TlBlockArray *out) {
 
 /* ---- display ---- */
 
+/* Colors a "Result:" line (e.g. "OK (0x00000000), BytesReturned=256",
+   "FAILED (0x...)", "STATUS_PENDING (...)") by its leading word - mirrors
+   dkpc_status_color()'s green/yellow/red scheme in the PCAP Explorer. */
+static const char *tl_result_color(const char *result_line) {
+    if (!strncmp(result_line, "OK", 2))             return C_BGREEN;
+    if (!strncmp(result_line, "STATUS_PENDING", 14)) return C_BYELLOW;
+    return C_BRED;
+}
+
 static void tl_print_summary(const TlBlockArray *arr, FILE *out) {
     /* small fixed table: opcode counts 0..255, plus one bucket for "no opcode" */
     int counts[256];
@@ -296,26 +324,29 @@ static void tl_print_summary(const TlBlockArray *arr, FILE *out) {
         else counts[op]++;
     }
 
-    fprintf(out, "%d IOCTL block(s) total\n\n", arr->count);
-    fprintf(out, "Opcode  Name                  Count\n");
-    fprintf(out, "------  --------------------  -----\n");
+    fprintf(out, C_BOLD "%d" C_RESET " IOCTL block(s) total\n\n", arr->count);
+    fprintf(out, C_DIM "Opcode  Name                  Count" C_RESET "\n");
+    fprintf(out, C_DIM "------  --------------------  -----" C_RESET "\n");
     for (i = 0; i < 256; i++) {
         if (counts[i] > 0) {
-            fprintf(out, "0x%02X    %-21s %d\n", i, tl_opcode_name(i), counts[i]);
+            fprintf(out, C_YELLOW "0x%02X" C_RESET "    " C_CYAN "%-21s" C_RESET " %d\n",
+                i, tl_opcode_name(i), counts[i]);
         }
     }
     if (none_count > 0) {
-        fprintf(out, "  ?     %-21s %d\n", "?", none_count);
+        fprintf(out, C_DIM "  ?     %-21s" C_RESET " %d\n", "?", none_count);
     }
     fprintf(out, "\n");
 }
 
 static void tl_print_hex_oneline(FILE *out, const TlHexBlock *hb, size_t maxbytes) {
     size_t i, n;
-    if (!hb) { fprintf(out, "(none)"); return; }
+    if (!hb) { fprintf(out, C_DIM "(none)" C_RESET); return; }
     n = hb->captured < maxbytes ? hb->captured : maxbytes;
+    fprintf(out, C_DIM);
     for (i = 0; i < n; i++) fprintf(out, "%02x ", hb->data[i]);
     if (hb->captured > n) fprintf(out, "...");
+    fprintf(out, C_RESET);
 }
 
 static void tl_print_list(const TlBlockArray *arr, FILE *out, int opcode_filter /* -1 = no filter */) {
@@ -333,30 +364,32 @@ static void tl_print_list(const TlBlockArray *arr, FILE *out, int opcode_filter 
         outp = tl_block_find(b, "OUT payload (request)");
         inp = tl_block_find(b, "IN payload (response)");
 
-        fprintf(out, "[%4d] %s  %-18s CDB: ", b->index, b->timestamp, tl_opcode_name(op));
+        fprintf(out, C_DIM "[%4d] %s" C_RESET "  " C_YELLOW "%-18s" C_RESET " CDB: ",
+            b->index, b->timestamp, tl_opcode_name(op));
         tl_print_hex_oneline(out, cdb, 16);
-        if (outp) fprintf(out, "  [OUT=%luB]", (unsigned long)outp->length);
-        if (inp) fprintf(out, "  [IN=%luB]", (unsigned long)inp->length);
-        fprintf(out, "  -> %s\n", b->result_line);
+        if (outp) fprintf(out, C_CYAN "  [OUT=%luB]" C_RESET, (unsigned long)outp->length);
+        if (inp) fprintf(out, C_CYAN "  [IN=%luB]" C_RESET, (unsigned long)inp->length);
+        fprintf(out, "  -> %s%s" C_RESET "\n", tl_result_color(b->result_line), b->result_line);
     }
 }
 
 static void tl_print_detail(const TlIoctlBlock *b, FILE *out) {
     int i, j;
-    fprintf(out, "==== IOCTL %s at %s (handle=%s) ====\n", b->ioctl_code, b->timestamp, b->handle);
-    fprintf(out, "  Mode: %s\n", b->mode_line);
+    fprintf(out, C_HDR "==== IOCTL %s at %s (handle=%s) ====" C_RESET "\n",
+        b->ioctl_code, b->timestamp, b->handle);
+    fprintf(out, "  Mode: " C_CYAN "%s" C_RESET "\n", b->mode_line);
     for (i = 0; i < b->block_count; i++) {
         const TlHexBlock *hb = &b->blocks[i];
-        fprintf(out, "  %s (%lu bytes):\n", hb->label, (unsigned long)hb->length);
+        fprintf(out, "  " C_BYELLOW "%s" C_RESET " (%lu bytes):\n", hb->label, (unsigned long)hb->length);
         for (j = 0; (size_t)j < hb->captured; j += 16) {
             int k, linemax = (j + 16 < (int)hb->captured) ? j + 16 : (int)hb->captured;
-            fprintf(out, "    %04x: ", j);
+            fprintf(out, C_DIM "    %04x: " C_RESET, j);
             for (k = j; k < linemax; k++) fprintf(out, "%02x ", hb->data[k]);
             fprintf(out, "\n");
         }
     }
-    fprintf(out, "  Result: %s\n", b->result_line);
-    fprintf(out, "====\n");
+    fprintf(out, "  Result: %s%s" C_RESET "\n", tl_result_color(b->result_line), b->result_line);
+    fprintf(out, C_HDR "====" C_RESET "\n");
 }
 
 /* ---- extraction ---- */
@@ -483,12 +516,12 @@ static int dk_tracelog_browse(const char *path) {
         return 2;
     }
 
-    printf("Loaded %d IOCTL block(s) from %s\n", arr.count, path);
+    printf(C_HDR "Loaded %d IOCTL block(s)" C_RESET " from %s\n", arr.count, path);
     tl_print_summary(&arr, stdout);
-    printf("Type 'l' to list, 'd N' for detail, 'x N file [cdb|out|in]' to extract, 'q' to quit.\n");
+    printf(C_DIM "Type 'l' to list, 'd N' for detail, 'x N file [cdb|out|in]' to extract, 'q' to quit." C_RESET "\n");
 
     for (;;) {
-        printf("> ");
+        printf(C_BCYAN "> " C_RESET);
         fflush(stdout);
         if (!fgets(line, sizeof(line), stdin)) break;
         tl_rstrip(line);

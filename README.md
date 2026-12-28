@@ -1480,6 +1480,8 @@ This is a developer anecdote, **not** a DriveKit CLI command or an extra step us
 
 **greg1wto** — provided the tools we needed to perform Wireshark/USBPcap capture analysis, which combined with Pioneer updater reverse engineering made the NAND write protocol analysis possible.
 
+**Samaron** — Linux testing, probing and invaluable help throughout the project.
+
 Thank you for the inspiration and help from cxplay, Sayaka, Coopervid, blackened2687, MakeMKV Forum and cdrinfo.pl
 
 **Special thanks (flash tool community):**

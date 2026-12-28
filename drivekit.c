@@ -11731,7 +11731,9 @@ int main(int argc, char *argv[])
         printf("  MattJackson     Decrypted the kernel file and identified the\n");
         printf("                  patch locations required for successful downgrade\n");
         printf("                  below version lock. Shared code openly and has\n");
-        printf("                  been invaluable helping everyone with problems.\n\n");
+        printf("                  been invaluable helping everyone with problems.\n");
+        printf("  Samaron         Linux testing, probing and invaluable help\n");
+        printf("                  throughout the project\n\n");
 
         printf("  BDRFlash special thanks:\n");
         printf("  Pat LaVarre, >NIL<, Agent Smith, Liggy, Mike Chen,\n");

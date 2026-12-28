@@ -1482,7 +1482,17 @@ This is a developer anecdote, **not** a DriveKit CLI command or an extra step us
 
 **Samaron** — Linux testing, probing and invaluable help throughout the project.
 
-Thank you for the inspiration and help from cxplay, Sayaka, Coopervid, blackened2687, MakeMKV Forum and cdrinfo.pl
+**blackened2687** — Author of BDRFlash/AutoFlasher; a Pioneer flash protocol pioneer.
+
+**cxplay** — Contributed a 1.4GB+ firmware archive, the S9330360/361 discovery, and the serial-number year-encoding formula.
+
+**Sayaka** — Firmware-hunting methodology and the BDR-UD04 UHD confirmation.
+
+**Coopervid** — Support, testing, and community liaison.
+
+**MakeMKV community** — Drive testing and firmware contributions.
+
+Thank you also for the inspiration and help from cdrinfo.pl.
 
 **Special thanks (flash tool community):**
 Pat LaVarre, >NIL<, Agent Smith, Liggy, Mike Chen, ala42, czary2mary, jadburner, cvs, alexx12345, seku, Leman39, wujooj, jurireal, alphaville0527, SnowFox, Kirby, haysey70, Majestic12, elflorek, floppydumper, redwine, cryptojoe3737, TeddyRaspin, asmcom, payalnik23, aliter404

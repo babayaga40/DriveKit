@@ -4234,6 +4234,272 @@ static int fw_rev_confirmed(const char *live_rev, const char **confirmed, int n)
     return 0;
 }
 
+/* ---- Generic post-cutoff cold-unlock + two-stage LOG SELECT ----
+   Added 2026-12-29 alongside the second confirmed post-cutoff platform
+   (0x9331/ID05, BDR-XD08U). fw106_logselect (below, inside
+   libredrive_activate()) is the original hand-written implementation for
+   the FIRST confirmed post-cutoff platform, 0x8D31/ID69 -- it is left
+   completely untouched on purpose: it's the one path we have the most
+   real-hardware mileage on, and there's no reason to risk it for a
+   refactor. This function is the same sequence, parameterized, so each
+   NEW post-cutoff platform going forward only needs its own small set of
+   constants instead of a ~370-line copy-paste.
+
+   What's a parameter (differs per platform, all independently confirmed
+   from real captures so far):
+     - expect_platform8 : the 8-char "DDDDKKKK" string RB 0xF1 must show
+                           (e.g. "9331ID05"), gates against sending this
+                           platform's blobs to the wrong drive
+     - fw_list/fw_count : confirmed-compatible firmware revisions
+     - ls1_blob/ls1_len, ls2_blob/ls2_len : the two LOG SELECT payloads
+     - trig_offset      : WB 0x93 trigger buffer offset (varies per
+                           platform; the 4-byte trigger PAYLOAD itself,
+                           0x00A103E4, is the engine-load address and is
+                           NOT a parameter -- confirmed identical across
+                           both platforms seen so far)
+     - check_offset     : RB 0x93 pre/post-trigger "MMkv" check offset
+     - verify_off_cold  : RB 0x77 verify offset after a full cold run
+     - verify_off_active: RB 0x77 verify offset after an already-active
+                           resend (shortcut path). NOT independently
+                           confirmed for any platform besides 0x8D31/ID69
+                           as of 2026-12-29 -- it's a read-only verify, so
+                           an unconfirmed value here can only misreport
+                           success/failure, never touch the drive, but
+                           treat a "success" through this specific branch
+                           on a new platform as unverified until a real
+                           already-active rerun confirms it.
+     - label            : used only in log output
+
+   What's a fixed constant inside the function (confirmed identical across
+   both platforms, not expected to vary): the knock (3B 02 41 A5 AA AA),
+   the trigger payload (00 A1 03 E4), the RB 0xF4/SET CD SPEED/GET EVENT
+   STATUS/READ DISC STRUCTURE housekeeping, and the ~2.7s post-stage-1
+   settle delay. If a future platform turns out to need a different value
+   for any of these, promote it to a parameter then -- don't guess now. */
+static int ld_coldunlock_logselect(
+    const char *expect_platform8,
+    const char **fw_list, int fw_count,
+    const UCHAR *ls1_blob, size_t ls1_len,
+    const UCHAR *ls2_blob, size_t ls2_len,
+    DWORD trig_offset, DWORD check_offset,
+    DWORD verify_off_cold, DWORD verify_off_active,
+    const char *label)
+{
+    UCHAR buf77[4] = {0};
+    UCHAR s77[SENSE_SIZE] = {0};
+
+    /* ---- Firmware/platform gate, same philosophy as fw106_logselect's own ---- */
+    {
+        UCHAR f1gate_buf[48] = {0};
+        UCHAR f1gate_sense[SENSE_SIZE] = {0};
+        rb_data(0xF1, 0x000000, f1gate_buf, 48, f1gate_sense);
+
+        int platform_ok = (f1gate_buf[16]=='S' && f1gate_buf[17]=='A' && f1gate_buf[18]=='T' &&
+                           !memcmp(f1gate_buf+20, expect_platform8, 8));
+        int rev_ok = fw_rev_confirmed(g_liveFwRev, fw_list, fw_count);
+
+        printf("[LD]   Firmware gate (%s): platform='%.8s' rev='%s' (confirmed: %.8s)\n",
+               label, f1gate_buf+20, g_liveFwRev, expect_platform8);
+
+        if (!platform_ok || !rev_ok) {
+            printf("[LD] REFUSING to send cold-unlock sequence: this firmware/platform does not\n");
+            printf("[LD] match a build this sequence has a confirmed blob pair for.\n");
+            if (!g_force) {
+                printf("[LD] Use --force to send it anyway (not recommended without a fresh capture\n");
+                printf("[LD] confirming this build's real sequence first).\n\n");
+                return 1;
+            }
+            printf("[LD] --force specified, continuing anyway.\n\n");
+        }
+    }
+
+    printf("[LD] Activating via cold unlock + two-stage LOG SELECT (%s)...\n", label);
+    fflush(stdout);
+    {
+        /* ---- Pre-unlock: confirm 0xB0 is still locked (diagnostic only) ---- */
+        {
+            UCHAR pre_cdb[12] = {0x3C,0x02,0xB0,0x00,0x00,0x04,0x00,0x00,0xA4,0x00,0x00,0x00};
+            UCHAR pre_buf[164] = {0};
+            UCHAR pre_sense[SENSE_SIZE] = {0};
+            int   pre_st = 0;
+            send_scsi(g_hDrive, pre_cdb, 12, pre_buf, 164,
+                      SCSI_IOCTL_DATA_IN, pre_sense, &pre_st);
+            printf("[LD]   RD_BUF 0xB0 @ 0x000004 (pre-unlock, expect FAIL): %s\n",
+                   pre_st == 0 ? "GOOD" : "FAILED (expected)");
+
+            UCHAR rs0_cdb[6] = {0x03,0x00,0x00,0x00,0x40,0x00};
+            UCHAR rs0_buf[22] = {0};
+            UCHAR rs0_sense[SENSE_SIZE] = {0};
+            int   rs0_st = 0;
+            send_scsi(g_hDrive, rs0_cdb, 6, rs0_buf, 22,
+                      SCSI_IOCTL_DATA_IN, rs0_sense, &rs0_st);
+            printf("[LD]   REQUEST SENSE: SK=%02X ASC=%02X\n",
+                   rs0_buf[2]&0x0F, rs0_buf[12]);
+        }
+
+        /* WRITE BUFFER 0x41 @ 0xA5AAAA, 0 bytes: unlocks 0xB0 for reading.
+           Fixed constant -- confirmed identical across both platforms. */
+        UCHAR unlock_cdb[12] = {0x3B,0x02,0x41,0xA5,0xAA,0xAA,0x00,0x00,0x00,0x00,0x00,0x00};
+        UCHAR unlock_sense[SENSE_SIZE] = {0};
+        int   unlock_st = 0;
+        send_scsi(g_hDrive, unlock_cdb, 12, NULL, 0,
+                  SCSI_IOCTL_DATA_OUT, unlock_sense, &unlock_st);
+        printf("[LD]   WRITE BUFFER 0x41 @ 0xA5AAAA (unlock): %s\n",
+               unlock_st == 0 ? "GOOD" : "FAIL");
+
+        {
+            UCHAR b0_buf[164] = {0};
+            UCHAR b0_sense[SENSE_SIZE] = {0};
+            rb_data(0xB0, 0x500000, b0_buf, 164, b0_sense);
+            printf("[LD]   RD_BUF 0xB0 @ 0x500000 (164): %02X %02X %02X %02X ...\n",
+                   b0_buf[0], b0_buf[1], b0_buf[2], b0_buf[3]);
+        }
+
+        /* ---- Already-active check: RB 0x93 @ check_offset ----
+           Platform-specific offset; mechanism confirmed to generalize
+           structurally (double read, both "MMkv" = already active). */
+        int ld_already_active = 0;
+        {
+            UCHAR s93_buf[4] = {0};
+            UCHAR s93_sense[SENSE_SIZE] = {0};
+            rb_data(0x93, check_offset, s93_buf, 4, s93_sense);
+            printf("[LD]   RD_BUF 0x93 @ 0x%06lX (pre-trigger): %02X %02X %02X %02X\n",
+                   (unsigned long)check_offset, s93_buf[0], s93_buf[1], s93_buf[2], s93_buf[3]);
+            if (s93_buf[0]==0x4D && s93_buf[1]==0x4D &&
+                s93_buf[2]==0x6B && s93_buf[3]==0x76) {
+                rb_data(0x93, check_offset, s93_buf, 4, s93_sense);
+                printf("[LD]   RD_BUF 0x93 @ 0x%06lX (confirm): %02X %02X %02X %02X\n",
+                       (unsigned long)check_offset, s93_buf[0], s93_buf[1], s93_buf[2], s93_buf[3]);
+                if (s93_buf[0]==0x4D && s93_buf[1]==0x4D &&
+                    s93_buf[2]==0x6B && s93_buf[3]==0x76) {
+                    ld_already_active = 1;
+                    printf("[LD]   \"MMkv\" on both reads -- already active, skipping stage-1/trigger.\n");
+                }
+            }
+        }
+
+        if (!ld_already_active) {
+            {
+                UCHAR inq_cdb[6] = {0x12,0x00,0x00,0x00,0x60,0x00};
+                UCHAR inq_buf[96] = {0};
+                UCHAR inq_sense[SENSE_SIZE] = {0};
+                int   inq_st = 0;
+                send_scsi(g_hDrive, inq_cdb, 6, inq_buf, 96,
+                          SCSI_IOCTL_DATA_IN, inq_sense, &inq_st);
+
+                UCHAR f1_buf[48] = {0};
+                UCHAR f1_sense[SENSE_SIZE] = {0};
+                rb_data(0xF1, 0x000000, f1_buf, 48, f1_sense);
+            }
+
+            /* LOG SELECT stage-1 */
+            UCHAR ls1_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00};
+            UCHAR ls1_sense[SENSE_SIZE] = {0};
+            int   ls1_st = 0;
+            send_scsi(g_hDrive, ls1_cdb, 12,
+                      (UCHAR *)ls1_blob, (DWORD)ls1_len,
+                      SCSI_IOCTL_DATA_OUT, ls1_sense, &ls1_st);
+            printf("[LD]   LOG SELECT stage-1 (%zuB): %s\n", ls1_len, ls1_st == 0 ? "GOOD" : "FAIL");
+
+            /* WRITE BUFFER 0x93 @ trig_offset, 4-byte trigger = fixed
+               engine-load address 0x00A103E4 (confirmed identical across
+               both platforms so far). */
+            UCHAR trig_cdb[12] = {0x3B,0x02,0x93,
+                                   (UCHAR)((trig_offset>>16)&0xFF),
+                                   (UCHAR)((trig_offset>>8)&0xFF),
+                                   (UCHAR)(trig_offset&0xFF),
+                                   0x00,0x00,0x04,0x00,0x00,0x00};
+            UCHAR trig_payload[4] = {0x00,0xA1,0x03,0xE4};
+            UCHAR trig_sense[SENSE_SIZE] = {0};
+            int   trig_st = 0;
+            send_scsi(g_hDrive, trig_cdb, 12, trig_payload, 4,
+                      SCSI_IOCTL_DATA_OUT, trig_sense, &trig_st);
+            printf("[LD]   WRITE BUFFER 0x93 @ 0x%06lX (trigger): %s\n",
+                   (unsigned long)trig_offset, trig_st == 0 ? "GOOD" : "FAIL");
+
+            {
+                UCHAR e3_buf[32] = {0};
+                UCHAR e3_sense[SENSE_SIZE] = {0};
+                rb_data(0xE3, 0x000000, e3_buf, 32, e3_sense);
+                printf("[LD]   RD_BUF 0xE3 @ 0x000000: %02X %02X %02X %02X ... \"%.4s\"\n",
+                       e3_buf[0], e3_buf[1], e3_buf[2], e3_buf[3], &e3_buf[12]);
+            }
+
+            {
+                UCHAR s93b_buf[4] = {0};
+                UCHAR s93b_sense[SENSE_SIZE] = {0};
+                rb_data(0x93, check_offset, s93b_buf, 4, s93b_sense);
+                rb_data(0x93, check_offset, s93b_buf, 4, s93b_sense);
+                printf("[LD]   RD_BUF 0x93 @ 0x%06lX (post-trigger): %02X %02X %02X %02X \"%.4s\"\n",
+                       (unsigned long)check_offset,
+                       s93b_buf[0], s93b_buf[1], s93b_buf[2], s93b_buf[3], s93b_buf);
+            }
+        }
+
+        {
+            UCHAR f4_buf[256] = {0};
+            UCHAR f4_sense[SENSE_SIZE] = {0};
+            rb_data(0xF4, 0x000000, f4_buf, 256, f4_sense);
+        }
+
+        UCHAR scs2_cdb[12] = {0xBB,0x00,0xFF,0xFF,0xFF,0xFF,0x00,0x00,0x00,0x00,0x83,0x00};
+        UCHAR scs2_sense[SENSE_SIZE] = {0};
+        int   scs2_st = 0;
+        send_scsi(g_hDrive, scs2_cdb, 12, NULL, 0,
+                  SCSI_IOCTL_DATA_IN, scs2_sense, &scs2_st);
+
+        printf("[LD]   Waiting for firmware to process microcode (~2.7s, matches real capture)...\n");
+        fflush(stdout);
+        Sleep(2700);
+
+        UCHAR ges_cdb[12] = {0x4A,0x01,0x00,0x00,0x5A,0x00,0x00,0x00,0x08,0x00,0x00,0x00};
+        UCHAR ges_buf[8] = {0};
+        UCHAR ges_sense[SENSE_SIZE] = {0};
+        int   ges_st = 0;
+        send_scsi(g_hDrive, ges_cdb, 12, ges_buf, 8,
+                  SCSI_IOCTL_DATA_IN, ges_sense, &ges_st);
+
+        UCHAR rds_cdb2[12] = {0xAD,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00};
+        UCHAR rds_buf2[32] = {0};
+        UCHAR rds_sense2[SENSE_SIZE] = {0};
+        int   rds_st2 = 0;
+        send_scsi(g_hDrive, rds_cdb2, 12, rds_buf2, 32,
+                  SCSI_IOCTL_DATA_IN, rds_sense2, &rds_st2);
+
+        /* LOG SELECT stage-2 */
+        UCHAR ls2_cdb[12] = {0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x07,0x30,0x00,0x00,0x00};
+        UCHAR ls2_sense[SENSE_SIZE] = {0};
+        int   ls2_st = 0;
+        send_scsi(g_hDrive, ls2_cdb, 12,
+                  (UCHAR *)ls2_blob, (DWORD)ls2_len,
+                  SCSI_IOCTL_DATA_OUT, ls2_sense, &ls2_st);
+        printf("[LD]   LOG SELECT stage-2 (%zuB): %s\n", ls2_len, ls2_st == 0 ? "GOOD" : "FAIL");
+
+        {
+            DWORD verify_off = ld_already_active ? verify_off_active : verify_off_cold;
+            memset(buf77, 0, 4);
+            rb_data(0x77, verify_off, buf77, 4, s77);
+            printf("[LD]   RB 0x77 @ 0x%06lX: %02X %02X %02X %02X\n",
+                   (unsigned long)verify_off, buf77[0], buf77[1], buf77[2], buf77[3]);
+            if (buf77[0]==0xAA && buf77[1]==0x0B &&
+                buf77[2]==0xE0 && buf77[3]==0xFF) {
+                printf("[LD] LibreDrive ACTIVE (AA 0B E0 FF) -- %s path (%s)\n\n",
+                       ld_already_active ? "already-active resend" : "cold unlock", label);
+                if (ld_already_active) {
+                    printf("[LD]   NOTE: verified via the already-active offset, which for this\n");
+                    printf("[LD]   platform has not yet been independently confirmed from a real\n");
+                    printf("[LD]   capture -- treat this specific result as provisional.\n\n");
+                }
+                return 0;
+            }
+        }
+    }
+
+    printf("[LD]   Post-cutoff cold-unlock activation failed (%s).\n", label);
+    printf("[LD]   Power-cycle the drive (unplug 30s) and retry.\n\n");
+    return 1;
+}
+
 static int libredrive_activate(void) {
     UCHAR buf77[4] = {0};
     UCHAR s77[SENSE_SIZE] = {0};
@@ -4612,6 +4878,29 @@ static int libredrive_activate(void) {
         fflush(stdout);
 
         if (!is_pre_cutoff) {
+            /* Platform routing for the post-cutoff generation, added
+               2026-12-29. Date already settled "this is post-cutoff" above
+               -- g_driveID/g_kernelID (populated earlier, see the RB 0xF1
+               probe near the top of this function) only decide WHICH
+               platform's cold-unlock sequence to send, never generation.
+               0x8D31/ID69 keeps using the original, untouched fw106_logselect
+               label (the one path with the most real-hardware mileage).
+               Anything else recognized goes through the new generic
+               ld_coldunlock_logselect(). Anything NOT recognized here falls
+               through to fw106_logselect's own platform gate, which will
+               correctly refuse it (same safe-by-default behavior as before
+               this change -- fw106_logselect's gate doesn't know about
+               0x9331, so it would refuse that too if reached by mistake). */
+            if (g_driveID == 0x9331 && strncmp(g_kernelID, "ID05", 4) == 0) {
+                static const char *fw_9331_05[] = { "1.04" };
+                return ld_coldunlock_logselect(
+                    "9331ID05", fw_9331_05, 1,
+                    logsel_9331_05_104_1, 0x500,
+                    logsel2_9331_05_104, 0x730,
+                    0x00AA86, 0x3C4E0C,
+                    0x120200, 0x120100,
+                    "0x9331/ID05 BDR-XD08U fw1.04");
+            }
             goto fw106_logselect;
         }
     }
@@ -4819,11 +5108,29 @@ static int libredrive_activate(void) {
                    Linux) -- blob1 alone activated the drive and produced a correctly
                    decrypted UHD rip. blob2 remains unused. */
                 static const char *fw_8f01_43[]  = { "1.02" };
-                int is_id05    = (strncmp(g_kernelID, "ID05", 4) == 0);
+                /* 0x8A10/GENE: confirmed 2026-12-29 from a real MakeMKV session
+                   capture (drivekit traceprogram, ntdll-level hook). Kernel ID
+                   for this platform is the 7-char string "GENERAL", not the
+                   usual 4-char "IDxx" pattern -- g_kernelID only ever captures
+                   the first 4 bytes of that field, so it's tracked as "GENE"
+                   here (still a unique 4-byte key). fw 1.14 only, until
+                   another revision is captured and byte-diffed. */
+                static const char *fw_8a10_gene[] = { "1.14" };
+                /* 2026-12-29: narrowed to also require g_driveID == 0x8D31. Was
+                   kernelID-only ("ID05") until now, which was safe only because
+                   0x8D31/ID05 was the sole drive seen with this kernel ID. That's
+                   no longer true: 0x9331/ID05 (post-cutoff, its own LOG SELECT
+                   path) was confirmed the same night and happens to share BOTH
+                   this kernelID AND the exact same firmware string "1.04" -- a
+                   kernelID-only check could have sent this platform's MODE SELECT
+                   blob + WB patch to a 0x9331 drive if date detection ever fell
+                   back to the unreliable RB 0x77 heuristic. */
+                int is_id05    = (g_driveID == 0x8D31 && strncmp(g_kernelID, "ID05", 4) == 0);
                 int is_8b30_69 = (g_driveID == 0x8B30 && strncmp(g_kernelID, "ID69", 4) == 0);
                 int is_8801_58 = (g_driveID == 0x8801 && strncmp(g_kernelID, "ID58", 4) == 0);
                 int is_8d31_69 = (g_driveID == 0x8D31 && strncmp(g_kernelID, "ID69", 4) == 0);
                 int is_8f01_43 = (g_driveID == 0x8F01 && strncmp(g_kernelID, "ID43", 4) == 0);
+                int is_8a10_gene = (g_driveID == 0x8A10 && strncmp(g_kernelID, "GENE", 4) == 0);
                 int fw_ok_8b30_69 = fw_rev_confirmed(g_liveFwRev, fw_8b30_69,
                                                       sizeof(fw_8b30_69)/sizeof(fw_8b30_69[0]));
                 int fw_ok_8801_58 = fw_rev_confirmed(g_liveFwRev, fw_8801_58,
@@ -4834,6 +5141,8 @@ static int libredrive_activate(void) {
                                                       sizeof(fw_8d31_05)/sizeof(fw_8d31_05[0]));
                 int fw_ok_8f01_43 = fw_rev_confirmed(g_liveFwRev, fw_8f01_43,
                                                       sizeof(fw_8f01_43)/sizeof(fw_8f01_43[0]));
+                int fw_ok_8a10_gene = fw_rev_confirmed(g_liveFwRev, fw_8a10_gene,
+                                                      sizeof(fw_8a10_gene)/sizeof(fw_8a10_gene[0]));
                 UCHAR ms_cdb[10] = {0x55, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
                 const UCHAR *ms_blob;
                 size_t ms_blob_len;
@@ -4858,7 +5167,11 @@ static int libredrive_activate(void) {
                     ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
                     ms_blob = ms_8d31_id69_104_blob; ms_blob_len = sizeof(ms_8d31_id69_104_blob);
                     ms_variant_label = "0x8D31/ID69 @ fw 1.04 blob (0x4E0, drive's own capture)";
-                } else if (is_id05 || is_8801_58 || is_8b30_69 || is_8d31_69 || is_8f01_43) {
+                } else if (is_8a10_gene && fw_ok_8a10_gene) {
+                    ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
+                    ms_blob = ms_8a10_gene_blob1; ms_blob_len = sizeof(ms_8a10_gene_blob1);
+                    ms_variant_label = "0x8A10/GENE blob1 (0x4E0, drive's own capture, fw 1.14)";
+                } else if (is_id05 || is_8801_58 || is_8b30_69 || is_8d31_69 || is_8f01_43 || is_8a10_gene) {
                     printf("[LD]   Platform 0x%04X/%s matches a known platform+kernelID, but firmware\n",
                            (unsigned)g_driveID, g_kernelID);
                     printf("[LD]   '%s' hasn't been confirmed for its blob -- refusing to assume it matches.\n",
@@ -6103,6 +6416,8 @@ static void print_supported_drives(void) {
         { "0x8D31", "ID69", "PIONEER BDR-BDS7 (XD07U)", "pre-cutoff",  "1.04" },
         { "0x8D31", "ID69", "PIONEER BDR-BDS7 (XD07U)", "post-cutoff", "1.06, 1.05 (requires exact platform+fw-revision match)" },
         { "0x8F01", "ID43", "PIONEER BDR-212T (S12U)",  "pre-cutoff",  "1.02 (single-stage MODE SELECT, drive's own capture)" },
+        { "0x8A10", "GENE", "PIONEER BDR-UD04",         "pre-cutoff",  "1.14 (single-stage MODE SELECT, drive's own capture)" },
+        { "0x9331", "ID05", "PIONEER BDR-XD08U",        "post-cutoff", "1.04 (knock + two-stage LOG SELECT, drive's own capture)" },
     };
     size_t i;
     printf("=== Supported drives (LibreDrive activation) ===\n\n");
@@ -6124,6 +6439,9 @@ static void print_supported_drives(void) {
     printf("   - 0x8D31/ID05 currently sends only its first-stage MODE SELECT (confirmed\n");
     printf("     from a real fw 1.04 capture); a second stage was captured on a different,\n");
     printf("     unconfirmed blob previously and is not sent until that's redone properly.\n");
+    printf("   - 0x8A10's real kernel ID string is \"GENERAL\" (7 chars), not the usual\n");
+    printf("     4-char \"IDxx\" pattern -- shown/matched here as \"GENE\" since g_kernelID\n");
+    printf("     only ever captures the field's first 4 bytes.\n");
     printf("\n");
 }
 

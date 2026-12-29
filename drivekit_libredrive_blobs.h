@@ -1,54 +1,31 @@
 /* drivekit_libredrive_blobs.h - LibreDrive activation microcode blobs.
  *
- * Also includes logsel_xd07u_1_05 / logsel2_xd07u_1_05 (added 2026-12-21),
- * the fw-1.05-specific LOG SELECT stage-1/stage-2 pair for the same
- * platform+kernelID -- see their own comment below for details.
- *
- * All seven MODE SELECT / LOG SELECT microcode payloads used by
- * libredrive_activate() for the platforms drivekit has confirmed
- * activation sequences for (see `ripuhd --drives` / print_supported_drives()
- * in drivekit.c for the human-readable list). Moved out of drivekit.c on
- * 2026-12-20 purely to cut clutter -- these seven arrays alone were over
- * 700 lines of drivekit.c. No behavior change: every array keeps its exact
- * name, scope (file-scope static const, same as the three LOG SELECT blobs
- * already were), size and byte content. The four MODE SELECT blobs
- * (ms_8b30_id69_111_blob, ms_8801_id58_153_blob, ms_8d31_id69_104_blob, ms_id05_blob2)
- * used to be local statics declared inside libredrive_activate() itself;
- * promoting them to file scope here changes nothing observable (they were
- * never declared more than once, never shadowed, and are only ever read),
- * and lets all seven blobs live in one header instead of splitting between
- * a file-scope trio and a function-local quartet for no functional reason.
+ * MODE SELECT / LOG SELECT payloads used by libredrive_activate() in
+ * drivekit.c, one set per confirmed platform+kernelID+firmware
+ * combination. See `ripuhd --drives` (print_supported_drives() in
+ * drivekit.c) for the current list of supported drives.
  *
  * Included once by drivekit.c, before libredrive_activate() is defined.
+ *
+ * This is volatile RAM-only microcode for LibreDrive by MakeMKV -
+ * http://www.makemkv.com/libredrive/
+ * Copyright (c) MakeMKV team, all rights reserved.
+ * For use by LGPL LibDriveIo only.
  */
 
-/* LibreDrive LOG SELECT/MODE SELECT microcode blobs for Pioneer BDR-XD07U fw 1.06.
-   Captured from MakeMKV USB traffic. Plaintext H8S/2600 machine code.
+/* MODE SELECT/LOG SELECT microcode for 0x8D31/ID69 (PIONEER BDR-BDS7 /
+   XD07U), fw 1.06, post-cutoff.
 
-   CORRECTED 2026-12-19: there are genuinely THREE separate blobs here, not
-   one corrupted one -- an earlier pass this session wrongly concluded the
-   original 1280-byte logsel_xd07u_1_06 was a truncated version of a
-   1904-byte capture and overwrote it. Both arrays were independently
-   verified byte-for-byte against real MakeMKV captures afterward:
+   modesel_xd07u_1_06_warm[0x770]: "warm" quick-activation MODE SELECT
+   blob, for a drive already unlocked earlier in the same power cycle.
+   Not currently sent automatically -- see libredrive_activate().
 
-     modesel_xd07u_1_06_warm[0x770] (1904 bytes, header 07 6E): sent via
-       MODE SELECT(10) (opcode 0x55) in the "warm" quick-activation path,
-       used when the drive is already unlocked from earlier in the power
-       cycle. Verified against capture transaction #57 (CDB
-       55 10 00 00 00 00 00 07 70 00 00 00), byte-for-byte.
+   logsel_xd07u_1_06[0x500]: LOG SELECT stage-1, part of the cold unlock
+   sequence (knock -> this -> WB 0x93 trigger -> stage-2 below -> RB 0x77
+   verify).
 
-     logsel_xd07u_1_06[0x500] (1280 bytes, header 04 FE): LOG SELECT
-       stage-1, sent via LOG SELECT (opcode 0x4C) as part of the cold
-       unlock sequence (WRITE BUFFER 0x41 @ 0xA5AAAA unlock -> this
-       stage-1 LOG SELECT -> WRITE BUFFER 0x93 @ 0x00AA82 trigger
-       (payload 00 A1 03 E4) -> stage-2 LOG SELECT below -> RB 0x77 @
-       0x120200 verify). Verified byte-for-byte against capture
-       transaction #41 (CDB 4C 00 00 00 00 00 00 05 00 00 00 00).
-
-     logsel2_xd07u_1_06[0x730] (1840 bytes, header 07 2E): LOG SELECT
-       stage-2, full LibreDrive engine loaded at 0x00A103E4 (matching the
-       stage-1 trigger's payload exactly). Verified byte-for-byte against
-       capture transaction #50 (CDB 4C 00 00 00 00 00 00 07 30 00 00 00). */
+   logsel2_xd07u_1_06[0x730]: LOG SELECT stage-2, loads the full
+   LibreDrive engine. */
 static const UCHAR modesel_xd07u_1_06_warm[0x770] = {
     /* [0..1] = 07 6E = big-endian 2-byte LENGTH PREFIX (0x076E = 1902),
        i.e. "1902 bytes follow" -- which is exactly true (1904 total - 2).

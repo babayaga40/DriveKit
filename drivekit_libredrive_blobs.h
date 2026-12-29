@@ -12,7 +12,7 @@
  * 700 lines of drivekit.c. No behavior change: every array keeps its exact
  * name, scope (file-scope static const, same as the three LOG SELECT blobs
  * already were), size and byte content. The four MODE SELECT blobs
- * (ms_id69_blob, ms_8801_id58_blob, ms_8d31_id69_104_blob, ms_id05_blob2)
+ * (ms_8b30_id69_111_blob, ms_8801_id58_153_blob, ms_8d31_id69_104_blob, ms_id05_blob2)
  * used to be local statics declared inside libredrive_activate() itself;
  * promoting them to file scope here changes nothing observable (they were
  * never declared more than once, never shadowed, and are only ever read),
@@ -382,12 +382,18 @@ static const UCHAR logsel2_xd07u_1_06[0x730] = {
     0xDA,0x42,0x04,0xE6,0x54,0x03,0x0B,0xF1,0x71,0xFB,0x95,0xF4,0x9A,0x83,0x7E,0xD4
 };
 
-/* MakeMKV fw1.11 / ID69 and fw (pre-cutoff) / ID05 MODE SELECT microcode blob
-   (1248 = 0x4E0 bytes). Same blob used for BOTH ID69 (XD06U) and ID05 (XD07U)
-   pre-cutoff families — confirmed by comparing MakeMKV USB captures.
-   Captured from MakeMKV USB traffic against BDR-XD06U fw 1.11 (kernel ID69).
+/* MODE SELECT microcode blob for 0x8B30/ID69 (PIONEER BDR-XS06 / XD06U),
+   pre-cutoff, fw 1.11 (1248 = 0x4E0 bytes). Captured from MakeMKV USB
+   traffic against this exact drive.
+   2026-12-29: renamed from ms_id69_blob (no change to content) -- the old
+   name predated the 2026-12-19 correction below and was misleading: an
+   earlier version of this comment claimed this blob was also shared with
+   0x8D31/ID05 (XD07U), which turned out to be wrong (see the dispatch
+   code's own "CORRECTED 2026-12-19" comment) -- that platform has always
+   needed its own separate blob, ms_id05_blob1. This blob is specific to
+   0x8B30/ID69 only.
    © MakeMKV team, all rights reserved. For use by LGPL LibDriveIo only. */
-static const UCHAR ms_id69_blob[0x4E0] = {
+static const UCHAR ms_8b30_id69_111_blob[0x4E0] = {
     0x04, 0xDE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  /* 0x000 */
     0x54, 0x68, 0x69, 0x73, 0x20, 0x69, 0x73, 0x20, 0x76, 0x6F, 0x6C, 0x61, 0x74, 0x69, 0x6C, 0x65,  /* 0x010 */
     0x20, 0x52, 0x41, 0x4D, 0x2D, 0x6F, 0x6E, 0x6C, 0x79, 0x20, 0x6D, 0x69, 0x63, 0x72, 0x6F, 0x63,  /* 0x020 */
@@ -468,23 +474,15 @@ static const UCHAR ms_id69_blob[0x4E0] = {
     0x20, 0x6F, 0x6E, 0x6C, 0x79, 0x2E, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A,  /* 0x4D0 */
 };
 
-/* MODE SELECT blob for platform 0x8801/ID58 (PIONEER BD-RW BDR-211M,
-   fw 1.53 20/08/03) -- the "211M" drive. Captured directly from the
-   user's own real MakeMKV session, 2026-12-19 (real-capture txn 40,
-   uploaded as payload1_211m.bin). CONFIRMED NOT interchangeable with
-   ms_id69_blob below: byte-for-byte diff shows the first 208 bytes
-   (the plaintext "This is volatile RAM-only microcode..." header)
-   are identical, but 600 of the remaining 1040 bytes differ -- this
-   blob is platform-specific, not a generic pre-cutoff blob as
-   previously assumed. That wrong assumption is almost certainly why
-   activation kept failing on this drive even after the WB payload,
-   handler ptrs, and pre-MS command sequence were all confirmed to
-   match the real capture exactly: we were sending the WRONG platform's
-   microcode, which MODE SELECT accepts/rejects identically either way
-   (the SK=05/26 failure is expected regardless of blob content), but
-   which never actually loads into the drive's RAM, leaving RB 0x77
-   at all zeros instead of MMkv/LbDr. */
-static const UCHAR ms_8801_id58_blob[0x4E0] = {
+/* MODE SELECT blob for 0x8801/ID58 (PIONEER BDR-211/BDR-211M), pre-cutoff,
+   fw 1.53 (build 20/08/03). Captured from the user's own real MakeMKV
+   session, 2026-12-19.
+   2026-12-29: renamed from ms_8801_id58_blob (no change to content) to
+   the platform_kernel_fw naming convention, so a future fw 1.54 capture
+   (if confirmed to need its own blob) can sit alongside this one as
+   ms_8801_id58_154_blob without ambiguity.
+   © MakeMKV team, all rights reserved. For use by LGPL LibDriveIo only. */
+static const UCHAR ms_8801_id58_153_blob[0x4E0] = {
     0x04, 0xDE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  /* 0x000 */
     0x54, 0x68, 0x69, 0x73, 0x20, 0x69, 0x73, 0x20, 0x76, 0x6F, 0x6C, 0x61, 0x74, 0x69, 0x6C, 0x65,  /* 0x010 */
     0x20, 0x52, 0x41, 0x4D, 0x2D, 0x6F, 0x6E, 0x6C, 0x79, 0x20, 0x6D, 0x69, 0x63, 0x72, 0x6F, 0x63,  /* 0x020 */
@@ -575,7 +573,7 @@ static const UCHAR ms_8801_id58_blob[0x4E0] = {
    post-cutoff knock+LOG SELECT path (see that code elsewhere in this file).
    Downgrading this same physical drive to 1.04 produces the SAME platform+
    kernelID string but now needs the pre-cutoff MODE SELECT+WB path, with its
-   own blob -- byte-diffed against ms_id69_blob and ms_8801_id58_blob and
+   own blob -- byte-diffed against ms_8b30_id69_111_blob and ms_8801_id58_153_blob and
    confirmed genuinely distinct (not an accidental duplicate of either): the
    shared ~208-byte plaintext header matches, ~600 of the remaining ~1040
    bytes differ, consistent with each platform/firmware combination carrying

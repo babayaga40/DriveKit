@@ -4993,7 +4993,7 @@ static int libredrive_activate(void) {
 
         /* Step 3: MODE SELECT(10) with microcode blob.
            ID05 (XD07U): CDB 55 10 00 00 00 00 00 04 E0 00 — 0x4E0-byte blob (ms_id05_blob1).
-           ID69 (XD06U): CDB 55 10 00 00 00 00 00 04 E0 00 — 0x4E0-byte blob (ms_id69_blob).
+           ID69 (XD06U): CDB 55 10 00 00 00 00 00 04 E0 00 — 0x4E0-byte blob (ms_8b30_id69_111_blob).
            CORRECTED 2026-12-21: an earlier pass here assumed XD07U sends the SAME 0x720
            blob for both a first and second MODE SELECT. A real fw-1.04 capture confirms
            that was wrong: the first stage is its own distinct 0x4E0-byte blob (ms_id05_blob1,
@@ -5037,14 +5037,14 @@ static int libredrive_activate(void) {
                Dispatch is by PLATFORM + KERNEL ID together, not kernel ID alone
                or a single shared blob.
 
-               CORRECTED 2026-12-19: a prior pass here generalized ms_id69_blob
+               CORRECTED 2026-12-19: a prior pass here generalized ms_8b30_id69_111_blob
                (reverse-engineered from the 0x8B30/ID69 drive) into a single
                "generic pre-cutoff blob" also used for 0x8801/ID58 and any other
                platform, reasoning that since the overall SEQUENCE (MODE SELECT
                1248 bytes FAIL SK=05/26 -> REQUEST SENSE -> WB -> RB 0x77 verify)
                was identical across three real captures, the BLOB itself must be
                too. That was wrong: a real MakeMKV capture taken directly on the
-               8801/ID58 ("211M") drive and byte-diffed against ms_id69_blob shows
+               8801/ID58 ("211M") drive and byte-diffed against ms_8b30_id69_111_blob shows
                the first 208 bytes (the plaintext "This is volatile RAM-only
                microcode..." header) match, but 600 of the remaining 1040 bytes
                differ. The blob content IS platform-specific even though the
@@ -5057,12 +5057,12 @@ static int libredrive_activate(void) {
                payload, handler ptrs, and full pre-MS command sequence were all
                confirmed to match the real capture exactly.
                ID05 (XD07U): 0x4E0-byte blob (ms_id05_blob1), CDB param_len=0x04E0 (fw 1.04).
-               0x8B30/ID69: 0x4E0-byte blob (ms_id69_blob), CDB param_len=0x04E0.
-               0x8801/ID58 ("211M"): its own 0x4E0-byte blob (ms_8801_id58_blob),
+               0x8B30/ID69: 0x4E0-byte blob (ms_8b30_id69_111_blob), CDB param_len=0x04E0.
+               0x8801/ID58 ("211M"): its own 0x4E0-byte blob (ms_8801_id58_153_blob),
                  captured directly from this drive's own MakeMKV session.
                Anything else: REFUSED outright (2026-12-19) -- there is no safe
                fallback blob. A prior version of this code fell back to
-               ms_id69_blob with an "UNVERIFIED" label for any unrecognized
+               ms_8b30_id69_111_blob with an "UNVERIFIED" label for any unrecognized
                platform/kernelID, reasoning that MODE SELECT always fails the
                same expected way regardless of blob content so a wrong guess
                was at worst a silent verify-failure. That reasoning is only
@@ -5157,11 +5157,11 @@ static int libredrive_activate(void) {
                     ms_variant_label = "0x8F01/ID43 blob1 (0x4E0, drive's own capture, fw 1.02)";
                 } else if (is_8801_58 && fw_ok_8801_58) {
                     ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
-                    ms_blob = ms_8801_id58_blob; ms_blob_len = sizeof(ms_8801_id58_blob);
+                    ms_blob = ms_8801_id58_153_blob; ms_blob_len = sizeof(ms_8801_id58_153_blob);
                     ms_variant_label = "0x8801/ID58 blob (0x4E0, drive's own capture)";
                 } else if (is_8b30_69 && fw_ok_8b30_69) {
                     ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;
-                    ms_blob = ms_id69_blob; ms_blob_len = sizeof(ms_id69_blob);
+                    ms_blob = ms_8b30_id69_111_blob; ms_blob_len = sizeof(ms_8b30_id69_111_blob);
                     ms_variant_label = "0x8B30/ID69 blob (0x4E0)";
                 } else if (is_8d31_69 && fw_ok_8d31_69) {
                     ms_cdb[7] = 0x04; ms_cdb[8] = 0xE0;

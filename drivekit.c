@@ -6551,11 +6551,12 @@ static int cmd_ripuhd(void) {
             strncpy(iso_path, g_outFile, sizeof(iso_path)-1);
     }
     if (!iso_path[0] && !g_stream_rip) {
-        fprintf(stderr, "Usage: drivekit ripuhd E output.iso [--keydb keydb.cfg]\n");
-        fprintf(stderr, "       drivekit ripuhd E output.iso --keydb keydb.cfg --raw\n");
-        fprintf(stderr, "       drivekit ripuhd E --stream [--out movie.m2ts]\n");
-        fprintf(stderr, "       drivekit ripuhd --drives\n");
-        return 1;
+        /* No output filename given and not --stream -- default to
+           "output.iso" in the current directory rather than refusing,
+           since forgetting the filename (especially after using
+           --stream, which doesn't need one) is an easy slip. */
+        strncpy(iso_path, "output.iso", sizeof(iso_path)-1);
+        printf("  (no output filename given -- defaulting to %s)\n", iso_path);
     }
     /* --stream with --out: pick up output name from --out / g_outFile */
     if (g_stream_rip && !iso_path[0] && g_outFile[0])

@@ -9901,6 +9901,7 @@ static void print_help(void)
     printf("       --help             Show detailed --editor options\n");
     printf("  %sdisasm%s --file <firmware.bin> [--base <address>] [--out <file>]\n", HC_CMD, HC_RESET);
     printf("                       Low-level H8S disassembly and optional audits\n");
+    printf("  %shexedit%s <file>  Quick hex viewer/editor for any file (no drive, no save to disk)\n", HC_CMD, HC_RESET);
     printf("\n");
     printf("%sOther:%s\n", HC_HDR, HC_RESET);
     printf("  %sabout%s         About DriveKit and credits\n\n", HC_CMD, HC_RESET);
@@ -11796,6 +11797,7 @@ static int dk_pcap_command(int argc, char **argv)
 #include "drivekit_diag.h"     /* diag command (read-only 0xFC log + 0xA0 parameters) */
 #include "drivekit_f4.h"       /* f4scan command (read-only 0xF4 survey / offline analysis) */
 #include "drivekit_powerstats.h" /* powerstats command (read-only power/life counters) */
+#include "drivekit_hexedit.h"    /* hexedit command (standalone quick hex viewer/editor, any file) */
 #include "drivekit_ripbd.h"      /* ripbd command (regular, non-UHD Blu-ray rip) */
 #ifdef _WIN32
 #include "win/drivekit_traceprogram.h" /* traceprogram command (Windows-only, captures another process's passthrough IOCTLs) */
@@ -11962,6 +11964,13 @@ int main(int argc, char *argv[])
     if (strcmp(cmd, "fwbrowse")         == 0) return cmd_fwbrowse();
     if (strcmp(cmd, "encryptkernel") == 0) return cmd_encryptkernel();
     if (strcmp(cmd, "family")        == 0) return cmd_family();
+    if (strcmp(cmd, "hexedit")       == 0) {
+        if (!g_outFile[0]) {
+            fprintf(stderr, "Usage: drivekit hexedit <file>\n");
+            return 1;
+        }
+        return dk_hexedit_file(g_outFile);
+    }
 
     printf("\n");
     printf(" \xE2\x96\x84\xE2\x96\x80\xE2\x96\x84\xE2\x96\x84\xE2\x96\x84\xE2\x96\x84                                           \xE2\x96\x80\xE2\x96\x84\xE2\x96\x80\xE2\x96\x84\xE2\x96\x84 \xE2\x96\x84\xE2\x96\x88\xE2\x96\x84\xE2\x96\x80         \xE2\x96\x84\xE2\x96\x80\xE2\x96\x84\xE2\x96\x84\n");

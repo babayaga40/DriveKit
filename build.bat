@@ -42,6 +42,14 @@ cl.exe drivekit.c ^
     /Fe:drivekit.exe
 if errorlevel 1 goto fail
 
+rem Also drop a build-dated copy alongside it (e.g. drivekit_26-12-30.exe)
+rem so a build handed out for someone else to test (forum upload, etc.)
+rem carries its build date right in the filename. drivekit.exe itself is
+rem left in place untouched for anything that assumes that exact name.
+for /f %%d in ('drivekit.exe --builddate') do set "DK_BUILD=%%d"
+copy /y drivekit.exe "drivekit_%DK_BUILD%.exe" >nul
+echo === Also saved as drivekit_%DK_BUILD%.exe ===
+
 echo.
 echo === Building drivekit_asm_editor.exe ===
 cl.exe drivekit_asm_editor.c ^

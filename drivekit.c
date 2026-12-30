@@ -68,6 +68,33 @@
 #define PAYLOAD_SIZE     256
 #define VERSION          "1.0"
 
+/* Compact build-date stamp, auto-generated every compile from the
+   compiler's __DATE__ macro ("Mmm DD YYYY") -- reformatted at runtime
+   to "YY-MM-DD" (e.g. "26-12-30") so it's short enough to also drop
+   straight into an .exe filename when exporting a build. */
+static const char *dk_build_date(void)
+{
+    static char buf[9] = {0}; /* "YY-MM-DD\0" */
+    static const char mon3[12][4] = {
+        "Jan","Feb","Mar","Apr","May","Jun",
+        "Jul","Aug","Sep","Oct","Nov","Dec"
+    };
+    const char *d = __DATE__; /* e.g. "Dec 30 2026" */
+    int m, day, year;
+
+    if (buf[0])
+        return buf; /* already computed */
+
+    for (m = 0; m < 12; m++)
+        if (!strncmp(d, mon3[m], 3))
+            break;
+    day  = atoi(d + 4);
+    year = atoi(d + 7);
+
+    sprintf(buf, "%02d-%02d-%02d", year % 100, m + 1, day);
+    return buf;
+}
+
 /* =========================================================
    TYPES
    ========================================================= */
@@ -9740,7 +9767,7 @@ static int g_colorOn = 0;
 
 static void print_help(void)
 {
-    printf("%sDriveKit v2.0 - Optical Drive Research Toolkit%s\n", HC_TITLE, HC_RESET);
+    printf("%sDriveKit v2.0 (build %s) - Optical Drive Research Toolkit%s\n", HC_TITLE, dk_build_date(), HC_RESET);
     printf("%sby cPix / Razor 1911 (c) 2026%s\n", HC_DIM, HC_RESET);
     printf("%s================================================%s\n\n", HC_DIM, HC_RESET);
     printf("%sUsage:%s\n", HC_HDR, HC_RESET);
@@ -11809,6 +11836,12 @@ int main(int argc, char *argv[])
     if (!strcmp(cmd,"--help") || !strcmp(cmd,"-h") || !strcmp(cmd,"help")) {
         print_help(); return 0;
     }
+    if (!strcmp(cmd,"--builddate")) {
+        /* Prints just the compact build-date stamp (e.g. "26-12-30"), no
+           banner/colors -- meant for build scripts to capture and use
+           when naming the freshly built executable. */
+        printf("%s\n", dk_build_date()); return 0;
+    }
     if (!strcmp(cmd,"drivekit") || !strcmp(cmd,"drivekit.exe")) {
         fprintf(stderr,"Duplicate executable name. Use drivekit --pcapanalyze ...\n");
         return 2;
@@ -11949,7 +11982,7 @@ int main(int argc, char *argv[])
 
     if (strcmp(cmd, "about") == 0) {
         printf("\n");
-        printf("  DriveKit v2.0\n");
+        printf("  DriveKit v2.0 (build %s)\n", dk_build_date());
         printf("  Optical Drive Research Toolkit\n");
         printf("  by BabaYaga / Razor 1911 (c) 2026\n");
         printf("  ====================================\n\n");

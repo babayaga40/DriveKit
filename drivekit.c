@@ -8206,6 +8206,11 @@ static const PIONEER_KEY pioneer_keys[] =
     { 0x8000, "ID79", 0xB67C887C },
     { 0x8000, "ID88", 0x60347C59 },
     { 0x8000, "ID89", 0x94050BC8 },
+    { 0x8000, "ID90", 0xA5564A09 }, /* BDR-207 / Amethysium BDR-PR1AME OEM (fw 1.01),
+                                       10-byte reject-branch variant, live-scanned from
+                                       Normal body @ 0x5FFA0 -- 2027-01-01, courtesy of
+                                       the MakeMKV forum PR1AME owner. Not yet confirmed
+                                       against a real LibreDrive activation on hardware. */
     { 0x8000, "GENE", 0xB3FB8F90 },
 
     /* platform 0x8130 */
@@ -13794,7 +13799,9 @@ static int cmd_decodenormal(void)
 /* B0KEY — stream the 0xB0 dump sequentially (like b0scankey), scan Normal body
    for the key pattern using sk_find_key().  Direct seeks return 0xFF.
    Always uses POST-CUTOFF: WRITE BUFFER 0x41 at 0xA5AAAA.
-   Normal body starts at dump offset 0x310000; we scan up to 0x50000 bytes of it. */
+   Normal body starts at dump offset 0x310000; we scan up to 0xA0000 bytes of it
+   (bumped up from an original 0x50000 once a platform's key turned up past that
+   point -- see B0KEY_SCAN_SIZE below, which is the actual live value). */
 #define B0KEY_B0_START     0x100000UL   /* 0xB0 stream base address            */
 #define B0KEY_CHUNK        0x8000       /* 32 KB chunks — matches b0scankey    */
 #define B0KEY_NORMAL_OFF   0x310000UL   /* Normal body start in dump           */
@@ -14158,6 +14165,17 @@ static int cmd_b0probe(void)
    This avoids any gap between the enable sequence and reading. */
 #define B0SCANKEY_B0_BASE         0x100000UL   /* 0xB0 stream starts here              */
 #define B0SCANKEY_CHUNK           0x8000       /* 32 KB — larger transfers for speed   */
+#define B0SCANKEY_NORMAL_OFF      0x310000UL   /* Normal body start in dump            */
+#define B0SCANKEY_SCAN_SIZE       0x0A0000UL   /* scan this many bytes of Normal body
+                                                   -- matches B0KEY_SCAN_SIZE in cmd_b0key.
+                                                   Was 0x50000 (320KB); bumped to match
+                                                   after a confirmed-real key (BDR-207 /
+                                                   PR1AME, ID90, 2027-01-01) turned out
+                                                   to sit at Normal+0x5FFA0, just past the
+                                                   old cutoff -- b0key found it, b0scankey
+                                                   didn't, purely because its window
+                                                   stopped short. Keep these two in sync. */
+#define B0SCANKEY_STREAM_STOP     (B0SCANKEY_NORMAL_OFF + B0SCANKEY_SCAN_SIZE)
 
 static int cmd_b0scankey(void)
 {
@@ -14291,7 +14309,7 @@ static int cmd_b0scankey(void)
                     if (cst != 0) break;
                     if (fp) fwrite(chunk, 1, B0SCANKEY_CHUNK, fp);
                     total += B0SCANKEY_CHUNK;
-                    if (total >= 0x360000UL) {
+                    if (total >= B0SCANKEY_STREAM_STOP) {
                         printf("\n  Reached cap — stopping stream.\n");
                         break;
                     }
@@ -14302,16 +14320,16 @@ static int cmd_b0scankey(void)
                 printf("\n  Total dumped: 0x%06X bytes to b0scankey_dump.bin\n\n", total);
 
                 /* Scan Normal region at file offset 0x310000 */
-                if (total < 0x310004UL) {
+                if (total < B0SCANKEY_NORMAL_OFF + 4) {
                     fprintf(stderr, "  Dump too short — Normal region not reached.\n");
                     return 1;
                 }
                 printf("  Scanning Normal region for key pattern...\n");
                 FILE *rf = fopen("b0scankey_dump.bin", "rb");
                 if (!rf) { fprintf(stderr, "  Cannot re-open dump\n"); return 1; }
-                fseek(rf, 0x310000L, SEEK_SET);
-                DWORD scanBytes = (total - 0x310000UL < 0x50000UL)
-                                ? (total - 0x310000UL) : 0x50000UL;
+                fseek(rf, (long)B0SCANKEY_NORMAL_OFF, SEEK_SET);
+                DWORD scanBytes = (total - B0SCANKEY_NORMAL_OFF < B0SCANKEY_SCAN_SIZE)
+                                ? (total - B0SCANKEY_NORMAL_OFF) : B0SCANKEY_SCAN_SIZE;
                 UCHAR *buf = (UCHAR*)malloc(scanBytes);
                 if (!buf) { fclose(rf); fprintf(stderr, "  Out of memory\n"); return 1; }
                 fread(buf, 1, scanBytes, rf);

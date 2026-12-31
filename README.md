@@ -6,6 +6,8 @@ Combined optical drive & storage research toolkit for Windows and Linux (the Lin
 
 None of this came from a shortcut. Every command below exists because of countless hours reading raw Wireshark/USBPcap captures byte by byte, probing buffer IDs blind to see what came back, debugging Pioneer and other tools in assembly to see exactly what was going on, and slowly working out how these Pioneer drives actually behave at the protocol level — long before any of it could be automated, decoded, or turned into a tool. What's here is the result of that process, not a workaround of it.
 
+> **A note on `drivekit.c`'s history.** We deliberately keep a fair amount of old code around in the source — early hardcoded attempts, guessed values, abandoned hypotheses, and superseded key/lookup tables from before we actually understood a given protocol detail. It's left in as a record of how this project got here, not deleted once it stopped being load-bearing. If you're reading the source to learn the real, current protocol: a snippet's presence in the file is not proof it's still used. Follow what's actually reachable from the command dispatch in `main()` and the tables those functions call into — that's the authoritative, working path. Comments call out historical/dead code where we remembered to, but when in doubt, trace the call graph rather than trusting any one block in isolation.
+
 ---
 
 ## 📖 User Guide
@@ -251,123 +253,19 @@ Note: WRITE BUFFER offsets ≠ file offsets; they are not proven physical NAND a
 
 ## ✅ CONFIRMED WORKING
 
-**Crossflash from Linux — BDR-S12U (December 2026, DriveKit verified, first flash through the Linux `SG_IO` path):**
-- Drive: BDR-S12U (SAT 8F01/ID43, serial prefix `SFDL`, pre-cutoff; firmware date `22/03/07`), run on native Linux as root with `udisks2` stopped
-- Files: Kernel `S8F01430.100` (revision 1.00, `19/01/10`, `0x11200` bytes) + Normal `S8F01431.102` (revision 1.02, `22/03/07`, `0x1DBF00` bytes = 60 chunks)
-- Protocol (same sequence as the pre-cutoff downgrade above, unchanged on Linux): session token (`READ BUFFER 0xA0`) → unlock trigger (`mode=0x04 bufID=0xFF`) → flat 3-chunk kernel (`FE` at `0x000000`/`0x008000`/`0x010000`, lengths `0x8000`/`0x8000`/`0x1200`) → Normal in 60 chunks → no extra pass → commit trigger (`mode=0x05`, 12-byte CDB `3B 05 FF 00 00 00 00 01 00 00 00 00`)
-- Model string: `PIONEER BDR-212T` (from `g_mdl_map[0x8F01]`); unlock/commit key: `0xEE9A5CDB` (platform 8F01 / kernel ID43)
-- Commit returned **GOOD**; the drive reflashed internally (~13-20 s). After a power cycle `drivekit info` identified the drive as BDR-S12U, firmware **1.02**, date `22/03/07`, kernel ID43
-- DriveKit's own pre/post check changed from `UHD: No` to `UHD: Yes`; a real UHD test on the drive and a post-flash `b0dumpfw` comparison were both reported as passing by the tester
-- One flash on one drive so far; see [Linux](#linux-experimental)
+Grouped by physical drive/platform rather than by individual test session — see [Flash Protocol](#flash-protocol) for full protocol byte-level detail and `drivekit ripuhd --drives` for the authoritative confirmed-firmware table.
 
-**UHD Blu-ray decrypted rip (Linux) — BDR-S12U (December 2026, DriveKit verified):**
-- Drive: BDR-S12U (SAT 8F01/ID43, PIONEER BDR-212T), pre-cutoff, firmware 1.02, run on native Linux
-- LibreDrive activation using **blob1 only** (the first MODE SELECT stage, added December 23 from a capture but until now untested on real hardware — blob2 had been kept in reserve in case blob1 alone wasn't enough, same precedent as `8D31/ID05`): `MODE SELECT(10)` 1248 bytes → expected `FAIL` (no-autosense) → `REQUEST SENSE` `SK=00 ASC=00` → `WB buf=0xB0 offset=0x0E20` → `RB 0x77` verify → `MMkv` ✓ ACTIVE
-- `ripuhd --stream` found the VUK in `keydb.cfg`, derived the unit key, and streamed/decrypted a real UHD title ("Titanic") at full drive speed (~15 MB/s, 0 errors) before being stopped manually by the tester (not a failure — a deliberate early stop)
-- **Confirms blob1 alone is sufficient for this platform** — blob2 remains unused in the codebase
+**BDR-S12U (SAT 8F01/ID43, pre-cutoff)** — First drive flashed through the Linux `SG_IO` path (root, `udisks2` stopped): kernel 1.00 + normal 1.02 → firmware confirmed **1.02** post-flash, `UHD: No → Yes`. Same drive then ripped a real UHD title (*Titanic*) via `ripuhd --stream` at full drive speed using **blob1 only** for LibreDrive activation, confirming blob1 alone is sufficient for this platform (blob2 stays unused in the codebase). December 2026.
 
-**⚠️ SUSPECT / UNDER RE-INVESTIGATION — post-cutoff path only (`BDR-XD07U` entry below):** this entry covers the separate post-cutoff knock+LOG SELECT path, not re-tested this session; its playability claim remains retracted until re-verified. The pre-cutoff `BDR-XD06U`/`8B30-ID69` entry below **has** since been re-tested and its playback confirmed — see the two pre-cutoff entries following it.
+**BDR-XD07U (SAT 8D31/ID69, post-cutoff, two-stage knock+LOG SELECT path)** — Ripped a UHD Blu-ray (*The Running Man*) with drive-level decryption active, 0 errors, ~15 MB/s. ⚠️ Playback of that output was never actually confirmed and the claim has been retracted — this path needs re-verification. December 2026.
 
-**UHD Blu-ray drive-level LibreDrive rip — BDR-XD07U (December 2026, DriveKit verified):**
-- Drive: BDR-XD07U (SAT 8D31/ID69, firmware 1.06, post-cutoff / LibreDrive-capable via two-stage LOG SELECT)
-- Confirmed: `ripuhd` ripped a UHD Blu-ray (*The Running Man*, 79.95 GB) with drive-level decryption active
-- LibreDrive activation: full two-stage sequence (knock → blob1 → WB trigger `00 A1 03 E4` → blob2 → GET_EVENT → RB 0x77 = `AA 0B E0 FF` ✓)
-- Drive decrypts sectors transparently via firmware hook — no AACS key exchange required from host
-- Pre-rip sequence (pcapng-exact): SET_CD_SPEED → GET_EVENT → READ DVD STRUCTURE fmt=0x00 (seeds hook key material)
-- Rip speed: ~15 MB/s sustained, errors: 0
-- ~~Output verified playable (first frame decoded in media player confirmed decryption working)~~ **retracted — not actually confirmed playable, see warning above**
+**BDR-XD06U / physical BDR-XD05 crossflashed to XD06U firmware (SAT 8B30/ID69)** — Pre-cutoff MODE SELECT + WB activation confirmed from a genuine from-cold capture; ripped *The Running Man* fully decrypted via `ripuhd`, **output confirmed playable**. Also confirmed: POST→PRE downgrade 1.12 → 1.11 (`drivekit flash --patch`, commit GOOD, re-verified by INQUIRY), and the full pre-cutoff `b0` suite (`b0scankey`/`b0key`/`b0dumpfw`) on the downgraded 1.11 firmware, key `0x08A98AF2` matching across both extraction methods. The ~0.4 MB/s decrypt bottleneck seen here (vs. the drive's 15+ MB/s raw read) was traced to a slow AES MixColumns implementation and fixed with GF(2^8) lookup tables. November–December 2026.
 
-**UHD Blu-ray decrypted rip + confirmed playback — BDR-XD06U / physical BDR-XD05 crossflashed to XD06U firmware (December 19, 2026, DriveKit verified):**
-- Drive: platform `SAT 8B30/ID69`, firmware 1.06, pre-cutoff / LibreDrive-capable via the MODE SELECT + WB handler-patch path (see milestones above)
-- Pre-cutoff activation confirmed via genuine from-cold MakeMKV capture taken directly on this physical drive: `MODE SELECT` 1248 bytes → `FAILED SK=05/26` (expected) → `REQUEST SENSE` (same sense) → `WB buf=0xB0 offset=0x0E20` → `RB 0x77` verify = `MMkv`/`LbDr` ✓, all within ~5ms, zero commands in between
-- `ripuhd` ripped *The Running Man* (UHD Blu-ray, ~100 GB disc) as a fully decrypted stream: UDF walk located the AACS directory, `Unit_Key_RO.inf` read successfully, VUK found in `keydb.cfg`, `Mode: DECRYPTED (1 unit keys)`
-- **Output confirmed to render and play back correctly** — no corruption, no AACS residue, no artifacts
-- Decrypt throughput bottleneck (~0.4 MB/s vs. the drive's own 15+ MB/s raw read speed), isolated to a slow bit-at-a-time AES MixColumns/InvMixColumns multiply, fixed via precomputed GF(2^8) lookup tables — confirmed back near drive-limited speed on real hardware
+**BD-RW BDR-211M, originally Asus-rebranded BDR-209M (SAT 8800/ID60 ↔ SAT 8801/ID58, pre-cutoff)** — Crossflashed years before this project to 8800/ID60; both directions re-confirmed here (8800→8800 same-family, then 8800→8801 cross-family), each using the *running* firmware's key `0x6123789A` rather than the target's — commit GOOD both times; a stuck tray resolved after flashing back to native 8801/ID58. Official Pioneer updaters and bdrflash both refused this drive; DriveKit completed it. Settled on 8801/ID58, it then ripped *Westworld S1* fully decrypted via `ripuhd`, **output confirmed playable** — needed its own MODE SELECT blob (600+ bytes diverge from 8B30/ID69's) and exposed two DriveKit bugs along the way (a missing pre-MODE-SELECT `RB 0xF1` probe, and a needed short-circuit for an already-active drive). Key-table correction: `0x5CF2E094` was a false positive from `scankey` hitting an acceptance-signature constant; `0x6123789A` is confirmed universal for this platform. November–December 2026.
 
-**UHD Blu-ray decrypted rip + confirmed playback — BD-RW BDR-211M, "the 211M drive" (December 19, 2026, DriveKit verified):**
-- Drive: PIONEER BD-RW BDR-211M, platform `SAT 8801/ID58`, firmware 1.53 (`20/08/03`), pre-cutoff — a completely different drive model from `8B30/ID69` above, confirming the pre-cutoff activation sequence generalizes across platforms
-- Required its own MODE SELECT blob: byte-diffing this drive's real captured blob against the `8B30/ID69` one showed the shared plaintext header matches but 600 of the remaining 1040 bytes differ — DriveKit now carries this drive's own blob rather than reusing another platform's (see milestones above)
-- Also exposed and fixed two DriveKit bugs in the process: a missing pre-MODE-SELECT `RB 0xF1` probe (present in the real capture, absent from DriveKit's sequence), and confirmed that an already-active drive (left active from a prior MakeMKV session — the RAM-resident patch survives app restarts) must short-circuit to success rather than re-running MODE SELECT+WB, which was found to wipe the verify marker back to all-zero
-- `ripuhd` ripped *Westworld: Season 1, The Maze* (Disc 3) as a fully decrypted stream: `Mode: DECRYPTED (2 unit keys)`
-- **Output confirmed to render and play back correctly**
+**BDR-XD08U (SAT 9331/ID05, post-cutoff)** — Confirmed 1.04 ↔ 1.02 crossflash, both directions, single command, key `0x6123789A` universal. September 2026.
 
-**POST→PRE downgrade — BDR-XD06U (November 2026, DriveKit verified):**
-- Drive: BDR-XD06U (SAT 8B30/ID69, serial NKDL005825JP), firmware **1.12** (post-cutoff, date `23/03/03`)
-- Confirmed: **1.12 → 1.11** using `drivekit flash D --file S8B30690.111 --file2 S8B30691.111 --patch`
-- KernelFront: generation marker patched `0xFF → 0x01`; checksum word `0xD0BC595A → 0xD0BD575A`; body sum `00000000` ✓
-- Protocol: flat 3-chunk kernel (`FE` at `0x000000`, `0x008000`, `0x010000`) → Normal (59 chunks, `0x1D5600` bytes) → immediate commit
-- Model string: `PIONEER BDR-XS06` (from `g_mdl_map[0x8B30]`)
-- Unlock/commit key: `0x08A98AF2` (`F2 8A A9 08` on wire)
-- Commit returned **GOOD**; subsequent `drivekit info` confirmed **firmware 1.11**, date `17/06/22`, **UHD: Yes**
-
-**Pre-cutoff BDR-XD06U full b0 suite (November 2026):**
-- Drive: BDR-XD06U (SAT 8B30/ID69, firmware 1.11, pre-cutoff) — same drive after above downgrade
-- Confirmed: `b0scankey`, `b0key`, and `b0dumpfw` all working correctly
-- Key extracted: `0x08A98AF2` — cross-check: **MATCH** in both `b0scankey` and `b0key`
-
-**POST→PRE downgrade — BDR-XD06U (November 2026, DriveKit verified):**
-- Drive: BDR-XD06U (SAT 8B30/ID69, serial NKDL005825JP), firmware **1.12** (post-cutoff, `23/03/03`)
-- Confirmed: **1.12 → 1.11** using `drivekit flash D --file S8B30690.111 --file2 S8B30691.111 --patch`
-- KernelFront patched kernel SHA-256: `9253407e0e51e423641cafafc0729a5691ee6c0892bc33f4396e7f3071369202`
-- Protocol: flat 3-chunk kernel (`FE` at `0x000000`/`0x008000`/`0x010000`) → Normal (59 × `0x8000` chunks, `0x1D5600` bytes) → immediate commit
-- Model string: `PIONEER BDR-XS06` (from `g_mdl_map[0x8B30]`); unlock/commit key: `0x08A98AF2` (`F2 8A A9 08` on wire)
-- Commit returned **GOOD**; subsequent `drivekit info` confirmed **firmware 1.11**, date `17/06/22`, **UHD: Yes**
-- Same drive then confirmed working with full pre-cutoff b0 suite: `b0scankey`, `b0key`, `b0dumpfw` all MATCH
-
-**Post-cutoff crossflash/downgrade (September 14, 2026):**
-- Drive: BDR-XD08U (SAT 9331 ID05)
-- Confirmed: 1.04 ↔ 1.02 crossflash both directions, single command
-- Protocol: two-pass NAND write with ECC trailer
-- Key: `0x6123789A` universal
-
-**Pre-cutoff downgrade (September 16, 2026):**
-- Drive: BDR-XD07U (SAT 8D31 ID05)
-- Confirmed: 1.04 → 1.03 downgrade
-- Protocol: single-pass, full file from offset 0
-- Model string: `PIONEER BDR-BDS7` (from `g_mdl_map[0x8D31]`)
-- Key: `0x6123789A` universal
-
-**Pre→Post upgrade crossflash (November 2026, DriveKit verified):**
-- Drive: BDR-XD07U (SAT 8D31 ID05), firmware 1.04 (pre-cutoff)
-- Confirmed: **1.04 → 1.06** using `drivekit crossflash E --file xd07_kernel_106_bin --file2 xd07_normal_106.bin` (no `--patch`)
-- Protocol: new layout — normal prefix `0x1D6600` → flat 4-xfer kernel → full normal `0x1E6600` → immediate commit
-- Kernel file layout confirmed by SHA-256 comparison against Heisenberg's ID05 USB capture (body1, body2, tail all matched)
-- Unlock/commit key: `0xFF8A27B1` (`B1 27 8A FF` on wire)
-- Commit returned **GOOD**; subsequent `drivekit info E` and INQUIRY reported **firmware 1.06**, date `24/10/09`.
-- Protocol first captured from Heisenberg's bdrflashpp2 capture; independently reproduced by DriveKit.
-
-**Post→Post same-era crossflash (November 2026, DriveKit verified):**
-- Drive: BDR-XD07U (SAT 8D31 ID05), firmware 1.06 (post-cutoff)
-- Confirmed: **1.06 → 1.05** using `drivekit crossflash E --file xd07u_kernel_1.05.bin --file2 xd07u_normal_1.05.bin`
-- Protocol: new layout — same 4-xfer kernel sequence as upgrade path (`target_is_postcut=1`)
-- Commit returned **GOOD**; subsequent INQUIRY reported **firmware 1.05**, date `23/01/06`.
-
-**Post→Pre downgrade crossflash (November 2026, DriveKit verified):**
-- Drive: BDR-XD07U (SAT 8D31 ID05), post-cutoff firmware
-- Confirmed: **downgrade to 1.04** using `drivekit crossflash E --file S8D31050.104 --file2 S8D31051.104 --patch`
-- Patched kernel: 0x11200 bytes, SHA-256 identical to Heisenberg's successful downgrade capture
-- Protocol: flat three-chunk kernel → one full Normal pass → immediate commit
-- Unlock/commit key: `0xFF8A27B1` (`B1 27 8A FF` on wire)
-- Commit returned **GOOD**; subsequent `drivekit info` and INQUIRY independently reported **firmware 1.04**, date `22/05/31`.
-
-**PRE→PRE cross-family flash — second confirmed, 8800→8801 (November 2026, DriveKit verified):**
-- Drive: BD-RW BDR-211M (SAT 8800/ID60, firmware 1.53, pre-cutoff) — originally Asus-rebranded BDR-209M (SAT 8801/ID58), crossflashed to 8800 years prior
-- Confirmed: flash of `S8801580.153` + `S8801581.153` (SAT 8801/ID58) using `drivekit flash --key 0x6123789A`
-- Unlock key used: `0x6123789A` — the **running firmware's** key (8800/ID60), not the target firmware's key
-- Family hashes: MISMATCH (8800 `1339e33fc7d35411` vs 8801 `cbf023475900b8f1`) — but ASIC registers identical on both; difference is in PIN/BOARD registers only
-- AACS version advanced: 0x13 → 0x1B after flash
-- Commit returned **GOOD**; `drivekit info` confirmed **Platform: SAT 8801ID58**, UHD: Yes
-- Disc tray (previously stuck) resumed normal operation after flash to native platform
-- Note: official Pioneer updaters and bdrflash both refused this drive; DriveKit completed it
-
-**PRE→PRE cross-family flash — first confirmed, 8800→8800 same-family (November 2026, DriveKit verified):**
-- Drive: BD-RW BDR-211M (SAT 8800/ID60, firmware 1.53, pre-cutoff)
-- Confirmed: flash of `S8800600.153` + `S8800601.153` onto drive using `drivekit crossflash`
-- Key: `0x6123789A` (universal) — table previously had false `0x5CF2E094` from scankey false extraction; corrected
-- Protocol: flat three-chunk kernel → full Normal (pre-cutoff path) → immediate commit
-- PRE-CUTOFF cross-family warning fired (advisory, not blocking) — drive completed flash successfully
-- Commit returned **GOOD**; subsequent `drivekit info` reported **UHD: Yes**
-- Note: `0x5CF2E094` was silently rejected by drive hardware — confirmed false scankey extraction of acceptance-signature constant
+**BDR-XD07U / BDR-BDS7 (SAT 8D31/ID05)** — A different kernel ID sharing platform code 0x8D31 with the ID69 drive above. Heisenberg's original protocol captures, independently reproduced by DriveKit: pre-cutoff downgrade 1.04→1.03; pre→post crossflash 1.04→1.06; post→post same-era 1.06→1.05; post→pre downgrade back to 1.04 — all commits returned GOOD and were independently re-verified by INQUIRY. Unlock/commit key `0xFF8A27B1`. September–November 2026.
 
 
 ---

@@ -23,9 +23,17 @@ build/drivekit: build/drivekit_port.c drivekit_linux.c drivekit_editor_embedded.
 	    build/drivekit_port.c drivekit_linux.c drivekit_editor_embedded.c $(EXTRA) \
 	    -lz -o $@
 
-build/drivekit_port.c: drivekit.c
+build/drivekit_port.c: drivekit.c buildnum
 	@mkdir -p build
 	sed -e 's/\(0[xX][0-9a-fA-F]*\)ui64/\1ULL/g' drivekit.c > $@
+
+# Regenerated on every build (phony, never cached) so the displayed version
+# always reflects the actual current commit count with no manual bump.
+# Falls back to "?" if this isn't a git checkout at all (e.g. a tarball).
+.PHONY: buildnum
+buildnum:
+	@printf '#define DK_BUILD_NUMBER "%s"\n' \
+	    "$$(git rev-list --count HEAD 2>/dev/null || echo '?')" > drivekit_buildnum.h
 
 build/fake_sgio.so: tests/fake_sgio.c
 	@mkdir -p build

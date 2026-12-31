@@ -30,6 +30,29 @@ call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
 
 :env_ready
 
+rem Regenerate the build-number header from the current commit count before
+rem every build, so the displayed version moves on its own with no manual
+rem bump. The source tree being built from usually isn't a git checkout
+rem itself (it lives in a bigger research folder) -- the real "official"
+rem build always comes right after a commit+push anyway, so a separate,
+rem up-to-date clone of origin/main elsewhere is just as accurate a source
+rem for the count. Tried in order:
+rem   1) a git checkout right here (works if that ever changes)
+rem   2) DK_GIT_MIRROR below -- point this at that separate clone
+rem      (remember to `git pull` it before building so the count is current)
+rem Falls back to "?" if neither is available.
+set "DK_GIT_MIRROR=c:\git\current_dk_build"
+
+set "DK_BUILDNUM="
+for /f "usebackq delims=" %%n in (`git rev-list --count HEAD 2^>nul`) do set "DK_BUILDNUM=%%n"
+if not defined DK_BUILDNUM (
+    if exist "%DK_GIT_MIRROR%\.git" (
+        for /f "usebackq delims=" %%n in (`git --git-dir="%DK_GIT_MIRROR%\.git" rev-list --count HEAD 2^>nul`) do set "DK_BUILDNUM=%%n"
+    )
+)
+if not defined DK_BUILDNUM set "DK_BUILDNUM=?"
+> drivekit_buildnum.h echo #define DK_BUILD_NUMBER "%DK_BUILDNUM%"
+
 echo === Building drivekit.exe ===
 cl.exe drivekit.c ^
     drivekit_editor_embedded.c ^

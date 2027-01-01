@@ -4731,14 +4731,20 @@ static int libredrive_activate(void) {
        this platform once patched" rather than any one specific offset being
        the problem. Rather than keep guessing at a third offset/condition,
        only attempt either shortcut on platforms it's actually been
-       confirmed safe on (0x8B30/ID69 and 0x8801/ID58 -- a second run on at
-       least one of those did not hang earlier today). Everything else,
-       0x8D31/ID69 included, skips both shortcuts and falls straight through
-       to the full, proven MODE SELECT+WB (or knock+LOG SELECT) sequence
-       every time -- worst case there (per the 211M precedent) is a soft
-       "verify came back zero" failure you re-run, not a drive that needs a
-       power cycle. */
-    if (g_driveID == 0x8B30 || g_driveID == 0x8801) {
+       confirmed safe on.
+       2027-01-01: 0x8801/ID58 ("211M") REMOVED from that safe list. It was
+       added on the strength of one prior run not hanging -- tonight, on a
+       drive already warm from an earlier rip in the same power cycle, this
+       same read hung for a long stretch, then came back rejected, which
+       went on to misdetect generation entirely further down (see the
+       dispatch block below). Same failure class as 0x8D31, just observed
+       on a different platform later. Only 0x8B30/ID69 keeps these
+       shortcuts now; everything else, 0x8801/ID58 and 0x8D31/ID69 both
+       included, skips straight through to the full, proven MODE SELECT+WB
+       (or knock+LOG SELECT) sequence every time -- worst case there is a
+       soft "verify came back zero" failure you re-run, not a drive that
+       needs a power cycle. */
+    if (g_driveID == 0x8B30) {
         /* ---- Check if already active (post-cutoff signature) ----
            Offset 0x120100 confirmed against a real MakeMKV UHD-rip capture
            (the signature only ever appeared there, never at offset 0 --
@@ -4817,8 +4823,10 @@ static int libredrive_activate(void) {
        ran unconditionally for every platform and was missed in that earlier fix
        -- confirmed on real hardware to be the actual hang point here. Gate it
        the same way: only platforms confirmed safe for a blind RB 0x77 probe
-       get it; everything else (0x8D31 included) skips straight to dispatch. */
-    if (g_driveID == 0x8B30 || g_driveID == 0x8801) {
+       get it; everything else (0x8D31 included) skips straight to dispatch.
+       2027-01-01: 0x8801/ID58 removed from that safe list too -- see the
+       matching note on the shortcut checks above. Only 0x8B30/ID69 left. */
+    if (g_driveID == 0x8B30) {
         memset(buf77, 0, 4);
         rb_data(0x77, 0, buf77, 4, s77);
         printf("[LD]   RB 0x77 = %02X %02X %02X %02X\n",
@@ -4881,11 +4889,22 @@ static int libredrive_activate(void) {
            a diagnostic cross-check -- the actual dispatch decision uses the date,
            not this -- so skip sending it for platforms not confirmed safe for a
            blind probe. Only attempted regardless of platform when the date is
-           unreadable, since then it's the only signal we have to decide at all. */
+           unreadable, since then it's the only signal we have to decide at all.
+
+           2027-01-01: that "only signal we have" reasoning is exactly what broke
+           on the 211M tonight -- date came back unreadable (itself a symptom of
+           the drive already being in a bad way from this same read elsewhere),
+           the "last resort" blind probe was attempted anyway, it came back
+           rejected, and a rejected command got silently treated as a confident
+           "post-cutoff" in the fallback decision below -- dispatching the
+           unverified knock+LOG SELECT sequence to a drive that's been
+           pre-cutoff every single time it's ever been seen. 0x8801/ID58 is
+           excluded from this last-resort attempt now; see rb77_is_8801 below. */
         UCHAR rb77_dispatch[32] = {0};
         UCHAR rb77_sense[SENSE_SIZE] = {0};
         int   rb77_st = 0;
-        int   rb77_attempted = (g_driveID == 0x8B30 || g_driveID == 0x8801 || !date_valid);
+        int   rb77_is_8801    = (g_driveID == 0x8801);
+        int   rb77_attempted  = (g_driveID == 0x8B30 || (!date_valid && !rb77_is_8801));
         if (rb77_attempted) {
             UCHAR rb77_cdb[12] = {0x3C,0x02,0x77,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00,0x00};
             send_scsi(g_hDrive, rb77_cdb, 12, rb77_dispatch, 32,
@@ -4899,6 +4918,8 @@ static int libredrive_activate(void) {
                    rb77_dispatch[0], rb77_dispatch[1],
                    rb77_dispatch[2], rb77_dispatch[3],
                    rb77_was_rejected ? " (command rejected)" : "");
+        } else if (rb77_is_8801) {
+            printf("[LD]   RB 0x77 initial: skipped (0x8801/ID58 unsafe for a blind probe)\n");
         } else {
             printf("[LD]   RB 0x77 initial: skipped (platform not confirmed safe for a blind probe; using date)\n");
         }
@@ -4920,6 +4941,16 @@ static int libredrive_activate(void) {
                            is_pre_cutoff ? "pre" : "post");
                 }
             }
+        } else if (rb77_is_8801) {
+            /* No date, and a blind RB 0x77 probe is unsafe on this specific
+               platform (see the notes above) -- fall back to what's already
+               known about it from its own static firmware tables elsewhere
+               in this file (fw_8801_58[], ms_8801_id58_153_blob) rather than
+               either guessing or attempting an unsafe read. Every 0x8801/ID58
+               unit ever seen on this project has been pre-cutoff; there is no
+               post-cutoff firmware known to exist for this platform+kernel. */
+            is_pre_cutoff = 1;
+            printf("[LD]   Generation (known-platform, no live probe): pre-cutoff\n");
         } else {
             /* Fallback: RB 0x77 only */
             is_pre_cutoff = (rb77_st == 0 &&

@@ -169,11 +169,12 @@ The encrypted kernel SHA-256 matched the complete kernel reconstructed from Heis
 
 **Scope of the capture-backed procedures below:** the cross-era examples are from BDR-XD07U / SAT 8D31 / ID05. They are not universal Pioneer protocols. `WRITE BUFFER` offsets are protocol buffer offsets, not proven physical NAND addresses.
 
-### Pre-cutoff sequence (confirmed working — `cmd_flashfw_precut`):
+### Pre-cutoff sequence (original protocol, historically confirmed working):
 ```
 1. WRITE BUFFER mode=0x04 bufID=0xFF len=0x100   ← unlock trigger
    payload[0x00-0x0F] = internal model string (from g_mdl_map by drive ID)
-   payload[0x10-0x13] = unlock key (universal: 9A 78 23 61)
+   payload[0x10-0x13] = unlock key (drive-specific — see pioneer_keys[] / pioneer_key_lookup();
+                         9A 78 23 61 was this specific drive's key, not a universal constant)
 
 2. WRITE BUFFER mode=0x07 bufID=0xFE             ← kernel
    full file from offset 0, 0x8000-byte chunks
@@ -184,6 +185,7 @@ The encrypted kernel SHA-256 matched the complete kernel reconstructed from Heis
 4. WRITE BUFFER mode=0x05 bufID=0xFF len=0x100   ← execution trigger
    same payload as step 1
 ```
+**2027-01-01 correction:** this was originally attributed to `cmd_flashfw_precut` (e.g. when the 211M was first flashed), but that function is retired code — reachable only through the hidden `flash_legacy` auto-dispatch command, not the documented commands. The only commands actually used today are `flash` and `crossflash` (both aliases for the same `cmd_crossflash()`), which has since grown its own auto era-detection, key selection (including `--safe` live-scan) and cross-era two-pass support on top of this same basic shape; don't take this section as a description of current code, only of the original wire-level sequence.
 
 ### Crossflash: New layout sequence — post-cutoff target firmware (PRE→POST upgrade or POST→POST same-era):
 ```
@@ -396,7 +398,7 @@ Offline PCAP commands take a capture filename instead of a drive letter.
 | `setpureread` | Changes the Pure Read mode: `--mode standard\|master\|perfect`. Same `WRITE BUFFER`/`READ BUFFER` transport as `setspeed`, but the mode value is carried directly in the `0xFA` payload rather than the `0xBB` command. No flash writes |
 | `sendcdb` | Send raw SCSI CDB |
 | `resetnormal` | Attempt to exit kernel/service mode |
-| `hwdump` | Dump H8S/2600 kernel from RAM via `0xB0` — works on both pre and post-cutoff |
+| `hwdump` | Full dump of buffer 0xB0 RAM (Kernel/Normal included), approx 7.5MB — works on both pre and post-cutoff by separate unlock triggers |
 | **`b0probe`** | **Quick 0xB0 access probe — tests if drive is in pre/post-cutoff mode and whether 0xB0 is readable** |
 | **`b0scankey`** | **Live unlock key extraction — streams Normal firmware from 0xB0 and runs `scankey` without a firmware file** |
 | **`b0key`** | **Live key extractor — opens 0xB0 window and scans key-handler region in real time; auto-detects pre/post-cutoff; cross-checks against key table** |
@@ -531,7 +533,7 @@ drivekit flash E --file kernel.bin --file2 normal.bin [--key 0xKEY]
 
 Uses drive identification, `READ BUFFER 0xB0` behavior, and target firmware date to select a crossflash sequence (subject to firmware/platform compatibility checks):
 - **Post-cutoff target firmware** (`target_is_postcut=1`) → new layout (normal prefix → flat 4-xfer kernel → full normal → commit). Covers PRE→POST upgrade and POST→POST same-era flash.
-- **Pre-cutoff target firmware** (`target_is_postcut=0`) → downgrade layout (flat 3-chunk kernel → normal → commit). Covers POST→PRE downgrade.
+- **Pre-cutoff target firmware** (`target_is_postcut=0`) → downgrade layout (flat 3-chunk kernel → normal → commit). Covers POST→PRE downgrade, and also PRE→PRE flash/crossflash (same-era pre-cutoff reflash).
 
 Model string auto-detected from `READ BUFFER 0xA0` / `g_mdl_map` table.
 Unlock/commit keys are selected for the detected drive and protocol. For the verified SAT 8D31 / ID05 downgrade, the on-wire key is `B1 27 8A FF` (`0xFF8A27B1` as a LE DWORD).

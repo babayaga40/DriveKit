@@ -7136,9 +7136,9 @@ static int cmd_ripuhd(void) {
                 if (udf_rename_fid_inplace(psec, g_aacs_fid_pos, "DK")) {
                     fseek(patch_fp, byte_off, SEEK_SET);
                     fwrite(psec, 1, 2048, patch_fp);
-                    printf("  AACS dir  : renamed to \"DK\" (VLC/Kodi disc menus should no longer demand libaacs)\n");
+                    printf("\n  AACS dir  : renamed to \"DK\" (VLC/Kodi disc menus should no longer demand libaacs)\n");
                 } else {
-                    printf("  AACS dir  : left as \"AACS\" (in-place rename didn't fit this disc's layout)\n");
+                    printf("\n  AACS dir  : left as \"AACS\" (in-place rename didn't fit this disc's layout)\n");
                 }
             }
             fclose(patch_fp);

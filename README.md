@@ -653,6 +653,12 @@ Progress updates every 2 seconds showing percentage, current LBA, read speed (MB
 - BDR-XD06U (SAT 8B30/ID69, firmware 1.11, pre-cutoff) — full decrypted rip, `Mode: DECRYPTED (1 unit keys)`, VUK found in keydb — **⚠️ playback not actually confirmed; see suspect/under-re-investigation warning above**
 - BDR-XD07U (SAT 8D31/ID69, firmware 1.06) — drive-level LibreDrive decryption (`AA 0B E0 FF` ✓), ~15 MB/s — **⚠️ "verified playable" claim retracted, see warning above**
 
+**ISO output — decryption scope and AACS folder (fixed, confirmed January 2027):**
+
+A full-disc ISO rip now decrypts only genuine AV content (`BDMV/STREAM/*.m2ts`); UDF structures, `index.bdmv`, playlists and clip-info are left exactly as read, the same scope MakeMKV/AnyDVD use for a full-disc decrypt. The rip also renames the disc's `AACS/` signaling folder to `DK` in place (the AACS data itself is untouched, just relocated under a name that doesn't exist in the directory), falling back to leaving it as `AACS` if the rename doesn't fit that disc's layout.
+
+Result: the ISO mounts cleanly (DAEMON Tools confirmed — full `BDMV`/`CERTIFICATE`/`DK` structure intact) and plays directly in MPC and VLC straight from the mounted image, with no "needs a library for AACS decoding" error. VLC's own disc-menu navigation now actually runs instead of refusing outright — it falls back to playing the main playlist when no BD-J menu engine is present, same behavior as MPC/Kodi without a Java runtime.
+
 ---
 
 ## Firmware Encryption & Decryption — KernelFront and Normal

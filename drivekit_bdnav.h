@@ -398,4 +398,110 @@ static int build_disc_rip_segments(uint32_t root_lba, uint32_t total_sectors,
     return n;
 }
 
+/* ------------------------------------------------------------------ *
+ * AACS/ directory rename (2027-01-01)                                 *
+ *                                                                      *
+ * VLC/Kodi's disc-menu navigation (libbluray/bluray://) refuses to     *
+ * open a BD/UHD structure -- "needs a library for AACS decoding" --    *
+ * purely because it sees an AACS/ directory present, regardless of     *
+ * whether the .m2ts streams underneath are still actually encrypted.   *
+ * MakeMKV and AnyDVD both deal with this by removing/renaming that     *
+ * folder once they've decrypted a disc, since it's pure protection-    *
+ * signaling metadata with zero purpose once the content itself no      *
+ * longer needs it.                                                     *
+ *                                                                      *
+ * A UDF File Identifier Descriptor (FID, ECMA-167 14.4) has no stored   *
+ * "record length" field -- readers derive it from L_FI (name length)   *
+ * + L_IU (implementation-use length), padded to the next 4-byte        *
+ * boundary. That means an in-place rename is possible *without*        *
+ * touching a single other byte anywhere else in the disc image, as     *
+ * long as the new name's padded length comes out identical to the      *
+ * old one's -- "AACS" (4 chars) and a 2-char replacement both land in   *
+ * the same 4-byte bucket (38+l_iu+5 -> 43, 38+l_iu+3 -> 41, both round  *
+ * up to 44 when l_iu=0), so nothing downstream ever has to move.       *
+ * udf_rename_fid_inplace() below checks that arithmetic for the real   *
+ * l_iu on whatever disc it's given, and simply refuses (returns 0,     *
+ * sector untouched) rather than guess if it doesn't fit.               *
+ * ------------------------------------------------------------------ */
+
+/* CRC-ITU-T (CCITT, poly 0x1021, seed 0) -- the checksum algorithm
+   ECMA-167 4/7.2.2 specifies for a Descriptor Tag's DescriptorCRC field.
+   Plain bitwise form (no table) since this only ever runs over a
+   couple dozen bytes, once per disc. */
+static uint16_t udf_crc_itu_t(const uint8_t *data, uint32_t len) {
+    uint16_t crc = 0;
+    uint32_t i; int b;
+    for (i = 0; i < len; i++) {
+        crc = (uint16_t)(crc ^ ((uint16_t)data[i] << 8));
+        for (b = 0; b < 8; b++)
+            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+    }
+    return crc;
+}
+
+/* Rename a UDF FID's name in place, inside one already-in-memory 2048
+   byte directory sector. `pos` is the byte offset of the FID's own
+   Descriptor Tag within `sec` (i.e. where the 16-byte tag starts).
+   `newname` must be plain ASCII and short enough to fit the arithmetic
+   above (2 chars is the case this was built for).
+
+   Returns 1 if the sector was patched, 0 if the new name's padded
+   record length doesn't exactly match the old one's -- in which case
+   `sec` is left completely untouched and the caller should just leave
+   the original name as it was, rather than risk corrupting every FID
+   that follows it in the directory. */
+static int udf_rename_fid_inplace(uint8_t *sec, uint32_t pos, const char *newname) {
+    if (pos + 38 > 2048) return 0;
+
+    uint8_t  old_l_fi  = sec[pos + 19];
+    uint16_t l_iu       = (uint16_t)(sec[pos + 36] | (sec[pos + 37] << 8));
+    uint32_t old_total  = 38 + l_iu + old_l_fi;
+    uint32_t old_padded = (old_total + 3) & ~3u;
+
+    size_t  name_chars = strlen(newname);
+    uint8_t new_l_fi    = (uint8_t)(1 + name_chars); /* CS0 compression-ID byte + chars */
+    uint32_t new_total  = 38 + l_iu + new_l_fi;
+    uint32_t new_padded = (new_total + 3) & ~3u;
+
+    if (new_padded != old_padded) return 0;   /* would reflow the directory -- refuse */
+    if (pos + new_padded > 2048) return 0;
+
+    /* Clear the old identifier + its old alignment padding, then write
+       the new (shorter) identifier into the same span -- the leftover
+       bytes stay zero as this record's new alignment padding. */
+    memset(sec + pos + 38 + l_iu, 0, old_padded - (38 + l_iu));
+    sec[pos + 19] = new_l_fi;                        /* L_FI */
+    sec[pos + 38 + l_iu] = 8;                         /* CS0 8-bit compression ID */
+    memcpy(sec + pos + 38 + l_iu + 1, newname, name_chars);
+
+    /* DescriptorCRCLength: bytes covered by DescriptorCRC, i.e. everything
+       after the 16-byte tag up to (not including) the directory-stream
+       alignment padding: FileVersionNumber(2)+FileCharacteristics(1)+
+       L_FI(1)+ICB(16)+L_IU(2)+ImplementationUse(l_iu)+FileIdentifier
+       (new_l_fi) = 22 + l_iu + new_l_fi. This genuinely changes (shrinks)
+       even though the padded record size doesn't -- recompute, don't
+       reuse the old stored value. */
+    uint16_t new_crc_len = (uint16_t)(22 + l_iu + new_l_fi);
+    sec[pos + 10] = (uint8_t)(new_crc_len & 0xFF);
+    sec[pos + 11] = (uint8_t)(new_crc_len >> 8);
+
+    uint16_t crc = udf_crc_itu_t(sec + pos + 16, new_crc_len);
+    sec[pos + 8] = (uint8_t)(crc & 0xFF);
+    sec[pos + 9] = (uint8_t)(crc >> 8);
+
+    /* TagChecksum: mod-256 sum of the tag's own 16 bytes, excluding the
+       checksum byte (offset 4) itself -- ECMA-167 4/7.2.1. Depends only
+       on the tag fields, but two of those (DescriptorCRC, CRCLength)
+       just changed value above, so this must be recomputed too. */
+    uint8_t checksum = 0;
+    int ti;
+    for (ti = 0; ti < 16; ti++) {
+        if (ti == 4) continue;
+        checksum = (uint8_t)(checksum + sec[pos + ti]);
+    }
+    sec[pos + 4] = checksum;
+
+    return 1;
+}
+
 #endif /* DRIVEKIT_BDNAV_H */

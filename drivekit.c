@@ -3019,6 +3019,11 @@ static uint32_t g_meta_ad_phys[META_AD_MAX];
 static uint32_t g_meta_ad_len[META_AD_MAX];
 static uint32_t g_meta_ad_count = 0;
 static uint32_t g_part_start    = 0; /* cached from last udf_find_aacs_dir call */
+/* Set by udf_find_aacs_dir() when it finds the "AACS" FID itself, so a
+   full-disc ISO rip can rename it afterward (see drivekit_bdnav.h's
+   udf_rename_fid_inplace, 2027-01-01) -- 0 if not found/not searched. */
+static uint32_t g_aacs_fid_sector_lba = 0; /* LBA of the root-dir sector holding the FID */
+static uint32_t g_aacs_fid_pos        = 0; /* byte offset of that FID's Descriptor Tag within the sector */
 
 /* Map a virtual block number to a physical LBA using the MetaFE AD table. */
 static uint32_t meta_vb2phys(uint32_t vb) {
@@ -3216,6 +3221,8 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
     uint32_t meta_mirror_lba = 0;  /* Metadata Mirror File ICB LBA */
     /* MetaFE AD table populated here, used by udf_read_file_from_dir via g_meta_ad_* globals */
     g_meta_ad_count = 0;
+    g_aacs_fid_sector_lba = 0;
+    g_aacs_fid_pos        = 0;
     /* Legacy single-extent fields kept for compat */
     uint32_t meta_phys_offset = 0;
     uint32_t meta_vblock_base2 = 0;
@@ -3767,6 +3774,12 @@ static int udf_find_aacs_dir(uint32_t *part_start_out, uint32_t *aacs_lba_out) {
                         /* Map ICB virtual block through MetaFE AD table to physical LBA */
                         uint32_t aacs_phys = meta_vb2phys(icb_vblock);
                         *aacs_lba_out = aacs_phys;
+                        /* Remember exactly where this FID itself lives (not its
+                           target directory) so a full-disc ISO rip can rename it
+                           afterward -- see udf_rename_fid_inplace() in
+                           drivekit_bdnav.h. */
+                        g_aacs_fid_sector_lba = e_abs + si;
+                        g_aacs_fid_pos        = pos;
                         UDF_DBG_PRINTF("    [UDF] Found AACS dir! vblock=%u aacs_lba=%u\n", icb_vblock, *aacs_lba_out); fflush(stdout);
                         return 0;
                     }
@@ -6983,6 +6996,7 @@ static int cmd_ripuhd(void) {
     SetConsoleCtrlHandler(rip_ctrl_handler, TRUE);
 
     DWORD t_last_print = t_start;
+    printf("  (Press Ctrl-C to abort)\n");
     printf("  Ripping    0%%  LBA 0x00000000    0.0 MB/s  errors: 0");
     fflush(stdout);
     for (seg_i = 0; seg_i < n_segs && !aborted; seg_i++) {
@@ -7062,7 +7076,14 @@ static int cmd_ripuhd(void) {
                                (mb_total - mb_done) / mb_s : 0.0;
                 int eta_m = (int)(eta_s / 60);
                 int eta_ss = (int)eta_s % 60;
-                printf("\r  Ripping  %3u%%  LBA 0x%08lX  %5.1f MB/s  ETA %d:%02d  errors: %lu",
+                /* eta_m was a bare %d: its digit count shrinks as the ETA
+                   counts down (e.g. 10:34 -> 9:21), and since this line is
+                   redrawn with \r (never cleared to end-of-line), a leftover
+                   character from the previous, wider print stuck around --
+                   "errors: 0" from one tick plus an unoverwritten trailing
+                   "0" from the last showed up as "errors: 00". Fixed width
+                   keeps the line's length constant for the whole rip. */
+                printf("\r  Ripping  %3u%%  LBA 0x%08lX  %5.1f MB/s  ETA %3d:%02d  errors: %lu  ",
                        pct, (unsigned long)lba, mb_s, eta_m, eta_ss, (unsigned long)errors);
                 fflush(stdout);
             }
@@ -7093,6 +7114,35 @@ static int cmd_ripuhd(void) {
         printf("  Drive settled. Output file contains %lu sectors ripped so far.\n", (unsigned long)sects_done_total);
         printf("  Output    : %s\n\n", iso_path);
         return 1;
+    }
+
+    /* Post-rip: rename the now-harmless AACS/ signaling folder to "DK" in
+       the just-written ISO -- a pure UDF directory-entry edit, no content
+       moves (see udf_rename_fid_inplace(), drivekit_bdnav.h, 2027-01-01).
+       VLC/Kodi's disc-menu navigation demands libaacs purely because this
+       folder exists, even though the .m2ts streams underneath are already
+       plaintext; MakeMKV/AnyDVD do the equivalent (remove/relocate it)
+       once a disc's decrypted. Full-disc ISO rips only -- the folder
+       isn't meaningful for a --stream single-file rip -- and only when
+       the in-place rename math actually fits this disc's layout; if it
+       doesn't, the folder is silently left as "AACS", same as before. */
+    if (!g_stream_rip && g_aacs_fid_sector_lba) {
+        FILE *patch_fp = fopen(iso_path, "r+b");
+        if (patch_fp) {
+            long byte_off = (long)g_aacs_fid_sector_lba * 2048;
+            uint8_t psec[2048];
+            if (fseek(patch_fp, byte_off, SEEK_SET) == 0 &&
+                fread(psec, 1, 2048, patch_fp) == 2048) {
+                if (udf_rename_fid_inplace(psec, g_aacs_fid_pos, "DK")) {
+                    fseek(patch_fp, byte_off, SEEK_SET);
+                    fwrite(psec, 1, 2048, patch_fp);
+                    printf("  AACS dir  : renamed to \"DK\" (VLC/Kodi disc menus should no longer demand libaacs)\n");
+                } else {
+                    printf("  AACS dir  : left as \"AACS\" (in-place rename didn't fit this disc's layout)\n");
+                }
+            }
+            fclose(patch_fp);
+        }
     }
 
     DWORD elapsed_ms = GetTickCount() - t_start;

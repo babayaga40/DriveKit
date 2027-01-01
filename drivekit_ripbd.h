@@ -345,6 +345,7 @@ static int cmd_ripbd(void) {
     SetConsoleCtrlHandler(rip_ctrl_handler, TRUE);
 
     DWORD t_last_print = t_start;
+    printf("  (Press Ctrl-C to abort)\n");
     printf("  Ripping    0%%  LBA 0x00000000    0.0 MB/s  errors: 0");
     fflush(stdout);
     for (seg_i = 0; seg_i < num_segments && !aborted; seg_i++) {
@@ -420,7 +421,11 @@ static int cmd_ripbd(void) {
                                (mb_total - mb_done) / mb_s : 0.0;
                 int eta_m = (int)(eta_s / 60);
                 int eta_ss = (int)eta_s % 60;
-                printf("\r  Ripping  %3u%%  LBA 0x%08lX  %5.1f MB/s  ETA %d:%02d  errors: %lu",
+                /* Fixed-width eta_m (see cmd_ripuhd's matching comment in
+                   drivekit.c) -- a bare %d left a stray leftover digit on
+                   screen as the ETA's minute count dropped from 2 digits
+                   to 1, showing up as "errors: 00". */
+                printf("\r  Ripping  %3u%%  LBA 0x%08lX  %5.1f MB/s  ETA %3d:%02d  errors: %lu  ",
                        pct, (unsigned long)lba, mb_s, eta_m, eta_ss, (unsigned long)errors);
                 fflush(stdout);
             }
@@ -446,6 +451,30 @@ static int cmd_ripbd(void) {
         printf("  Drive settled. Output file contains %lu sectors ripped so far.\n", (unsigned long)sects_done_total);
         printf("  Output    : %s\n\n", iso_path);
         return 1;
+    }
+
+    /* Post-rip: rename the now-harmless AACS/ signaling folder to "DK" --
+       same UDF in-place FID rename as cmd_ripuhd, see the long comment
+       there and in drivekit_bdnav.h's udf_rename_fid_inplace(). Full-disc
+       ISO rips only; silently left as "AACS" if the rename math doesn't
+       fit this disc's layout. */
+    if (!g_stream_rip && g_aacs_fid_sector_lba) {
+        FILE *patch_fp = fopen(iso_path, "r+b");
+        if (patch_fp) {
+            long byte_off = (long)g_aacs_fid_sector_lba * 2048;
+            uint8_t psec[2048];
+            if (fseek(patch_fp, byte_off, SEEK_SET) == 0 &&
+                fread(psec, 1, 2048, patch_fp) == 2048) {
+                if (udf_rename_fid_inplace(psec, g_aacs_fid_pos, "DK")) {
+                    fseek(patch_fp, byte_off, SEEK_SET);
+                    fwrite(psec, 1, 2048, patch_fp);
+                    printf("  AACS dir  : renamed to \"DK\" (VLC/Kodi disc menus should no longer demand libaacs)\n");
+                } else {
+                    printf("  AACS dir  : left as \"AACS\" (in-place rename didn't fit this disc's layout)\n");
+                }
+            }
+            fclose(patch_fp);
+        }
     }
 
     DWORD elapsed_ms = GetTickCount() - t_start;

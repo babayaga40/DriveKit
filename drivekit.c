@@ -2273,7 +2273,7 @@ static int cmd_e5test(void)
         printf("\n");
     }
 
-    printf("\nDone! Engineering mode enabled - run flashfw now!\n");
+    printf("\nDone! Engineering mode enabled - run flash now!\n");
     return 0;
 }
 
@@ -6452,6 +6452,14 @@ static int udf_find_largest_file(uint32_t dir_lba,
     return (best_size > 0) ? 1 : 0;
 }
 
+/* Included here (rather than only from drivekit_ripbd.h, which pulls it in
+   again later but the include guard makes that a no-op) so cmd_ripuhd()
+   below can also use build_disc_rip_segments() for its full-disc ISO rip
+   path -- see that function's comment in drivekit_bdnav.h for why. Safe to
+   include this early: everything it depends on (read10, meta_vb2phys,
+   le16/le32, udf_find_subdir) is already defined above this point. */
+#include "drivekit_bdnav.h"
+
 /* Ctrl+C handler for ripuhd: set abort flag instead of killing immediately.
    The rip loop checks g_rip_abort between reads and exits cleanly. */
 static BOOL WINAPI rip_ctrl_handler(DWORD dwCtrlType) {
@@ -6903,7 +6911,33 @@ static int cmd_ripuhd(void) {
         return 1;
     }
 
-    /* Rip loop.
+    /* Rip segmentation: --stream already narrows [rip_start, rip_start+total_sectors)
+       to exactly one genuine BDMV/STREAM/*.m2ts file's own sectors, so that
+       whole window is safe to decrypt unconditionally, same as always. A
+       full-disc ISO rip has no such narrowing, so only BDMV/STREAM/*.m2ts
+       sectors should ever go through aacs_decrypt_unit_autokey() --
+       everything else (UDF structures, index.bdmv, playlist/clip-info,
+       certificates, etc.) was never AACS-unit-key-encrypted to begin with,
+       and decrypting it anyway corrupts it. Discovered 2027-01-01: the
+       first clean full UHD ISO dump completed with 0 read errors but
+       wouldn't mount in VLC or DAEMON Tools, because of exactly this.
+       build_disc_rip_segments() (drivekit_bdnav.h) splits the full-disc
+       range into alternating raw/AV segments for that case; --stream just
+       gets a single segment covering its already-correct window. */
+    av_segment_t segs[BDNAV_MAX_RIP_SEGMENTS];
+    int n_segs;
+    if (g_stream_rip) {
+        segs[0].start_lba   = rip_start;
+        segs[0].num_sectors = total_sectors;
+        segs[0].decrypt     = 1;
+        n_segs = 1;
+    } else {
+        if (!part_start) udf_find_aacs_dir(&part_start, &aacs_lba);
+        uint32_t root_lba = part_start ? udf_find_root_lba(part_start) : 0;
+        n_segs = build_disc_rip_segments(root_lba, total_sectors, segs, BDNAV_MAX_RIP_SEGMENTS);
+    }
+
+    /* Rip loop, one segment (clip or raw run) at a time.
        Read size: MakeMKV uses 65536-byte reads = 32 sectors per READ(10); we
        match that for fidelity. BUT AACS Aligned Units are 3 sectors (6144
        bytes), and 32 is NOT a multiple of 3 -- 32 = 3*10 + 2.
@@ -6912,31 +6946,36 @@ static int cmd_ripuhd(void) {
        units *within each 32-sector chunk independently*, which left the last
        2 sectors of every single chunk completely undecrypted, AND reset the
        3-sector alignment at every chunk boundary instead of continuing the
-       stream-wide alignment. Since AACS alignment is continuous from the
-       start of the stream (not reset every 64KB), this corrupted the
-       decrypted grouping for essentially every unit after the first chunk --
-       producing exactly the "tries to decode but video is scrambled"
-       symptom seen on real hardware, independent of key/activation
-       correctness (confirmed separately: --raw output, with NO software
-       decrypt at all, did not render at all, ruling out double-decryption
-       by an already-active hardware trampoline as the cause).
+       clip-wide alignment. Since AACS alignment is continuous within a
+       single clip (not reset every 64KB), this corrupted the decrypted
+       grouping for essentially every unit after the first chunk -- producing
+       exactly the "tries to decode but video is scrambled" symptom seen on
+       real hardware, independent of key/activation correctness (confirmed
+       separately: --raw output, with NO software decrypt at all, did not
+       render at all, ruling out double-decryption by an already-active
+       hardware trampoline as the cause).
 
        Fix: keep a small carry-over buffer holding 0-2 sectors that didn't
        complete a 3-sector unit yet, and prepend them to the next chunk
-       before grouping -- so alignment is continuous across the whole rip,
-       independent of the 32-sector READ(10) chunking. */
+       before grouping -- so alignment is continuous within a segment,
+       independent of the 32-sector READ(10) chunking. The carry is reset
+       at the start of every segment (below): each BDMV/STREAM file has its
+       own independent Aligned-Unit alignment starting at its own first
+       sector, not a shared one just because two segments sit next to each
+       other on disc. */
     #define RIP_CHUNK 32  /* 32 sectors = 65536 bytes per READ(10), matching MakeMKV */
     uint8_t  chunk_buf[RIP_CHUNK * 2048];
     uint8_t  carry_buf[2 * 2048];   /* 0-2 sectors left over from previous chunk */
     int      carry_count = 0;
     uint8_t  work_buf[(RIP_CHUNK + 2) * 2048]; /* carry + chunk, combined for grouping */
-    uint32_t lba = rip_start;        /* 0 for full ISO, m2ts start for --stream */
-    uint32_t rip_end = rip_start + total_sectors;
     uint32_t errors = 0;
     uint32_t key_errors = 0;  /* Aligned Units where no derived key validated (see aacs_decrypt_unit_autokey) */
     int      uk_idx_cache = 0;
-    uint32_t last_pct = 0xFF;
+    uint32_t sects_done_total = 0;   /* across all segments, for progress/ETA */
+    uint32_t lba = rip_start;        /* last LBA touched, for the final report */
     DWORD    t_start = GetTickCount();
+    int      aborted = 0;
+    int      seg_i;
 
     /* Register Ctrl+C handler: signals g_rip_abort instead of killing the process.
        This lets the current READ10 finish so the drive doesn't get stuck. */
@@ -6946,103 +6985,112 @@ static int cmd_ripuhd(void) {
     DWORD t_last_print = t_start;
     printf("  Ripping    0%%  LBA 0x00000000    0.0 MB/s  errors: 0");
     fflush(stdout);
-    while (lba < rip_end) {
-        WORD count = RIP_CHUNK;
-        if (lba + count > rip_end) {
-            WORD rem = (WORD)(rip_end - lba);
-            count = rem;
-        }
+    for (seg_i = 0; seg_i < n_segs && !aborted; seg_i++) {
+        lba = segs[seg_i].start_lba;
+        uint32_t seg_end = lba + segs[seg_i].num_sectors;
+        carry_count = 0; /* AACS alignment restarts at this segment's own start */
 
-        UCHAR rsense[SENSE_SIZE]={0};
-        if (read10(lba, count, chunk_buf, rsense)) {
-            /* Retry once */
-            Sleep(50);
+        while (lba < seg_end) {
+            WORD count = RIP_CHUNK;
+            if (lba + count > seg_end) {
+                WORD rem = (WORD)(seg_end - lba);
+                count = rem;
+            }
+
+            UCHAR rsense[SENSE_SIZE]={0};
             if (read10(lba, count, chunk_buf, rsense)) {
-                /* Write zeros on persistent error */
-                memset(chunk_buf, 0, (size_t)count * 2048);
-                errors++;
+                /* Retry once */
+                Sleep(50);
+                if (read10(lba, count, chunk_buf, rsense)) {
+                    /* Write zeros on persistent error */
+                    memset(chunk_buf, 0, (size_t)count * 2048);
+                    errors++;
+                }
+            }
+
+            /* Combine any leftover sectors from the previous chunk with this
+               one, so the 3-sector Aligned Unit grouping is continuous across
+               chunk boundaries instead of resetting every 32 sectors. */
+            if (carry_count > 0) memcpy(work_buf, carry_buf, (size_t)carry_count * 2048);
+            memcpy(work_buf + (size_t)carry_count * 2048, chunk_buf, (size_t)count * 2048);
+            uint32_t total_sec   = (uint32_t)carry_count + count;
+            uint32_t full_units  = total_sec / 3;
+            uint32_t full_sec    = full_units * 3;
+            uint32_t new_carry   = total_sec - full_sec;
+
+            /* Decrypt the complete 3-sector Aligned Units if keys are available
+               AND this segment is genuine AV content (segs[seg_i].decrypt) --
+               false for the raw segments a full-disc rip produces over
+               non-AACS-encrypted BDMV metadata; always true for --stream's
+               single segment, so that path's behavior is unchanged.
+               uk_idx_cache auto-detects which derived unit key is correct per
+               unit (see aacs_decrypt_unit_autokey) instead of assuming index 0
+               for the whole rip -- discs with more than one unit key use
+               different keys for different clips/titles. */
+            if (segs[seg_i].decrypt && decrypt && num_unit_keys > 0) {
+                uint32_t s;
+                for (s = 0; s < full_sec; s += 3) {
+                    if (!aacs_decrypt_unit_autokey(work_buf + s*2048, unit_keys,
+                                                   num_unit_keys, &uk_idx_cache))
+                        key_errors++;
+                }
+            }
+
+            fwrite(work_buf, 1, (size_t)full_sec * 2048, fp);
+
+            /* Save the leftover (0-2 sectors) for next iteration */
+            if (new_carry > 0) memcpy(carry_buf, work_buf + (size_t)full_sec * 2048, (size_t)new_carry * 2048);
+            carry_count = (int)new_carry;
+
+            lba += count;
+            sects_done_total += count;
+
+            /* Check for Ctrl+C abort between reads (after the current READ10 finishes) */
+            if (g_rip_abort) { aborted = 1; break; }
+
+            /* Print progress every 2 seconds */
+            DWORD now = GetTickCount();
+            if (now - t_last_print >= 2000 || sects_done_total >= total_sectors) {
+                t_last_print = now;
+                DWORD elapsed_ms = now - t_start;
+                double elapsed_s = elapsed_ms / 1000.0;
+                double mb_done  = (double)sects_done_total * 2048.0 / 1024.0 / 1024.0;
+                double mb_total = (double)total_sectors * 2048.0 / 1024.0 / 1024.0;
+                double mb_s = elapsed_s > 0.1 ? mb_done / elapsed_s : 0.0;
+                uint32_t pct = total_sectors ? (uint32_t)((uint64_t)sects_done_total * 100 / total_sectors) : 0;
+                double eta_s = (mb_s > 0.1 && sects_done_total < total_sectors) ?
+                               (mb_total - mb_done) / mb_s : 0.0;
+                int eta_m = (int)(eta_s / 60);
+                int eta_ss = (int)eta_s % 60;
+                printf("\r  Ripping  %3u%%  LBA 0x%08lX  %5.1f MB/s  ETA %d:%02d  errors: %lu",
+                       pct, (unsigned long)lba, mb_s, eta_m, eta_ss, (unsigned long)errors);
+                fflush(stdout);
             }
         }
 
-        /* Combine any leftover sectors from the previous chunk with this
-           one, so the 3-sector Aligned Unit grouping is continuous across
-           chunk boundaries instead of resetting every 32 sectors. */
-        if (carry_count > 0) memcpy(work_buf, carry_buf, (size_t)carry_count * 2048);
-        memcpy(work_buf + (size_t)carry_count * 2048, chunk_buf, (size_t)count * 2048);
-        uint32_t total_sec   = (uint32_t)carry_count + count;
-        uint32_t full_units  = total_sec / 3;
-        uint32_t full_sec    = full_units * 3;
-        uint32_t new_carry   = total_sec - full_sec;
-
-        /* Decrypt the complete 3-sector Aligned Units if keys are available.
-           uk_idx_cache auto-detects which derived unit key is correct per
-           unit (see aacs_decrypt_unit_autokey) instead of assuming index 0
-           for the whole rip -- discs with more than one unit key use
-           different keys for different clips/titles. */
-        if (decrypt && num_unit_keys > 0) {
-            uint32_t s;
-            for (s = 0; s < full_sec; s += 3) {
-                if (!aacs_decrypt_unit_autokey(work_buf + s*2048, unit_keys,
-                                               num_unit_keys, &uk_idx_cache))
-                    key_errors++;
-            }
-        }
-
-        fwrite(work_buf, 1, (size_t)full_sec * 2048, fp);
-
-        /* Save the leftover (0-2 sectors) for next iteration */
-        if (new_carry > 0) memcpy(carry_buf, work_buf + (size_t)full_sec * 2048, (size_t)new_carry * 2048);
-        carry_count = (int)new_carry;
-
-        lba += count;
-
-        /* Check for Ctrl+C abort between reads (after the current READ10 finishes) */
-        if (g_rip_abort) break;
-
-        /* Print progress every 2 seconds */
-        DWORD now = GetTickCount();
-        if (now - t_last_print >= 2000 || lba >= rip_end) {
-            t_last_print = now;
-            DWORD elapsed_ms = now - t_start;
-            double elapsed_s = elapsed_ms / 1000.0;
-            uint32_t sects_done  = lba - rip_start;
-            double mb_done  = (double)sects_done   * 2048.0 / 1024.0 / 1024.0;
-            double mb_total = (double)total_sectors * 2048.0 / 1024.0 / 1024.0;
-            double mb_s = elapsed_s > 0.1 ? mb_done / elapsed_s : 0.0;
-            uint32_t pct = total_sectors ? (uint32_t)((uint64_t)sects_done * 100 / total_sectors) : 0;
-            double eta_s = (mb_s > 0.1 && lba < rip_end) ?
-                           (mb_total - mb_done) / mb_s : 0.0;
-            int eta_m = (int)(eta_s / 60);
-            int eta_ss = (int)eta_s % 60;
-            printf("\r  Ripping  %3u%%  LBA 0x%08lX  %5.1f MB/s  ETA %d:%02d  errors: %lu",
-                   pct, (unsigned long)lba, mb_s, eta_m, eta_ss, (unsigned long)errors);
-            fflush(stdout);
+        /* Flush this segment's tail (0-2 sectors that couldn't complete a
+           3-sector Aligned Unit) before moving to the next segment -- they
+           can't be completed by the next segment's data, which is
+           independently aligned from its own start (same reasoning as
+           ripbd's multi-clip loop). */
+        if (carry_count > 0) {
+            fwrite(carry_buf, 1, (size_t)carry_count * 2048, fp);
+            carry_count = 0;
         }
     }
     #undef RIP_CHUNK
-
-    /* Flush any leftover 0-2 sectors that never completed a 3-sector
-       Aligned Unit (normally only happens at the very end of the stream).
-       These can't be decrypted as a unit (there's no more data to complete
-       the group), so they're written as-is -- same as before this fix for
-       the true tail of the stream, just no longer happening at every
-       32-sector chunk boundary. */
-    if (carry_count > 0) {
-        fwrite(carry_buf, 1, (size_t)carry_count * 2048, fp);
-        carry_count = 0;
-    }
 
     /* Deregister Ctrl+C handler (restore default) */
     SetConsoleCtrlHandler(rip_ctrl_handler, FALSE);
 
     fclose(fp);
 
-    if (g_rip_abort) {
+    if (aborted) {
         /* Let the drive finish any inflight command before closing the handle */
         printf("\n\n  ** Rip aborted by user. Draining drive... **\n");
         fflush(stdout);
         rip_drain_drive();
-        printf("  Drive settled. Output file contains %lu sectors ripped so far.\n", (unsigned long)(lba - rip_start));
+        printf("  Drive settled. Output file contains %lu sectors ripped so far.\n", (unsigned long)sects_done_total);
         printf("  Output    : %s\n\n", iso_path);
         return 1;
     }
@@ -12244,8 +12292,7 @@ int main(int argc, char *argv[])
     if (open_drive(drv)) return 1;
 
     /* Skip drive info banner for flash commands - reads disturb drive state */
-    if (strcmp(cmd, "flashfw")    != 0 &&
-        strcmp(cmd, "crossflash")  != 0 &&
+    if (strcmp(cmd, "crossflash")  != 0 &&
         strcmp(cmd, "xordiff")     != 0 &&
         strcmp(cmd, "triggerflash")!= 0 &&
         strcmp(cmd, "dumpfw")      != 0 &&
@@ -12300,9 +12347,13 @@ int main(int argc, char *argv[])
     else if (strcmp(cmd, "modelcheck")  == 0) ret = cmd_modelcheck();
     else if (strcmp(cmd, "keycheck")    == 0) ret = cmd_keycheck();
     else if (strcmp(cmd, "autoflash")  == 0) ret = cmd_autoflash();
-    else if (strcmp(cmd, "flashfw")    == 0) ret = cmd_flashfw();
+    /* "flashfw" and "flash_legacy" removed from the CLI 2027-01-01 -- both
+       superseded by cmd_crossflash() (see its own notes on auto era-detection
+       and key selection), which is now the only flashing path actually in
+       use. cmd_flashfw()/cmd_flashfw_precut()/cmd_flash_legacy() are kept in
+       the source (useful reference/history), just no longer reachable by
+       name from the command line. */
     else if (strcmp(cmd, "flash")        == 0) ret = cmd_crossflash();
-    else if (strcmp(cmd, "flash_legacy") == 0) ret = cmd_flash_legacy();
     else if (strcmp(cmd, "crossflash")   == 0) ret = cmd_crossflash(); /* kept as alias */
     else if (strcmp(cmd, "xordiff")    == 0) ret = cmd_xordiff();
     else if (strcmp(cmd, "flashinfo")  == 0) ret = cmd_flashinfo();

@@ -40,7 +40,13 @@
 
 #include "drivekit_bdnav.h"
 
-typedef struct { uint32_t start_lba; uint32_t num_sectors; } ripbd_segment_t;
+/* Alias of drivekit_bdnav.h's av_segment_t -- same shape (start_lba,
+   num_sectors, decrypt), kept under this file's own name so the rest of
+   cmd_ripbd() below doesn't need touching. The decrypt flag matters for
+   the full-disc (non --stream) path: see build_disc_rip_segments() in
+   drivekit_bdnav.h for why not every sector on the disc is safe to run
+   through AACS decryption. */
+typedef av_segment_t ripbd_segment_t;
 
 static int cmd_ripbd(void) {
     uint32_t part_start=0, aacs_lba=0;
@@ -140,8 +146,12 @@ static int cmd_ripbd(void) {
        as the movie, and ALL of its clips are ripped in playback order, instead of
        just guessing "the largest single file in BDMV/STREAM" (which silently
        misses movies split across multiple clips). Falls back to the old
-       largest-file heuristic if no playlist can be resolved. */
-    ripbd_segment_t segments[BDNAV_MAX_CLIPS];
+       largest-file heuristic if no playlist can be resolved. Sized to
+       BDNAV_MAX_RIP_SEGMENTS, not BDNAV_MAX_CLIPS -- the --stream paths
+       below never use more than BDNAV_MAX_CLIPS of it, but the full-disc
+       path further down (build_disc_rip_segments) can need far more, one
+       pair of raw/AV segments per BDMV/STREAM file on the disc. */
+    ripbd_segment_t segments[BDNAV_MAX_RIP_SEGMENTS];
     int             num_segments = 0;
     uint32_t        rip_start = 0; /* kept for progress/ETA math below */
     if (g_stream_rip) {
@@ -188,6 +198,7 @@ static int cmd_ripbd(void) {
                                 if (_stricmp(stream_entries[ei].name, want) == 0) {
                                     segments[num_segments].start_lba   = stream_entries[ei].start_lba;
                                     segments[num_segments].num_sectors = stream_entries[ei].num_sectors;
+                                    segments[num_segments].decrypt     = 1; /* real BDMV/STREAM clip -- genuine AV content */
                                     total_bytes += (uint64_t)stream_entries[ei].num_sectors * 2048;
                                     printf("[STREAM]   clip %-7s  %.2f GB\n", want,
                                            (double)stream_entries[ei].num_sectors * 2048.0 / 1000000000.0);
@@ -241,6 +252,7 @@ static int cmd_ripbd(void) {
                                    (unsigned long)m2ts_start);
                             segments[0].start_lba   = m2ts_start;
                             segments[0].num_sectors = m2ts_sects;
+                            segments[0].decrypt     = 1; /* real BDMV/STREAM clip -- genuine AV content */
                             num_segments = 1;
                             rip_start     = m2ts_start;
                             total_sectors = m2ts_sects;
@@ -283,10 +295,21 @@ static int cmd_ripbd(void) {
         }
     }
     if (num_segments == 0) {
-        /* No --stream, or --stream found nothing: rip the whole disc as one segment. */
-        segments[0].start_lba   = 0;
-        segments[0].num_sectors = total_sectors;
-        num_segments = 1;
+        /* No --stream, or --stream found nothing: full-disc ISO rip.
+           Only BDMV/STREAM/*.m2ts sectors are ever genuinely AACS
+           unit-key-encrypted -- blindly decrypting the whole disc
+           (the old behavior here) scrambles the UDF structures and every
+           other piece of BDMV metadata that was never encrypted to begin
+           with, which is exactly what broke the first full UHD ISO dump
+           on 2027-01-01 (0 read errors, but unmountable in VLC/DAEMON
+           Tools). build_disc_rip_segments() splits the disc into raw and
+           AV segments instead, so only real clip sectors get decrypted,
+           each with AACS Aligned-Unit alignment restarting at its own
+           start -- same as any other clip segment above. */
+        if (!part_start) udf_find_aacs_dir(&part_start, &aacs_lba);
+        uint32_t root_lba = part_start ? udf_find_root_lba(part_start) : 0;
+        num_segments = build_disc_rip_segments(root_lba, total_sectors,
+                                                segments, BDNAV_MAX_RIP_SEGMENTS);
         rip_start = 0;
     }
 
@@ -359,8 +382,13 @@ static int cmd_ripbd(void) {
                reset per segment: a wrong cached guess at a new clip's start
                just costs one extra failed trial before the scan finds the
                right key and updates the cache, same as at any other
-               mid-stream key change. */
-            if (decrypt && num_unit_keys > 0) {
+               mid-stream key change. segments[seg_i].decrypt gates this
+               too now -- false for the raw (non-AV) segments the
+               full-disc path produces, so non-AACS-encrypted BDMV
+               metadata is never run through the decrypt step at all;
+               always true for every --stream clip segment above, so
+               that path's behavior is unchanged. */
+            if (segments[seg_i].decrypt && decrypt && num_unit_keys > 0) {
                 uint32_t s;
                 for (s = 0; s < full_sec; s += 3) {
                     if (!aacs_decrypt_unit_autokey(work_buf + s*2048, unit_keys,

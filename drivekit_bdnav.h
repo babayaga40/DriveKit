@@ -271,4 +271,131 @@ static int bd_resolve_main_feature(uint32_t bdmv_lba,
     return out_n;
 }
 
+/* ---- Whole-disc rip segmentation: AV-content vs raw passthrough ----
+ *
+ * AACS (and AACS2/UHD) unit-key encryption only ever applies to the actual
+ * BDMV/STREAM/*.m2ts clip files -- the UDF volume structures, index.bdmv,
+ * MovieObject.bdmv, PLAYLIST/*.mpls, CLIPINF/*.clpi, CERTIFICATE/, and any
+ * other BDMV metadata were never unit-key-encrypted to begin with. ripuhd's
+ * and ripbd's --stream paths already only ever touch real .m2ts sectors
+ * (the rip window is narrowed to exactly one clip, or one playlist's
+ * clips), so blanket-decrypting everything in that window is correct
+ * there. A full-disc ISO rip has no such narrowing -- discovered
+ * 2027-01-01, when the first clean full UHD ISO dump completed with 0 read
+ * errors but wouldn't mount in VLC or DAEMON Tools, because this same
+ * blind, whole-disc decrypt pass had scrambled the UDF structures and
+ * every other piece of non-AV BDMV metadata right along with the real
+ * stream data.
+ *
+ * build_disc_rip_segments() walks BDMV/STREAM once and splits the full
+ * [0, total_sectors) disc range into alternating segments: raw (decrypt=0)
+ * for everything that isn't inside a .m2ts file's own extent, and AV
+ * (decrypt=1) for each .m2ts file's own sectors. Critically, each AV
+ * segment is still its own independent segment in the caller's rip loop --
+ * exactly like ripbd's existing multi-clip --stream segments -- so AACS
+ * Aligned-Unit (3-sector) grouping restarts fresh at every single .m2ts
+ * file's own start, matching spec, instead of continuing one disc-wide
+ * byte count across file boundaries that were never one continuous
+ * Aligned-Unit stream to begin with.
+ */
+typedef struct {
+    uint32_t start_lba;
+    uint32_t num_sectors;
+    int      decrypt;    /* 1 = genuine AV content (BDMV/STREAM/*.m2ts), decrypt it;
+                             0 = everything else, pass through raw/untouched */
+} av_segment_t;
+
+#define BDNAV_MAX_RIP_SEGMENTS (BDNAV_MAX_DIRENTS * 2 + 2)
+
+/* Same root-ICB lookup ripuhd's and ripbd's --stream paths already do
+   inline (scan up to 128 sectors from the UDF partition start for an FSD,
+   tag 256, then resolve its root ICB) -- factored out here only for this
+   NEW full-disc segmentation path, so the existing, already-working
+   --stream code isn't touched. */
+static uint32_t udf_find_root_lba(uint32_t part_start) {
+    int si;
+    for (si = 0; si < 128; si++) {
+        uint8_t fsd[2048];
+        if (read10(part_start + si, 1, fsd, NULL)) break;
+        if (le16(fsd) == 256) {
+            uint32_t root_lb = le32(fsd + 404);
+            return meta_vb2phys(root_lb);
+        }
+    }
+    return 0;
+}
+
+static int build_disc_rip_segments(uint32_t root_lba, uint32_t total_sectors,
+                                    av_segment_t *out, int max_segs) {
+    int n = 0;
+    uint32_t bdmv_lba   = root_lba ? udf_find_subdir(root_lba, "BDMV") : 0;
+    uint32_t stream_lba = bdmv_lba ? udf_find_subdir(bdmv_lba, "STREAM") : 0;
+
+    if (!stream_lba || max_segs < 1) {
+        /* Couldn't resolve BDMV/STREAM at all -- same safe fallback as
+           before this fix existed: rip the whole disc raw, no decryption
+           attempted (matches the old single-segment "whole disc" behavior
+           exactly, just now explicit about not decrypting it). */
+        if (max_segs >= 1) {
+            out[0].start_lba   = 0;
+            out[0].num_sectors = total_sectors;
+            out[0].decrypt     = 0;
+            n = 1;
+        }
+        return n;
+    }
+
+    udf_dirent_t entries[BDNAV_MAX_DIRENTS];
+    int n_entries = udf_list_dir(stream_lba, entries, BDNAV_MAX_DIRENTS);
+
+    /* Keep just the .m2ts files, then insertion-sort by start_lba --
+       n_entries is capped at BDNAV_MAX_DIRENTS (256), this runs once per
+       rip, so simplicity wins over a faster sort. */
+    typedef struct { uint32_t start_lba, num_sectors; } avfile_t;
+    avfile_t av[BDNAV_MAX_DIRENTS];
+    int n_av = 0, i;
+    for (i = 0; i < n_entries; i++) {
+        size_t nlen = strlen(entries[i].name);
+        if (entries[i].num_sectors > 0 && nlen >= 5 &&
+            _stricmp(entries[i].name + nlen - 5, ".m2ts") == 0) {
+            av[n_av].start_lba   = entries[i].start_lba;
+            av[n_av].num_sectors = entries[i].num_sectors;
+            n_av++;
+        }
+    }
+    for (i = 1; i < n_av; i++) {
+        avfile_t key = av[i];
+        int j = i - 1;
+        while (j >= 0 && av[j].start_lba > key.start_lba) { av[j+1] = av[j]; j--; }
+        av[j+1] = key;
+    }
+
+    uint32_t cursor = 0;
+    for (i = 0; i < n_av && n < max_segs; i++) {
+        uint32_t f_start = av[i].start_lba;
+        uint32_t f_end   = f_start + av[i].num_sectors;
+        if (f_end <= cursor) continue;            /* fully covered already -- skip */
+        if (f_start < cursor) f_start = cursor;    /* partial overlap -- don't re-emit covered sectors */
+
+        if (f_start > cursor && n < max_segs) {    /* gap before this file -- raw */
+            out[n].start_lba = cursor; out[n].num_sectors = f_start - cursor; out[n].decrypt = 0;
+            n++;
+        }
+        if (n < max_segs) {                        /* the file itself -- AV */
+            out[n].start_lba = f_start; out[n].num_sectors = f_end - f_start; out[n].decrypt = 1;
+            n++;
+        }
+        cursor = f_end;
+    }
+    if (cursor < total_sectors && n < max_segs) {   /* trailing raw gap after the last file */
+        out[n].start_lba = cursor; out[n].num_sectors = total_sectors - cursor; out[n].decrypt = 0;
+        n++;
+    }
+    if (n == 0 && max_segs >= 1) {                  /* STREAM existed but had no usable .m2ts files */
+        out[0].start_lba = 0; out[0].num_sectors = total_sectors; out[0].decrypt = 0;
+        n = 1;
+    }
+    return n;
+}
+
 #endif /* DRIVEKIT_BDNAV_H */
